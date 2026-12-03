@@ -1,0 +1,44 @@
+# Testing
+
+Run all tests, tidy included:
+
+```console
+nix develop -c zig build test
+```
+
+Build, test, and check the formatting before every commit:
+
+```console
+nix flake check
+```
+
+## Tidy
+
+[`src/tidy.zig`](../src/tidy.zig) checks `build.zig`, `build.zig.zon`, and `src/*.zig` and reports
+errors like this:
+
+```console
+src/x.zig:12: error: line exceeds 100 columns
+```
+
+Tidy fails when:
+
+- a line exceeds 100 columns;
+- a line is not valid UTF-8;
+- a line has an invisible character, a look-alike space or line break, a text direction character,
+  or a control character outside ASCII;
+- `src/` has something that is not a plain file, or more than 32 entries;
+- a path in `src/` exceeds 32 bytes;
+- a file exceeds 128 KiB.
+
+## Writing tests
+
+- Put tests at the end of the file they test, in the order of the functions.
+- If a small function has one short test, put the test right under the function.
+- Name a test `test "<action>"` or `test "<action> when <case>"`.
+- The action is the function or `Type.method` that the test calls.
+- The case is a short lowercase clause in the present tense that says what happens, like
+  `the text is cut`.
+- Give each action one general test without a case.
+- Use a fixed seed for random input.
+- Skip a test with `error.SkipZigTest` when the host lacks what it needs.
