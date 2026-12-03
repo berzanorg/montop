@@ -32,4 +32,20 @@ pub fn build(b: *std.Build) void {
 
     const run = b.step("run", "Run montop");
     run.dependOn(&b.addRunArtifact(montop).step);
+
+    const tidy = b.addTest(.{
+        .name = "tidy",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tidy.zig"),
+            // This makes tidy run where the build runs.
+            .target = b.graph.host,
+        }),
+    });
+    const run_tidy = b.addRunArtifact(tidy);
+    run_tidy.setCwd(b.path("."));
+    // This ignores the cache on every tidy run.
+    run_tidy.has_side_effects = true;
+
+    const @"test" = b.step("test", "Run all tests");
+    @"test".dependOn(&run_tidy.step);
 }
