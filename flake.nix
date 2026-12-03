@@ -11,7 +11,34 @@
       eachSystem = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
+      packages = eachSystem (pkgs: {
+        default = pkgs.stdenvNoCC.mkDerivation {
+          pname = "montop";
+          version = "0.0.0";
+
+          src = lib.fileset.toSource {
+            root = ./.;
+            fileset = lib.fileset.unions [
+              ./build.zig
+              ./build.zig.zon
+              ./src
+            ];
+          };
+
+          nativeBuildInputs = [ pkgs.zig ];
+          # This stops Nix from overriding the target and mode.
+          dontSetZigDefaultFlags = true;
+          doCheck = true;
+
+          meta = {
+            license = lib.licenses.mit;
+            mainProgram = "montop";
+          };
+        };
+      });
+
       checks = eachSystem (pkgs: {
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
         formatting = self.formatter.${pkgs.stdenv.hostPlatform.system}.check self;
       });
 
