@@ -31,6 +31,7 @@
           settings = {
             on-unmatched = "fatal";
             excludes = [
+              ".gitignore"
               "LICENSE"
               "flake.lock"
             ];
