@@ -1,0 +1,7 @@
+.{
+    .name = .montop,
+    .version = "0.0.0",
+    .fingerprint = 0x24ab1b5337fed895, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.1",
+    .paths = .{""},
+}
