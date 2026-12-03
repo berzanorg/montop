@@ -24,6 +24,19 @@ const Errors = struct {
         errors.count += 1;
     }
 
+    fn addBannedCharacter(
+        errors: *Errors,
+        path: []const u8,
+        line_number: u32,
+        character: u21,
+    ) void {
+        assert(line_number >= 1);
+        std.debug.print("{s}:{d}: error: banned character U+{X:0>4}\n", .{
+            path, line_number, character,
+        });
+        errors.count += 1;
+    }
+
     fn addLongLine(errors: *Errors, path: []const u8, line_number: u32) void {
         assert(line_number >= 1);
         std.debug.print("{s}:{d}: error: line exceeds {d} columns\n", .{
@@ -95,11 +108,50 @@ fn tidyFile(io: std.Io, path: []const u8, errors: *Errors) !void {
 
         var characters = view.iterator();
         var column_count: u32 = 0;
-        while (characters.nextCodepoint()) |_| {
+        while (characters.nextCodepoint()) |character| {
             // A character is one column even when stored in several bytes.
             column_count += 1;
+            if (isBannedCharacter(character)) {
+                errors.addBannedCharacter(path, line_number, character);
+            }
         }
         assert(column_count <= line.len);
         if (column_count > column_count_max) errors.addLongLine(path, line_number);
     }
+}
+
+/// Returns whether a character can obscure code.
+fn isBannedCharacter(character: u21) bool {
+    return switch (character) {
+        // These are control characters.
+        0x0080...0x009F => true,
+        // These are space and line break characters.
+        0x00A0, 0x1680, 0x2000...0x200A, 0x2028...0x2029, 0x202F, 0x205F, 0x2800, 0x3000 => true,
+        // These are invisible characters.
+        0x00AD, 0x034F, 0x115F...0x1160, 0x17B4...0x17B5, 0x180B...0x180F => true,
+        0x200B...0x200D, 0x2060...0x2065, 0x206A...0x206F, 0x3164, 0xFE00...0xFE0F => true,
+        0xFEFF, 0xFFA0, 0xFFF0...0xFFFB, 0x1BCA0...0x1BCA3, 0x1D173...0x1D17A => true,
+        0xE0000...0xE0FFF => true,
+        // These are text direction characters.
+        0x061C, 0x200E...0x200F, 0x202A...0x202E, 0x2066...0x2069 => true,
+        else => false,
+    };
+}
+
+test "isBannedCharacter" {
+    // Characters from each banned group.
+    try std.testing.expect(isBannedCharacter(0x0085)); // Next line.
+    try std.testing.expect(isBannedCharacter(0x00A0)); // No-break space.
+    try std.testing.expect(isBannedCharacter(0x200B)); // Zero width space.
+    try std.testing.expect(isBannedCharacter(0x202E)); // Right-to-left override.
+    try std.testing.expect(isBannedCharacter(0x2800)); // Braille pattern blank.
+
+    // The characters that the screen may draw.
+    try std.testing.expect(!isBannedCharacter(' '));
+    try std.testing.expect(!isBannedCharacter('a'));
+    try std.testing.expect(!isBannedCharacter('°'));
+    try std.testing.expect(!isBannedCharacter('µ'));
+    try std.testing.expect(!isBannedCharacter('┌'));
+    try std.testing.expect(!isBannedCharacter('■'));
+    try std.testing.expect(!isBannedCharacter('⣿'));
 }
