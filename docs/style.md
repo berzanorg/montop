@@ -17,3 +17,46 @@ Follow these rules, based on [TigerStyle](https://tigerstyle.dev) and
 - Name a method's first parameter after the type, like `errors: *Errors`, not `self`.
 - Name a buffer after what it holds, like `file_buffer` and `path_buffer`.
 - Reuse Zig's error names when one fits, like `error.NameTooLong`.
+
+## Commits
+
+- Think first, and commit only correct work.
+- Put one thing in each commit, with its documentation and tests.
+- Run `nix flake check` before every commit.
+- Sign every commit and every tag.
+- Keep the history of `main` linear, with no merge commits.
+- Tag a release with its version, like `0.1.0`.
+
+Write a commit message in this form.
+
+```text
+<Verb> <thing> [to <new>] [when <case>] [with <tail>]
+
+[Why, when the diff cannot explain it.]
+```
+
+Start with the first verb below that fits.
+
+| Verb       | Use when                                         |
+| ---------- | ------------------------------------------------ |
+| `Release`  | only the version changes, like `Release 0.1.0`   |
+| `Update`   | a lock file gets new versions                    |
+| `Rename`   | only a name or place changes                     |
+| `Document` | only documentation or comments change            |
+| `Test`     | only tests change                                |
+| `Remove`   | the thing is deleted                             |
+| `Add`      | the thing is new                                 |
+| `Fix`      | the thing did not do what its documentation says |
+| `Change`   | the outside changes                              |
+| `Rewrite`  | only the inside changes                          |
+
+- Name the thing as in the code, like `Add stdx.parseDecimal with tests`.
+- Name a whole file by its name, like `Add flake.nix`.
+- Name the rest in a few words, like `Document the commit rules`.
+- Add `to <new>` only to `Rename` and `Change`, like `Rename docs/README.md to README.md`.
+- Add `when <case>` only to `Test` and `Fix`, like `Fix main.zig when stdout is closed`.
+- Add `with rewrites` only to an `Update` that also changes code.
+- Add `with documentation` to `Rename`, `Remove`, `Add`, `Fix`, or `Change` that edits a `.md` file.
+- Add `with tests` to `Add`, `Fix`, or `Change` if tests are added.
+- Write `with documentation and tests` if both are true.
+- Write at most 72 characters on the first line, with no period at the end.
