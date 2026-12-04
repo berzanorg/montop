@@ -73,3 +73,17 @@ Start with the first verb below that fits.
 - Put code in backticks, but never start a sentence with code.
 - Use `//!` at the top of a file, `///` above a declaration, and `//` elsewhere.
 - Apply the same rules in file formats that use `#` for comments.
+
+## Safety
+
+- Use no memory allocation after startup, no recursion, and no function pointers.
+- Put a limit on every buffer, input, and loop except the main loop, like `file_count_max`.
+- Limit each function to 70 lines and each file to 1,000 lines, counting its tests.
+- Declare each variable in the smallest scope.
+- Use `u32` for counts, like `file_count`, and `u64` for totals that keep growing.
+- List every tag in a `switch` on an enum, with no `else`.
+- Put parameters that are easy to mix up or can be `null` into one `options` struct.
+- Use `null` for an unknown value and for every result computed from it.
+- Return an error or `null` for bad input and failed IO, like `error.FileTooBig`.
+- Crash only on a bug, like `assert(column_count <= line.len)`.
+- Assert a parameter in the function that uses it, like `assert(path.len > 0)` in `tidyFile`.
