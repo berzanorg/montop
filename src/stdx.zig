@@ -50,6 +50,29 @@ pub fn parseKeyValue(options: struct { text: []const u8, key: []const u8 }) ?u64
     return value;
 }
 
+/// This is the largest `scale` whose `perSecond` math fits in a `u128`.
+const per_second_scale_max = 13;
+
+comptime {
+    const growth_max = std.math.maxInt(u64);
+    // This is a `comptime_int`, so `product_max * 10` can exceed a `u128`.
+    const power_max: comptime_int = std.math.pow(u128, 10, per_second_scale_max);
+    const product_max = growth_max * power_max * std.time.us_per_s;
+    assert(product_max <= std.math.maxInt(u128));
+    assert(product_max * 10 > std.math.maxInt(u128));
+}
+
+/// This returns a counter's growth per second times 10 to the power `scale`, rounded down.
+/// The result is `null` when the counter went down, `elapsed_us` is 0, or the rate overflows.
+pub fn perSecond(options: struct { earlier: u64, later: u64, elapsed_us: u64, scale: u8 }) ?u64 {
+    assert(options.scale <= per_second_scale_max);
+    if (options.later < options.earlier or options.elapsed_us == 0) return null;
+
+    const growth: u128 = options.later - options.earlier;
+    const multiplier = std.math.pow(u128, 10, options.scale) * std.time.us_per_s;
+    return std.math.cast(u64, growth * multiplier / options.elapsed_us);
+}
+
 test "parseDecimal" {
     const accepted = [_]struct { text: []const u8, value: u64 }{
         .{ .text = "0", .value = 0 },
@@ -220,5 +243,68 @@ test "parseKeyValue when the text is random" {
         const expected = if (anon_count == 1) anon_value else null;
         const actual = parseKeyValue(.{ .text = writer.buffered(), .key = "anon" });
         try std.testing.expectEqual(expected, actual);
+    }
+}
+
+test "perSecond" {
+    const u64_max = std.math.maxInt(u64);
+    const cases = [_]struct { earlier: u64, later: u64, elapsed_us: u64, scale: u8, value: ?u64 }{
+        .{ .earlier = 1000, .later = 1007, .elapsed_us = 3_000_000, .scale = 0, .value = 2 },
+        .{ .earlier = 1000, .later = 1007, .elapsed_us = 3_000_000, .scale = 1, .value = 23 },
+        .{ .earlier = 1000, .later = 1007, .elapsed_us = 3_000_000, .scale = 2, .value = 233 },
+        .{ .earlier = 1000, .later = 1002, .elapsed_us = 3_000_000, .scale = 1, .value = 6 },
+        .{ .earlier = 1000, .later = 3000, .elapsed_us = 500_000, .scale = 0, .value = 4000 },
+        .{ .earlier = 5, .later = 5, .elapsed_us = 250_000, .scale = 0, .value = 0 },
+        .{ .earlier = 0, .later = u64_max, .elapsed_us = 1_000_000, .scale = 0, .value = u64_max },
+        .{ .earlier = 0, .later = u64_max, .elapsed_us = 1e19, .scale = 13, .value = u64_max },
+        .{ .earlier = 2, .later = 1, .elapsed_us = 250_000, .scale = 0, .value = null },
+        .{ .earlier = 1, .later = 2, .elapsed_us = 0, .scale = 0, .value = null },
+        .{ .earlier = 5, .later = 5, .elapsed_us = 0, .scale = 0, .value = null },
+        .{ .earlier = 0, .later = u64_max, .elapsed_us = 999_999, .scale = 0, .value = null },
+    };
+    for (cases) |case| {
+        const value = perSecond(.{
+            .earlier = case.earlier,
+            .later = case.later,
+            .elapsed_us = case.elapsed_us,
+            .scale = case.scale,
+        });
+        try std.testing.expectEqual(case.value, value);
+    }
+}
+
+test "perSecond when the options are random" {
+    var generator = std.Random.DefaultPrng.init(42);
+    const random = generator.random();
+    for (0..10_000) |_| {
+        const earlier = random.int(u64);
+        const later = switch (random.uintLessThan(u32, 4)) {
+            0 => earlier,
+            1 => random.int(u64),
+            else => earlier +| random.int(u32),
+        };
+        const elapsed_us = if (random.uintLessThan(u32, 16) == 0) 0 else random.int(u32);
+        const scale = random.uintAtMost(u8, per_second_scale_max);
+
+        const value = perSecond(.{
+            .earlier = earlier,
+            .later = later,
+            .elapsed_us = elapsed_us,
+            .scale = scale,
+        });
+        if (later < earlier or elapsed_us == 0) {
+            try std.testing.expectEqual(null, value);
+            continue;
+        }
+
+        const growth: u128 = later - earlier;
+        const growth_scaled = growth * std.math.pow(u128, 10, scale) * std.time.us_per_s;
+        const is_in_range = growth_scaled / elapsed_us <= std.math.maxInt(u64);
+        try std.testing.expectEqual(is_in_range, value != null);
+
+        // This checks that `rate` is `growth_scaled / elapsed_us` rounded down.
+        const rate: u128 = value orelse continue;
+        try std.testing.expect(rate * elapsed_us <= growth_scaled);
+        try std.testing.expect(growth_scaled < (rate + 1) * elapsed_us);
     }
 }
