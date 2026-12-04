@@ -87,3 +87,12 @@ Start with the first verb below that fits.
 - Return an error or `null` for bad input and failed IO, like `error.FileTooBig`.
 - Crash only on a bug, like `assert(column_count <= line.len)`.
 - Assert a parameter in the function that uses it, like `assert(path.len > 0)` in `tidyFile`.
+
+## Performance
+
+- Estimate the cost of a design before writing its code.
+- Cut network cost first, then disk, memory, and CPU.
+- Send only what changed, like changed screen cells.
+- Batch work, like all IO of a tick in one `io_uring_enter`.
+- Search bytes with `std.mem`, like `std.mem.splitScalar` in `tidyFile`.
+- Put a hot loop in its own function with plain values as parameters.
