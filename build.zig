@@ -46,6 +46,17 @@ pub fn build(b: *std.Build) void {
     // This ignores the cache on every tidy run.
     run_tidy.has_side_effects = true;
 
+    const unit_tests = b.addTest(.{
+        .name = "unit_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/unit_tests.zig"),
+            // This makes the tests run where the build runs.
+            .target = b.graph.host,
+        }),
+    });
+    const run_unit_tests = b.addRunArtifact(unit_tests);
+
     const @"test" = b.step("test", "Run all tests");
     @"test".dependOn(&run_tidy.step);
+    @"test".dependOn(&run_unit_tests.step);
 }
