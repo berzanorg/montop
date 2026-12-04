@@ -18,6 +18,11 @@ pub fn parseDecimal(text: []const u8) ?u64 {
     return value;
 }
 
+/// This is `parseDecimal` for text that ends in exactly one newline.
+pub fn parseDecimalLine(text: []const u8) ?u64 {
+    return parseDecimal(std.mem.cutSuffix(u8, text, "\n") orelse return null);
+}
+
 test "parseDecimal" {
     const accepted = [_]struct { text: []const u8, value: u64 }{
         .{ .text = "0", .value = 0 },
@@ -64,5 +69,43 @@ test "parseDecimal when the text is random" {
             (text.len == 1 or text[0] != '0');
         const parsed = std.fmt.parseInt(u64, text, 10) catch null;
         try std.testing.expectEqual(if (is_well_formed) parsed else null, parseDecimal(text));
+    }
+}
+
+test "parseDecimalLine" {
+    const accepted = [_]struct { text: []const u8, value: u64 }{
+        .{ .text = "0\n", .value = 0 },
+        .{ .text = "9143\n", .value = 9143 },
+    };
+    for (accepted) |case| {
+        try std.testing.expectEqual(case.value, parseDecimalLine(case.text));
+    }
+
+    const rejected = [_][]const u8{
+        "",
+        "\n",
+        "9143",
+        "9143\n\n",
+        "9143\r\n",
+    };
+    for (rejected) |text| {
+        try std.testing.expectEqual(null, parseDecimalLine(text));
+    }
+}
+
+test "parseDecimalLine when the text is random" {
+    var generator = std.Random.DefaultPrng.init(42);
+    const random = generator.random();
+    const alphabet = "0123456789\n";
+
+    var text_buffer: [decimal_digit_count_max + 2]u8 = undefined;
+    for (0..10_000) |_| {
+        const text = text_buffer[0..random.uintAtMost(usize, text_buffer.len)];
+        for (text) |*character| {
+            character.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+        }
+
+        const value = parseDecimalLine(text) orelse continue;
+        try std.testing.expectFmt(text, "{d}\n", .{value});
     }
 }
