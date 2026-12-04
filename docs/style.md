@@ -60,3 +60,16 @@ Start with the first verb below that fits.
 - Add `with tests` to `Add`, `Fix`, or `Change` if tests are added.
 - Write `with documentation and tests` if both are true.
 - Write at most 72 characters on the first line, with no period at the end.
+
+## Comments
+
+- Use a clear name or an `assert` instead of a comment.
+- Comment only on what the code cannot explain, like why it is done this way.
+- Prove each cast, `.?`, and `unreachable` with an `assert` or a comment.
+- Say why each limit has its value.
+- Cite the source of each fact about Linux or Monad, like `man 5 proc` or a link.
+- Leave no outdated comments, commented-out code, or notes about earlier versions.
+- Write one fact per sentence, with a capital letter and a period.
+- Put code in backticks, but never start a sentence with code.
+- Use `//!` at the top of a file, `///` above a declaration, and `//` elsewhere.
+- Apply the same rules in file formats that use `#` for comments.
