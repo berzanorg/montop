@@ -1,5 +1,6 @@
 comptime {
     _ = @import("cli.zig");
+    _ = @import("cpu.zig");
     _ = @import("memory.zig");
     _ = @import("metrics.zig");
     _ = @import("node.zig");
