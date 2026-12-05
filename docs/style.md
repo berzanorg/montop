@@ -12,7 +12,7 @@ Follow these rules, based on [TigerStyle](https://tigerstyle.dev) and
 - Write whole words, like `character`, except `cli`, `err`, `io`, `max`, `min`, `ms`, and `us`.
 - Copy Linux and Monad names exactly, like `MemTotal` and `monad_total_uptime_us`.
 - Use `_ms` or `_us` for time, `_size` for bytes, and `_count` for items, like `tick_ms`.
-- Put the thing first, then the unit, then `max`, `min`, or `total`, like `file_count_max`.
+- Put the thing first, then the unit, then the qualifier, like `file_count_max`.
 - Name a helper after its caller, like `tidyFile` for `tidy`, unless it is a general check.
 - Name a method's first parameter after the type, like `errors: *Errors`, not `self`.
 - Name a buffer after what it holds, like `file_buffer` and `path_buffer`.
