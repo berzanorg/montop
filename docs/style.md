@@ -9,7 +9,7 @@ Follow these rules, based on [TigerStyle](https://tigerstyle.dev) and
 - Name functions in `camelCase`, like `addLongLine`.
 - Name everything else in `snake_case`, like `line_number` and `unit_tests.zig`.
 - Capitalize only the first letter of an acronym, like `CpuTime` and `addInvalidUtf8`.
-- Write whole words, like `character`, except `err`, `io`, `max`, `min`, `ms`, and `us`.
+- Write whole words, like `character`, except `cli`, `err`, `io`, `max`, `min`, `ms`, and `us`.
 - Copy Linux and Monad names exactly, like `MemTotal` and `monad_total_uptime_us`.
 - Use `_ms` or `_us` for time, `_size` for bytes, and `_count` for items, like `tick_ms`.
 - Put the thing first, then the unit, then `max`, `min`, or `total`, like `file_count_max`.
