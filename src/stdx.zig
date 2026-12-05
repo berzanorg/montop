@@ -73,6 +73,33 @@ pub fn perSecond(options: struct { earlier: u64, later: u64, elapsed_us: u64, sc
     return std.math.cast(u64, growth * multiplier / options.elapsed_us);
 }
 
+/// This is the size of the longest `formatDecimal` result, like `0.0000000000000000001`.
+pub const format_decimal_size_max = decimal_digit_count_max + 1;
+
+/// This returns `value` with `scale` digits after a point, like `2.10` for 210 at scale 2.
+pub fn formatDecimal(
+    text_buffer: *[format_decimal_size_max]u8,
+    options: struct { value: u64, scale: u8 },
+) []const u8 {
+    assert(options.scale < decimal_digit_count_max);
+    const digits = "0123456789";
+
+    var index: usize = text_buffer.len;
+    var rest = options.value;
+    for (0..decimal_digit_count_max) |digit_index| {
+        if (digit_index == options.scale and digit_index > 0) {
+            index -= 1;
+            text_buffer[index] = '.';
+        }
+        index -= 1;
+        text_buffer[index] = digits[rest % 10];
+        rest /= 10;
+        if (rest == 0 and digit_index >= options.scale) break;
+    }
+    assert(rest == 0);
+    return text_buffer[index..];
+}
+
 test "parseDecimal" {
     const accepted = [_]struct { text: []const u8, value: u64 }{
         .{ .text = "0", .value = 0 },
@@ -306,5 +333,51 @@ test "perSecond when the options are random" {
         const rate: u128 = value orelse continue;
         try std.testing.expect(rate * elapsed_us <= growth_scaled);
         try std.testing.expect(growth_scaled < (rate + 1) * elapsed_us);
+    }
+}
+
+test "formatDecimal" {
+    const u64_max = std.math.maxInt(u64);
+    const cases = [_]struct { value: u64, scale: u8, text: []const u8 }{
+        .{ .value = 0, .scale = 0, .text = "0" },
+        .{ .value = 9143, .scale = 0, .text = "9143" },
+        .{ .value = 233, .scale = 1, .text = "23.3" },
+        .{ .value = 210, .scale = 2, .text = "2.10" },
+        .{ .value = 100, .scale = 2, .text = "1.00" },
+        .{ .value = 6, .scale = 2, .text = "0.06" },
+        .{ .value = 0, .scale = 2, .text = "0.00" },
+        .{ .value = 1, .scale = 19, .text = "0.0000000000000000001" },
+        .{ .value = u64_max, .scale = 0, .text = "18446744073709551615" },
+        .{ .value = u64_max, .scale = 19, .text = "1.8446744073709551615" },
+    };
+    var text_buffer: [format_decimal_size_max]u8 = undefined;
+    for (cases) |case| {
+        const text = formatDecimal(&text_buffer, .{ .value = case.value, .scale = case.scale });
+        try std.testing.expectEqualStrings(case.text, text);
+    }
+}
+
+test "formatDecimal when the options are random" {
+    var generator = std.Random.DefaultPrng.init(42);
+    const random = generator.random();
+
+    var text_buffer: [format_decimal_size_max]u8 = undefined;
+    for (0..10_000) |_| {
+        // This shift makes results like `0.06` common, since most `u64` values are long.
+        const value = random.int(u64) >> random.int(u6);
+        const scale = random.uintLessThan(u8, decimal_digit_count_max);
+        const text = formatDecimal(&text_buffer, .{ .value = value, .scale = scale });
+
+        const has_point = std.mem.findScalar(u8, text, '.') != null;
+        try std.testing.expectEqual(scale > 0, has_point);
+
+        const integer_text, const fraction_text =
+            std.mem.cutScalar(u8, text, '.') orelse .{ text, "" };
+        try std.testing.expectEqual(@as(usize, scale), fraction_text.len);
+        try std.testing.expectEqual(null, std.mem.findNone(u8, fraction_text, "0123456789"));
+
+        const integer: u128 = parseDecimal(integer_text) orelse return error.TestUnexpectedResult;
+        const fraction: u128 = if (scale == 0) 0 else try std.fmt.parseInt(u64, fraction_text, 10);
+        try std.testing.expectEqual(value, integer * std.math.pow(u128, 10, scale) + fraction);
     }
 }
