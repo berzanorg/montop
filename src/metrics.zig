@@ -1,0 +1,428 @@
+//! This parses the metrics response of monad-bft.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const stdx = @import("stdx.zig");
+
+/// This is three times the 85 KB response of monad-bft 0.16.5.
+const response_size_max = 256 * 1024;
+
+/// This keeps every value below 2^53, so a JSON number holds it exactly.
+const metric_digit_count_max = 15;
+
+comptime {
+    assert(std.math.pow(u64, 10, metric_digit_count_max) <= 1 << 53);
+}
+
+const status_line_start = "HTTP/1.1 200 ";
+const header_end = "\r\n\r\n";
+
+/// These are named exactly as monad-bft serves them in `/metrics`.
+pub const Metric = enum {
+    monad_total_uptime_us,
+    monad_execution_ledger_block_num,
+    monad_execution_ledger_num_commits,
+    monad_execution_ledger_num_tx_commits,
+    monad_statesync_syncing,
+    monad_statesync_last_target,
+    monad_statesync_progress_estimate,
+    monad_state_consensus_events_rx_execution_lagging,
+    monad_state_consensus_events_rx_bad_state_root,
+    monad_state_consensus_events_enter_new_round_qc,
+    monad_state_consensus_events_enter_new_round_tc,
+    monad_state_consensus_events_created_vote,
+    monad_state_consensus_events_creating_proposal,
+    monad_state_consensus_events_local_timeout,
+    monad_state_vote_delay_ready_after_timer_start_p50_ms,
+    monad_state_vote_delay_ready_after_timer_start_p90_ms,
+    monad_state_vote_delay_ready_after_timer_start_p99_ms,
+    monad_state_node_state_self_stake_bps,
+    monad_bft_txpool_pool_tracked_txs,
+    monad_bft_txpool_pool_drop_pool_full,
+    monad_peer_disc_num_peers,
+    monad_peer_disc_num_upstream_validators,
+    monad_peer_disc_num_downstream_fullnodes,
+    monad_bft_raptorcast_secondary_client_num_current_groups,
+    monad_bft_raptorcast_udp_primary_broadcast_latency_p99_ms,
+    monad_bft_raptorcast_udp_secondary_broadcast_latency_p99_ms,
+    monad_bft_raptorcast_udp_primary_broadcast_latency_count,
+    monad_bft_raptorcast_udp_secondary_broadcast_latency_count,
+    monad_dataplane_udp_total_receive_errors,
+    monad_dataplane_udp_total_send_errors,
+    monad_dataplane_udp_total_egress_messages_dropped,
+    monad_triedb_disk_capacity_bytes,
+    monad_triedb_disk_used_bytes,
+};
+
+pub const Metrics = struct {
+    values: std.enums.EnumArray(Metric, u64),
+    present: std.enums.EnumSet(Metric),
+
+    comptime {
+        assert(@sizeOf(Metrics) == 272);
+    }
+
+    /// This returns `null` when the metric is missing, repeated, or has a bad value.
+    pub fn get(metrics: *const Metrics, metric: Metric) ?u64 {
+        return if (metrics.present.contains(metric)) metrics.values.get(metric) else null;
+    }
+};
+
+test "Metrics.get" {
+    var metrics: Metrics = .{ .values = .initFill(7), .present = .empty };
+    try std.testing.expectEqual(null, metrics.get(.monad_total_uptime_us));
+    metrics.present.insert(.monad_total_uptime_us);
+    try std.testing.expectEqual(7, metrics.get(.monad_total_uptime_us));
+}
+
+/// This is the `network` label, set from `network_name` in `monad-node/src/main.rs`.
+pub const Chain = enum { mainnet, testnet };
+
+/// This is the start of `service_version`, like `0.16.5`.
+pub const Version = struct {
+    major: u16,
+    minor: u16,
+    patch: u16,
+
+    fn parse(text: []const u8) ?Version {
+        const major, const after_major = std.mem.cutScalar(u8, text, '.') orelse return null;
+        const minor, const after_minor = std.mem.cutScalar(u8, after_major, '.') orelse return null;
+        const patch_end = std.mem.findNone(u8, after_minor, "0123456789") orelse after_minor.len;
+        return .{
+            .major = parseNumber(major) orelse return null,
+            .minor = parseNumber(minor) orelse return null,
+            .patch = parseNumber(after_minor[0..patch_end]) orelse return null,
+        };
+    }
+
+    fn parseNumber(text: []const u8) ?u16 {
+        return std.math.cast(u16, stdx.parseDecimal(text) orelse return null);
+    }
+};
+
+/// This is a copy, so nothing points into the buffer.
+pub const Response = struct {
+    metrics: Metrics,
+    chain: ?Chain,
+    service_version: ?Version,
+
+    comptime {
+        assert(@sizeOf(Response) == 288);
+    }
+};
+
+pub const ParseResult = union(enum) {
+    incomplete,
+    complete: Response,
+    invalid: InvalidReason,
+};
+
+pub const InvalidReason = enum {
+    /// This is a bad status line or content length.
+    header,
+    /// This is a response, or a header, too big for the buffer.
+    response_size,
+    /// This is a body without a final newline.
+    line_end,
+    /// This is a missing or bad uptime, which every rate needs.
+    uptime,
+};
+
+/// This reads the bytes received so far, up to the end of the body.
+pub fn parse(text: []const u8) ParseResult {
+    assert(text.len <= response_size_max);
+
+    const status_text = text[0..@min(text.len, status_line_start.len)];
+    if (!std.mem.startsWith(u8, status_line_start, status_text)) return .{ .invalid = .header };
+
+    const header_end_index = std.mem.find(u8, text, header_end) orelse {
+        if (text.len == response_size_max) return .{ .invalid = .response_size };
+        return .incomplete;
+    };
+    const header_size = header_end_index + header_end.len;
+
+    const content_length = parseHeader(text[0..header_size]) orelse return .{ .invalid = .header };
+    // This subtraction cannot overflow, but adding the claimed `content_length` could.
+    if (content_length > response_size_max - header_size) return .{ .invalid = .response_size };
+    const response_size = header_size + content_length;
+    assert(response_size <= response_size_max);
+    if (text.len < response_size) return .incomplete;
+
+    const body = text[header_size..response_size];
+    if (!std.mem.endsWith(u8, body, "\n")) return .{ .invalid = .line_end };
+
+    var metrics: Metrics = .{ .values = .initFill(0), .present = .empty };
+    var metrics_seen: std.enums.EnumSet(Metric) = .empty;
+    var uptime_labels: []const u8 = "";
+    var lines = body;
+    while (std.mem.cutScalar(u8, lines, '\n')) |cut| {
+        const line, lines = cut;
+        const metric_line = parseLine(line) orelse continue;
+        const metric = metric_line.metric;
+        const is_first = !metrics_seen.contains(metric);
+        metrics_seen.insert(metric);
+        metrics.present.setPresent(metric, is_first and metric_line.value != null);
+        if (metric_line.value) |value| metrics.values.set(metric, value);
+        if (metric == .monad_total_uptime_us) uptime_labels = metric_line.labels;
+    }
+    if (metrics.get(.monad_total_uptime_us) == null) return .{ .invalid = .uptime };
+
+    const chain_text = parseLabel(.{ .labels = uptime_labels, .name = "network" }) orelse "";
+    const service_version_text =
+        parseLabel(.{ .labels = uptime_labels, .name = "service_version" }) orelse "";
+    return .{ .complete = .{
+        .metrics = metrics,
+        .chain = std.meta.stringToEnum(Chain, chain_text),
+        .service_version = Version.parse(service_version_text),
+    } };
+}
+
+/// This returns `null` when the content length is missing, repeated, or bad.
+fn parseHeader(header: []const u8) ?u64 {
+    assert(std.mem.endsWith(u8, header, header_end));
+
+    var content_length: ?u64 = null;
+    var lines = std.mem.splitSequence(u8, header[0 .. header.len - header_end.len], "\r\n");
+    const status_line = lines.first();
+    assert(std.mem.startsWith(u8, status_line, status_line_start));
+
+    while (lines.next()) |line| {
+        const name, const value = std.mem.cutScalar(u8, line, ':') orelse continue;
+        // HTTP field names ignore case (RFC 9110, section 5.1).
+        if (!std.ascii.eqlIgnoreCase(name, "content-length")) continue;
+        if (content_length != null) return null;
+        // HTTP allows spaces and tabs around a value (RFC 9110, section 5.5).
+        content_length = stdx.parseDecimal(std.mem.trim(u8, value, " \t")) orelse return null;
+    }
+    return content_length;
+}
+
+const MetricLine = struct { metric: Metric, value: ?u64, labels: []const u8 };
+
+/// This reads one Prometheus text line, like `name{...} 42`.
+fn parseLine(line: []const u8) ?MetricLine {
+    const name_end = std.mem.findAny(u8, line, "{ ") orelse line.len;
+    const metric = std.meta.stringToEnum(Metric, line[0..name_end]) orelse return null;
+    const rest = line[name_end..];
+    const labels_size = if (!std.mem.startsWith(u8, rest, "{"))
+        0
+    else if (std.mem.findScalarLast(u8, rest, '}')) |index|
+        index + 1
+    else
+        rest.len;
+    const value_text = std.mem.cutPrefix(u8, rest[labels_size..], " ") orelse "";
+    const is_short = value_text.len <= metric_digit_count_max;
+    return .{
+        .metric = metric,
+        .value = if (is_short) stdx.parseDecimal(value_text) else null,
+        .labels = rest[0..labels_size],
+    };
+}
+
+/// This returns one label's value, as set in `monad-node/src/metrics.rs`.
+fn parseLabel(options: struct { labels: []const u8, name: []const u8 }) ?[]const u8 {
+    assert(options.name.len > 0);
+    assert(std.mem.findAny(u8, options.name, "{,=\"") == null);
+
+    var value: ?[]const u8 = null;
+    for (options.labels, 0..) |character, index| {
+        if (character != '{' and character != ',') continue;
+        const after_name =
+            std.mem.cutPrefix(u8, options.labels[index + 1 ..], options.name) orelse continue;
+        const after_quote = std.mem.cutPrefix(u8, after_name, "=\"") orelse continue;
+        if (value != null) return null;
+        const label_value, _ = std.mem.cutScalar(u8, after_quote, '"') orelse return null;
+        value = label_value;
+    }
+    return value;
+}
+
+fn responseFrom(comptime body: []const u8) []const u8 {
+    return std.fmt.comptimePrint("HTTP/1.1 200 OK\r\ncontent-length: {d}\r\n\r\n", .{body.len}) ++
+        body;
+}
+
+const response_body =
+    "monad_total_uptime_us{network=\"mainnet\",service_name=\"node\"," ++
+    "service_version=\"0.16.5\"} 412328239137\n" ++
+    \\# HELP monad_execution_ledger_block_num Current block number in the execution ledger
+    \\# TYPE monad_execution_ledger_block_num gauge
+    \\monad_execution_ledger_block_num 126006777
+    \\monad_execution_ledger_num_commits 1362987
+    \\monad_execution_ledger_num_tx_commits 47171157
+    \\monad_statesync_syncing 0
+    \\monad_statesync_last_target 0
+    \\monad_statesync_progress_estimate 0
+    \\monad_state_consensus_events_rx_execution_lagging 1451
+    \\monad_state_consensus_events_rx_bad_state_root 0
+    \\monad_state_consensus_events_enter_new_round_qc 1362166
+    \\monad_state_consensus_events_enter_new_round_tc 1768
+    \\monad_state_consensus_events_created_vote 1358949
+    \\monad_state_consensus_events_creating_proposal 0
+    \\monad_state_consensus_events_local_timeout 2033
+    \\monad_state_vote_delay_ready_after_timer_start_p50_ms 76
+    \\monad_state_vote_delay_ready_after_timer_start_p90_ms 190
+    \\monad_state_vote_delay_ready_after_timer_start_p99_ms 295
+    \\monad_state_node_state_self_stake_bps 0
+    \\monad_bft_txpool_pool_tracked_txs 0
+    \\monad_bft_txpool_pool_drop_pool_full 0
+    \\monad_peer_disc_num_peers 226
+    \\monad_peer_disc_num_upstream_validators 3
+    \\monad_peer_disc_num_downstream_fullnodes 0
+    \\monad_bft_raptorcast_secondary_client_num_current_groups 3
+    \\monad_bft_raptorcast_secondary_client_received_confirms 17012
+    \\monad_bft_raptorcast_udp_primary_broadcast_latency_p99_ms 0
+    \\monad_bft_raptorcast_udp_secondary_broadcast_latency_p99_ms 149
+    \\monad_bft_raptorcast_udp_primary_broadcast_latency_count 0
+    \\monad_bft_raptorcast_udp_secondary_broadcast_latency_count 234
+    \\monad_dataplane_udp_total_receive_errors 0
+    \\monad_dataplane_udp_total_send_errors 0
+    \\monad_dataplane_udp_total_egress_messages_dropped 0
+    \\monad_triedb_disk_capacity_bytes 2000397795328
+    \\monad_triedb_disk_used_bytes 1365629614592
+    \\
+    ;
+
+const response = responseFrom(response_body);
+
+test "parse" {
+    const cases = [_]struct { []const u8, ParseResult }{
+        .{ "", .incomplete },
+        .{ "HTTP/1.1 2", .incomplete },
+        .{ "HTTP/1.1 200 OK\r\ncontent-length: 1\r\n", .incomplete },
+        .{ "HTTP/1.1 200 OK\r\nContent-Length:\t3 \r\n\r\nab", .incomplete },
+        .{ "HTTP/1.0 200 OK\r\n", .{ .invalid = .header } },
+        .{ "HTTP/1.1 404 Not Found\r\n\r\n", .{ .invalid = .header } },
+        .{ "HTTP/1.1 200 OK\r\n\r\n", .{ .invalid = .header } },
+        .{ "HTTP/1.1 200 OK\r\nx-content-length: 0\r\n\r\n", .{ .invalid = .header } },
+        .{
+            "HTTP/1.1 200 OK\r\ncontent-length: 0\r\ncontent-length: 0\r\n\r\n",
+            .{ .invalid = .header },
+        },
+        .{ "HTTP/1.1 200 OK\r\ncontent-length: 01\r\n\r\n", .{ .invalid = .header } },
+        .{ "HTTP/1.1 200 OK\r\ncontent-length: -1\r\n\r\n", .{ .invalid = .header } },
+        .{ "HTTP/1.1 200 OK\r\ncontent-length: 262101\r\n\r\n", .incomplete },
+        .{ "HTTP/1.1 200 OK\r\ncontent-length: 262102\r\n\r\n", .{ .invalid = .response_size } },
+        .{
+            "HTTP/1.1 200 OK\r\ncontent-length: 18446744073709551615\r\n\r\n",
+            .{ .invalid = .response_size },
+        },
+        .{ responseFrom("monad_total_uptime_us 1"), .{ .invalid = .line_end } },
+        .{ responseFrom(""), .{ .invalid = .line_end } },
+        .{ responseFrom("\n"), .{ .invalid = .uptime } },
+        .{
+            responseFrom("monad_total_uptime_us 1\nmonad_total_uptime_us 1\n"),
+            .{ .invalid = .uptime },
+        },
+        .{ responseFrom("monad_total_uptime_us 1 1700000000\n"), .{ .invalid = .uptime } },
+    };
+    for (cases) |case| {
+        const text, const result = case;
+        try std.testing.expectEqual(result, parse(text));
+    }
+
+    const text = comptime responseFrom("monad_total_uptime_us 1\n") ++ "HTTP/1.1 200 OK\r\n";
+    try std.testing.expectEqual(1, parse(text).complete.metrics.get(.monad_total_uptime_us));
+}
+
+test "parse when a value is bad" {
+    const cases = [_]struct { []const u8, ?u64 }{
+        .{ "monad_execution_ledger_block_num 7\n", 7 },
+        .{ "monad_execution_ledger_block_num{a=\"}\"} 7\n", 7 },
+        .{ "monad_execution_ledger_block_num 999999999999999\n", 999999999999999 },
+        .{ "monad_execution_ledger_block_num 1000000000000000\n", null },
+        .{ "monad_execution_ledger_block_num 07\n", null },
+        .{ "monad_execution_ledger_block_num  7\n", null },
+        .{ "monad_execution_ledger_block_num\t7\n", null },
+        .{ "monad_execution_ledger_block_num 7 1700000000\n", null },
+        .{ "monad_execution_ledger_block_num{a=\"b\" 7\n", null },
+        .{ "monad_execution_ledger_block_num\n", null },
+        .{ "monad_execution_ledger_block_num 7\nmonad_execution_ledger_block_num 7\n", null },
+        .{ "monad_execution_ledger_block_num\nmonad_execution_ledger_block_num 7\n", null },
+        .{ "monad_execution_ledger_block_num_x 7\n", null },
+        .{ "\n# monad_execution_ledger_block_num 7\n", null },
+    };
+    inline for (cases) |case| {
+        const body, const value = case;
+        const metrics = parse(responseFrom("monad_total_uptime_us 1\n" ++ body)).complete.metrics;
+        try std.testing.expectEqual(value, metrics.get(.monad_execution_ledger_block_num));
+    }
+}
+
+test "parse when the labels are unusual" {
+    const version: Version = .{ .major = 0, .minor = 16, .patch = 5 };
+    const cases = [_]struct { []const u8, ?Chain, ?Version }{
+        .{ "{network=\"mainnet\",service_version=\"0.16.5\"}", .mainnet, version },
+        .{ "{network=\"testnet\"}", .testnet, null },
+        .{ "{network=\"devnet\",service_version=\"1.2\"}", null, null },
+        .{ "{service_version=\"0.16.5-rc1\"}", null, version },
+        .{ "{service_version=\"65535.0.0\"}", null, .{ .major = 65535, .minor = 0, .patch = 0 } },
+        .{ "{service_version=\"65536.0.0\"}", null, null },
+        .{ "{service_version=\"0.016.5\"}", null, null },
+        .{ "{service_version=\"0.16.\"}", null, null },
+        .{ "{service_version=\"0.16.x\"}", null, null },
+        .{ "{network=\"mainnet\",network=\"mainnet\"}", null, null },
+        .{ "{xnetwork=\"mainnet\"}", null, null },
+        .{ "{network=\"mainnet}", null, null },
+        .{ "", null, null },
+    };
+    inline for (cases) |case| {
+        const labels, const chain, const service_version = case;
+        const result = parse(responseFrom("monad_total_uptime_us" ++ labels ++ " 1\n"));
+        try std.testing.expectEqual(chain, result.complete.chain);
+        try std.testing.expectEqual(service_version, result.complete.service_version);
+    }
+
+    const body = "monad_total_uptime_us 1\n" ++
+        "monad_execution_ledger_block_num{network=\"testnet\"} 7\n";
+    try std.testing.expectEqual(null, parse(responseFrom(body)).complete.chain);
+}
+
+test "parse when the header never ends" {
+    var text_buffer: [response_size_max]u8 = undefined;
+    @memset(&text_buffer, 'x');
+    @memcpy(text_buffer[0..status_line_start.len], status_line_start);
+    try std.testing.expectEqual(.incomplete, parse(text_buffer[0 .. response_size_max - 1]));
+    try std.testing.expectEqual(ParseResult{ .invalid = .response_size }, parse(&text_buffer));
+}
+
+test "parse when the response is whole" {
+    const result = parse(response).complete;
+    for (std.enums.values(Metric)) |metric| {
+        try std.testing.expect(result.metrics.get(metric) != null);
+    }
+    try std.testing.expectEqual(412328239137, result.metrics.get(.monad_total_uptime_us));
+    try std.testing.expectEqual(126006777, result.metrics.get(.monad_execution_ledger_block_num));
+    try std.testing.expectEqual(1365629614592, result.metrics.get(.monad_triedb_disk_used_bytes));
+    try std.testing.expectEqual(.mainnet, result.chain);
+    const version: Version = .{ .major = 0, .minor = 16, .patch = 5 };
+    try std.testing.expectEqual(version, result.service_version);
+}
+
+test "parse when the response is cut" {
+    for (0..response.len) |size| {
+        try std.testing.expectEqual(.incomplete, parse(response[0..size]));
+    }
+}
+
+test "parse when the response is damaged" {
+    var generator = std.Random.DefaultPrng.init(42);
+    const random = generator.random();
+    var text_buffer: [response.len]u8 = undefined;
+    for (0..10_000) |_| {
+        @memcpy(&text_buffer, response);
+        for (0..random.intRangeAtMost(u32, 1, 8)) |_| {
+            text_buffer[random.uintLessThan(usize, text_buffer.len)] = random.int(u8);
+        }
+        switch (parse(&text_buffer)) {
+            .incomplete, .invalid => {},
+            .complete => |complete| {
+                try std.testing.expect(complete.metrics.get(.monad_total_uptime_us) != null);
+                for (std.enums.values(Metric)) |metric| {
+                    const value = complete.metrics.get(metric) orelse continue;
+                    try std.testing.expect(value < std.math.pow(u64, 10, metric_digit_count_max));
+                }
+            },
+        }
+    }
+}
