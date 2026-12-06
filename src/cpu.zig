@@ -423,6 +423,7 @@ test "Cpu.fromSamples when a value is unknown" {
     const sample_oldest: CpuSample = .{ .time_ticks_busy = 0, .time_ticks_total = 0 };
     const time_ticks_total = 200;
     const cases = [_]struct { time_ticks_busy: u64, count: ?u32, busy_count: ?u32 }{
+        .{ .time_ticks_busy = 0, .count = 2, .busy_count = 0 },
         .{ .time_ticks_busy = 50, .count = 2, .busy_count = 50 },
         .{ .time_ticks_busy = 50, .count = null, .busy_count = null },
         .{ .time_ticks_busy = 250, .count = 2, .busy_count = 200 },

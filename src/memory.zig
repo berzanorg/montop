@@ -207,6 +207,24 @@ test "Memory.fromMeminfo" {
     try std.testing.expectEqual(memory.size_total, size_parts);
 }
 
+test "Memory.fromMeminfo when the swap is free" {
+    var meminfo = meminfo_node;
+    meminfo.SwapFree = meminfo.SwapTotal;
+    const memory = Memory.fromMeminfo(&meminfo, .{
+        .hugepage_count_free_2mib = 1894,
+        .hugepage_count_free_1gib = 4,
+    });
+    try std.testing.expectEqual(0, memory.swap_size_used);
+}
+
+test "Memory.fromMeminfo when the hugepages are free" {
+    const memory = Memory.fromMeminfo(&meminfo_node, .{
+        .hugepage_count_free_2mib = 2048,
+        .hugepage_count_free_1gib = 4,
+    });
+    try std.testing.expectEqual(0, memory.hugepage_size_used);
+}
+
 test "Memory.fromMeminfo when the readings disagree" {
     var meminfo = meminfo_node;
     meminfo.Shmem = 100_000_000;

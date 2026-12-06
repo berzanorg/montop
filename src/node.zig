@@ -509,7 +509,9 @@ test "Node.fromMetrics when statesync runs" {
     }{
         .{ .target = null, .progress = null, .status = null, .block_count_remaining = null },
         .{ .target = 0, .progress = null, .status = .starting, .block_count_remaining = null },
+        .{ .target = 1, .progress = 0, .status = .statesync, .block_count_remaining = 1 },
         .{ .target = 500, .progress = 200, .status = .statesync, .block_count_remaining = 300 },
+        .{ .target = 500, .progress = 500, .status = .statesync, .block_count_remaining = 0 },
         .{ .target = 500, .progress = 600, .status = .statesync, .block_count_remaining = null },
     };
     for (cases) |case| {
