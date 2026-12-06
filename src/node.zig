@@ -16,10 +16,9 @@ pub const transactions_per_second_scale = 1;
 /// This makes 9963 mean 99.63 %.
 pub const percent_scale = 2;
 
-/// This is a total since the node started, and its growth since montop started.
-pub const Counter = struct { total: ?u64, increase: ?u64 };
-
-/// This holds `null` for a value that is unknown, too big, or not for this role.
+/// This holds `null` when unknown, too big, or not for this role.
+/// Each `_count` is a total since the node started.
+/// Each `_increase` is its growth since montop started.
 pub const Node = struct {
     role: ?enum { full_node, validator },
     status: ?enum { starting, statesync, live },
@@ -31,27 +30,35 @@ pub const Node = struct {
     block_time_ms: ?u64,
     transactions_per_second: ?u64,
     statesync_block_count_remaining: ?u64,
-    execution_lagging: Counter,
-    bad_state_root: Counter,
+    execution_lagging_count: ?u64,
+    execution_lagging_count_increase: ?u64,
+    bad_state_root_count: ?u64,
+    bad_state_root_count_increase: ?u64,
     round_percent_vote: ?u64,
     round_percent_timeout: ?u64,
     round_percent_leader: ?u64,
-    round_timeout: Counter,
-    local_timeout: Counter,
+    round_timeout_count: ?u64,
+    round_timeout_count_increase: ?u64,
+    local_timeout_count: ?u64,
+    local_timeout_count_increase: ?u64,
     vote_delay_ms_p50: ?u64,
     vote_delay_ms_p90: ?u64,
     vote_delay_ms_p99: ?u64,
     stake_percent: ?u16,
     txpool_transaction_count: ?u64,
-    txpool_drop_pool_full: Counter,
+    txpool_drop_count_pool_full: ?u64,
+    txpool_drop_count_pool_full_increase: ?u64,
     peer_count: ?u32,
     validator_count_upstream: ?u32,
     full_node_count_downstream: ?u32,
     raptorcast_group_count: ?u32,
     broadcast_latency_ms_p99: ?u64,
-    udp_error_receive: Counter,
-    udp_error_send: Counter,
-    udp_drop_egress: Counter,
+    udp_error_count_receive: ?u64,
+    udp_error_count_receive_increase: ?u64,
+    udp_error_count_send: ?u64,
+    udp_error_count_send_increase: ?u64,
+    udp_drop_count_egress: ?u64,
+    udp_drop_count_egress_increase: ?u64,
 
     comptime {
         assert(@sizeOf(Node) == 528);
@@ -84,10 +91,14 @@ pub const Node = struct {
             .block_time_ms = blockTimeMs(window),
             .transactions_per_second = transactionsPerSecond(window),
             .statesync_block_count_remaining = statesyncBlockCountRemaining(now, status),
-            .execution_lagging = session.counter(
+            .execution_lagging_count = now.get(.monad_state_consensus_events_rx_execution_lagging),
+            .execution_lagging_count_increase = session.growth(
                 .monad_state_consensus_events_rx_execution_lagging,
             ),
-            .bad_state_root = session.counter(.monad_state_consensus_events_rx_bad_state_root),
+            .bad_state_root_count = now.get(.monad_state_consensus_events_rx_bad_state_root),
+            .bad_state_root_count_increase = session.growth(
+                .monad_state_consensus_events_rx_bad_state_root,
+            ),
             .round_percent_vote = roundPercent(now, .monad_state_consensus_events_created_vote),
             .round_percent_timeout = roundPercent(
                 now,
@@ -97,8 +108,14 @@ pub const Node = struct {
                 now,
                 .monad_state_consensus_events_creating_proposal,
             ),
-            .round_timeout = session.counter(.monad_state_consensus_events_enter_new_round_tc),
-            .local_timeout = session.counter(.monad_state_consensus_events_local_timeout),
+            .round_timeout_count = now.get(.monad_state_consensus_events_enter_new_round_tc),
+            .round_timeout_count_increase = session.growth(
+                .monad_state_consensus_events_enter_new_round_tc,
+            ),
+            .local_timeout_count = now.get(.monad_state_consensus_events_local_timeout),
+            .local_timeout_count_increase = session.growth(
+                .monad_state_consensus_events_local_timeout,
+            ),
             .vote_delay_ms_p50 = voteDelayMs(
                 now.get(.monad_state_vote_delay_ready_after_timer_start_p50_ms),
             ),
@@ -111,7 +128,10 @@ pub const Node = struct {
             // Basis points are already hundredths of a percent.
             .stake_percent = narrow(u16, now.get(.monad_state_node_state_self_stake_bps)),
             .txpool_transaction_count = now.get(.monad_bft_txpool_pool_tracked_txs),
-            .txpool_drop_pool_full = session.counter(.monad_bft_txpool_pool_drop_pool_full),
+            .txpool_drop_count_pool_full = now.get(.monad_bft_txpool_pool_drop_pool_full),
+            .txpool_drop_count_pool_full_increase = session.growth(
+                .monad_bft_txpool_pool_drop_pool_full,
+            ),
             .peer_count = count(now, .monad_peer_disc_num_peers),
             .validator_count_upstream = count(now, .monad_peer_disc_num_upstream_validators),
             .full_node_count_downstream = count(now, .monad_peer_disc_num_downstream_fullnodes),
@@ -120,9 +140,16 @@ pub const Node = struct {
                 .monad_bft_raptorcast_secondary_client_num_current_groups,
             ),
             .broadcast_latency_ms_p99 = broadcastLatencyMs(now, role),
-            .udp_error_receive = session.counter(.monad_dataplane_udp_total_receive_errors),
-            .udp_error_send = session.counter(.monad_dataplane_udp_total_send_errors),
-            .udp_drop_egress = session.counter(.monad_dataplane_udp_total_egress_messages_dropped),
+            .udp_error_count_receive = now.get(.monad_dataplane_udp_total_receive_errors),
+            .udp_error_count_receive_increase = session.growth(
+                .monad_dataplane_udp_total_receive_errors,
+            ),
+            .udp_error_count_send = now.get(.monad_dataplane_udp_total_send_errors),
+            .udp_error_count_send_increase = session.growth(.monad_dataplane_udp_total_send_errors),
+            .udp_drop_count_egress = now.get(.monad_dataplane_udp_total_egress_messages_dropped),
+            .udp_drop_count_egress_increase = session.growth(
+                .monad_dataplane_udp_total_egress_messages_dropped,
+            ),
         };
         node.clearOtherRole();
         return node;
@@ -134,7 +161,8 @@ pub const Node = struct {
             node.round_percent_leader = null;
             node.stake_percent = null;
             node.txpool_transaction_count = null;
-            node.txpool_drop_pool_full = .{ .total = null, .increase = null };
+            node.txpool_drop_count_pool_full = null;
+            node.txpool_drop_count_pool_full_increase = null;
             node.full_node_count_downstream = null;
         }
         if (node.role != .full_node) {
@@ -192,10 +220,6 @@ const Window = struct {
         const start = window_start.get(metric) orelse return null;
         const end = window.end.get(metric) orelse return null;
         return if (end < start) null else end - start;
-    }
-
-    fn counter(window: Window, metric: Metric) Counter {
-        return .{ .total = window.end.get(metric), .increase = window.growth(metric) };
     }
 };
 
@@ -360,27 +384,35 @@ test "Node.fromMetrics" {
         .block_time_ms = 3000,
         .transactions_per_second = 13333,
         .statesync_block_count_remaining = null,
-        .execution_lagging = .{ .total = 1451, .increase = 3 },
-        .bad_state_root = .{ .total = 0, .increase = 0 },
+        .execution_lagging_count = 1451,
+        .execution_lagging_count_increase = 3,
+        .bad_state_root_count = 0,
+        .bad_state_root_count_increase = 0,
         .round_percent_vote = 9963,
         .round_percent_timeout = 12,
         .round_percent_leader = null,
-        .round_timeout = .{ .total = 1768, .increase = 0 },
-        .local_timeout = .{ .total = 2033, .increase = 3 },
+        .round_timeout_count = 1768,
+        .round_timeout_count_increase = 0,
+        .local_timeout_count = 2033,
+        .local_timeout_count_increase = 3,
         .vote_delay_ms_p50 = 76,
         .vote_delay_ms_p90 = 190,
         .vote_delay_ms_p99 = 295,
         .stake_percent = null,
         .txpool_transaction_count = null,
-        .txpool_drop_pool_full = .{ .total = null, .increase = null },
+        .txpool_drop_count_pool_full = null,
+        .txpool_drop_count_pool_full_increase = null,
         .peer_count = 226,
         .validator_count_upstream = 3,
         .full_node_count_downstream = null,
         .raptorcast_group_count = 3,
         .broadcast_latency_ms_p99 = 149,
-        .udp_error_receive = .{ .total = 0, .increase = 0 },
-        .udp_error_send = .{ .total = 0, .increase = 0 },
-        .udp_drop_egress = .{ .total = 0, .increase = 0 },
+        .udp_error_count_receive = 0,
+        .udp_error_count_receive_increase = 0,
+        .udp_error_count_send = 0,
+        .udp_error_count_send_increase = 0,
+        .udp_drop_count_egress = 0,
+        .udp_drop_count_egress_increase = 0,
     }, node);
 }
 
@@ -407,7 +439,8 @@ test "Node.fromMetrics when the node is a validator" {
     try std.testing.expectEqual(500, node.round_percent_leader);
     try std.testing.expectEqual(120, node.stake_percent);
     try std.testing.expectEqual(10, node.txpool_transaction_count);
-    try std.testing.expectEqual(Counter{ .total = 2, .increase = 0 }, node.txpool_drop_pool_full);
+    try std.testing.expectEqual(2, node.txpool_drop_count_pool_full);
+    try std.testing.expectEqual(0, node.txpool_drop_count_pool_full_increase);
     try std.testing.expectEqual(5, node.full_node_count_downstream);
     try std.testing.expectEqual(null, node.validator_count_upstream);
     try std.testing.expectEqual(null, node.raptorcast_group_count);
@@ -469,8 +502,10 @@ test "Node.fromMetrics when a counter goes down" {
         .window_start = null,
         .block_change_uptime_us = null,
     });
-    try std.testing.expectEqual(Counter{ .total = 1451, .increase = null }, node.execution_lagging);
-    try std.testing.expectEqual(Counter{ .total = 2033, .increase = null }, node.local_timeout);
+    try std.testing.expectEqual(1451, node.execution_lagging_count);
+    try std.testing.expectEqual(null, node.execution_lagging_count_increase);
+    try std.testing.expectEqual(2033, node.local_timeout_count);
+    try std.testing.expectEqual(null, node.local_timeout_count_increase);
 }
 
 test "Node.fromMetrics when the window is missing" {
@@ -561,8 +596,8 @@ test "Node.fromMetrics when the metrics are random" {
             try std.testing.expectEqual(null, node.stake_percent);
             try std.testing.expectEqual(null, node.txpool_transaction_count);
             try std.testing.expectEqual(null, node.full_node_count_downstream);
-            try std.testing.expectEqual(null, node.txpool_drop_pool_full.total);
-            try std.testing.expectEqual(null, node.txpool_drop_pool_full.increase);
+            try std.testing.expectEqual(null, node.txpool_drop_count_pool_full);
+            try std.testing.expectEqual(null, node.txpool_drop_count_pool_full_increase);
         }
         if (node.role != .full_node) {
             try std.testing.expectEqual(null, node.validator_count_upstream);
