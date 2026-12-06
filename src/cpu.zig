@@ -1,4 +1,4 @@
-//! This reads the CPUs from `/proc/stat`, `/proc/loadavg`, the CPUID brand, and k10temp.
+//! This makes `Cpu` from `/proc/stat`, `/proc/loadavg`, CPUID, and the k10temp and cpufreq files.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -11,10 +11,13 @@ pub const cpu_count_max = 128;
 /// This makes 210 mean 2.10 busy CPUs.
 pub const busy_count_scale = 2;
 
+/// This makes 450 mean 4.50 GHz, since the readings are too rough for a third decimal.
+pub const frequency_ghz_scale = 2;
+
 /// This is the longest CPUID brand, 3 leaves of 16 bytes (`arch/x86/kernel/cpu/common.c`).
 pub const brand_size_max = 48;
 
-/// This is the `cpu` line and the CPU count of one `/proc/stat` (`fs/proc/stat.c`).
+/// This is the `cpu` line and the `cpuN` lines of one `/proc/stat` (`fs/proc/stat.c`).
 pub const ProcStat = struct {
     /// This is time the CPUs spent working, in `USER_HZ` ticks of 1/100 s (`man 5 proc`).
     time_ticks_busy: u64,
@@ -22,24 +25,31 @@ pub const ProcStat = struct {
     time_ticks_total: u64,
     /// This is `null` when the `cpuN` lines are cut or bad.
     cpu_count: ?u32,
+    /// This is each CPU's busy time by CPU number, `null` for an offline CPU or a bad list.
+    cpu_time_ticks_busy: [cpu_count_max]?u64,
 };
 
 /// This returns `null` without a whole `cpu` line.
-/// A cut `cpuN` list only makes the count `null`.
+/// A cut or bad `cpuN` list still gives the `cpu` line, with `cpu_count` and each CPU `null`.
 pub fn parseProcStat(text: []const u8) ?ProcStat {
     const total_line, const rest = std.mem.cutScalar(u8, text, '\n') orelse return null;
     const fields = std.mem.cutPrefix(u8, total_line, "cpu ") orelse return null;
     const time_ticks = parseTimeTicks(fields) orelse return null;
+    var cpu_time_ticks_busy: [cpu_count_max]?u64 = @splat(null);
+    const cpu_count = parseCpuLines(rest, &cpu_time_ticks_busy);
+    if (cpu_count == null) cpu_time_ticks_busy = @splat(null);
     return .{
         .time_ticks_busy = time_ticks.busy,
         .time_ticks_total = time_ticks.total,
-        .cpu_count = parseCpuCount(rest),
+        .cpu_count = cpu_count,
+        .cpu_time_ticks_busy = cpu_time_ticks_busy,
     };
 }
 
-/// This counts the `cpuN` lines, one per online CPU (`fs/proc/stat.c`).
+/// This reads the `cpuN` lines, one per online CPU (`fs/proc/stat.c`), and returns their count.
 /// The numbers rise and skip offline CPUs.
-fn parseCpuCount(text: []const u8) ?u32 {
+/// It sets only the CPUs it reads.
+fn parseCpuLines(text: []const u8, cpu_time_ticks_busy: *[cpu_count_max]?u64) ?u32 {
     var cpu_count: u32 = 0;
     var cpu_previous: ?u64 = null;
     var rest = text;
@@ -51,7 +61,7 @@ fn parseCpuCount(text: []const u8) ?u32 {
         if (cpu_previous) |previous| {
             if (cpu <= previous) return null;
         }
-        _ = parseTimeTicks(fields) orelse return null;
+        cpu_time_ticks_busy[cpu] = (parseTimeTicks(fields) orelse return null).busy;
         cpu_previous = cpu;
         cpu_count += 1;
         assert(cpu_count <= cpu_count_max);
@@ -149,8 +159,68 @@ fn isModelEnd(word: []const u8) bool {
     return false;
 }
 
-/// This is one reading of the `cpu` line.
-pub const CpuSample = struct { time_ticks_busy: u64, time_ticks_total: u64 };
+/// A CPU that has not run for 20 ms shows one of these instead of its clock.
+/// Linux 6.8 shows `cpuinfo_min_freq`, and later versions show `scaling_min_freq`.
+/// The sources are `arch/x86/kernel/cpu/aperfmperf.c` and `drivers/cpufreq/amd-pstate.c`.
+pub const FrequencyPlaceholders = struct { scaling_min_freq: u32, cpuinfo_min_freq: u32 };
+
+/// This is the most that one CPU may add to a sum in one 250 ms tick.
+/// A window has at most `sample_count_max` samples of at most `cpu_count_max` CPUs.
+/// So a window adds less than 2^64, and newest minus oldest is exact even after a wrap.
+/// A real CPU adds about 25 `USER_HZ` ticks times 5,000,000 kHz in one tick.
+const khz_time_ticks_max = std.math.maxInt(u64) / (cpu_count_max * constants.sample_count_max);
+
+comptime {
+    assert(khz_time_ticks_max * cpu_count_max * constants.sample_count_max <= std.math.maxInt(u64));
+}
+
+/// These are running sums of the counted `scaling_cur_freq` readings.
+/// They wrap, so a long run never overflows.
+pub const FrequencySums = struct {
+    /// This is the busy time of the counted readings.
+    time_ticks: u64,
+    /// This is each counted reading in kHz times its busy time.
+    khz_time_ticks: u64,
+
+    /// This adds each CPU's reading, weighted by its busy time since the previous tick.
+    pub fn add(frequency_sums: FrequencySums, options: struct {
+        proc_stat_previous: *const ProcStat,
+        proc_stat: *const ProcStat,
+        frequencies_khz: *const [cpu_count_max]?u32,
+        /// This is all `null` on a machine without `amd-pstate-epp`, so nothing is counted.
+        placeholders: *const [cpu_count_max]?FrequencyPlaceholders,
+    }) FrequencySums {
+        var frequency_sums_next = frequency_sums;
+        for (0..cpu_count_max) |cpu| {
+            const time_ticks_busy = options.proc_stat.cpu_time_ticks_busy[cpu] orelse continue;
+            const time_ticks_busy_previous =
+                options.proc_stat_previous.cpu_time_ticks_busy[cpu] orelse continue;
+            const frequency_khz = options.frequencies_khz[cpu] orelse continue;
+            const placeholders = options.placeholders[cpu] orelse continue;
+            // A 0 reading is bad.
+            if (frequency_khz == 0) continue;
+            if (frequency_khz == placeholders.scaling_min_freq) continue;
+            if (frequency_khz == placeholders.cpuinfo_min_freq) continue;
+
+            // A busy time that went down is bad, so the CPU is skipped.
+            const time_ticks =
+                std.math.sub(u64, time_ticks_busy, time_ticks_busy_previous) catch continue;
+            const khz_time_ticks = std.math.mul(u64, time_ticks, frequency_khz) catch continue;
+            if (khz_time_ticks > khz_time_ticks_max) continue;
+            assert(time_ticks <= khz_time_ticks);
+            frequency_sums_next.time_ticks +%= time_ticks;
+            frequency_sums_next.khz_time_ticks +%= khz_time_ticks;
+        }
+        return frequency_sums_next;
+    }
+};
+
+/// This is one tick's `cpu` line and frequency sums.
+pub const CpuSample = struct {
+    time_ticks_busy: u64,
+    time_ticks_total: u64,
+    frequency_sums: FrequencySums,
+};
 
 /// This holds what the CPU panel shows, each value `null` when unknown.
 pub const Cpu = struct {
@@ -158,11 +228,13 @@ pub const Cpu = struct {
     count: ?u32,
     /// This is the number of busy CPUs, with `busy_count_scale` decimals.
     busy_count: ?u32,
+    /// This is the clock of the CPUs while busy, with `frequency_ghz_scale` decimals.
+    frequency_ghz: ?u32,
     temperature_millicelsius: ?u32,
     thread_count: ?u32,
 
     comptime {
-        assert(@sizeOf(Cpu) == 48);
+        assert(@sizeOf(Cpu) == 56);
     }
 
     pub fn fromSamples(samples: []const ?CpuSample, options: struct {
@@ -181,6 +253,7 @@ pub const Cpu = struct {
             .model = options.model,
             .count = options.count,
             .busy_count = busyCount(samples, options.count),
+            .frequency_ghz = frequencyGhz(samples),
             .temperature_millicelsius = options.temperature_millicelsius,
             .thread_count = options.thread_count,
         };
@@ -206,6 +279,32 @@ fn busyCount(samples: []const ?CpuSample, cpu_count: ?u32) ?u32 {
         const busy_count = @min(busy * busy_count_max / total, busy_count_max);
         // The clamp keeps this at most `busy_count_max`, which is a `u32`.
         return @intCast(busy_count);
+    }
+    return null;
+}
+
+/// This is the busy-time-weighted average of the readings in the window, rounded.
+/// It is turbostat's `Bzy_MHz`, estimated without root.
+fn frequencyGhz(samples: []const ?CpuSample) ?u32 {
+    assert(samples.len <= constants.sample_count_max);
+    if (samples.len == 0) return null;
+    const newest = samples[samples.len - 1] orelse return null;
+    for (samples[0 .. samples.len - 1]) |sample| {
+        const oldest = sample orelse continue;
+        const time_ticks: u128 =
+            newest.frequency_sums.time_ticks -% oldest.frequency_sums.time_ticks;
+        if (time_ticks == 0) return null;
+        const khz_time_ticks: u128 =
+            newest.frequency_sums.khz_time_ticks -% oldest.frequency_sums.khz_time_ticks;
+        // Each counted reading is from 1 kHz to `maxInt(u32)` kHz, so the average is too.
+        assert(khz_time_ticks >= time_ticks);
+        assert(khz_time_ticks <= time_ticks * std.math.maxInt(u32));
+        const khz_per_ghz = 1_000_000;
+        const step_khz = khz_per_ghz / comptime std.math.pow(u128, 10, frequency_ghz_scale);
+        const divisor = time_ticks * step_khz;
+        // Half the divisor rounds to the nearest step.
+        // The asserts keep this at most 429497.
+        return @intCast((khz_time_ticks + divisor / 2) / divisor);
     }
     return null;
 }
@@ -237,24 +336,48 @@ const proc_stat_node: ProcStat = .{
     .time_ticks_busy = 665917657,
     .time_ticks_total = 1703078714,
     .cpu_count = 16,
+    .cpu_time_ticks_busy = cpuArray(u64, &.{
+        6660327, 108016444, 107997508, 108002933, 108002085, 108000996, 107687736, 969169,
+        3461210, 2017082,   1823814,   2181211,   264998,    243361,    361182,    227583,
+    }),
 };
+
+/// This fills the first CPUs with `values` and the rest with `null`.
+fn cpuArray(comptime T: type, values: []const ?T) [cpu_count_max]?T {
+    assert(values.len <= cpu_count_max);
+    var array: [cpu_count_max]?T = @splat(null);
+    @memcpy(array[0..values.len], values);
+    return array;
+}
 
 test "parseProcStat" {
     try std.testing.expectEqual(proc_stat_node, parseProcStat(proc_stat_text));
 }
 
 test "parseProcStat when a line is bad" {
-    const total = "cpu  1 2 3 4 5 6 7 8 9 10\n";
+    const fields = " 1 2 3 4 5 6 7 8 9 10\n";
+    const total = "cpu " ++ fields;
     const zeros = " 0 0 0 0 0 0 0 0 0 0\n";
-    const cases = [_]struct { text: []const u8, cpu_count: u32 }{
-        .{ .text = total ++ "intr 0\n", .cpu_count = 0 },
-        .{ .text = total ++ "cpu127" ++ zeros ++ "intr 0\n", .cpu_count = 1 },
+    var cpu_time_ticks_busy_last: [cpu_count_max]?u64 = @splat(null);
+    cpu_time_ticks_busy_last[cpu_count_max - 1] = 27;
+    const cases = [_]struct {
+        text: []const u8,
+        cpu_count: u32,
+        cpu_time_ticks_busy: [cpu_count_max]?u64,
+    }{
+        .{ .text = total ++ "intr 0\n", .cpu_count = 0, .cpu_time_ticks_busy = @splat(null) },
+        .{
+            .text = total ++ "cpu127" ++ fields ++ "intr 0\n",
+            .cpu_count = 1,
+            .cpu_time_ticks_busy = cpu_time_ticks_busy_last,
+        },
     };
     for (cases) |case| {
         const expected: ProcStat = .{
             .time_ticks_busy = 27,
             .time_ticks_total = 36,
             .cpu_count = case.cpu_count,
+            .cpu_time_ticks_busy = case.cpu_time_ticks_busy,
         };
         try std.testing.expectEqual(expected, parseProcStat(case.text));
     }
@@ -272,6 +395,7 @@ test "parseProcStat when a line is bad" {
             .time_ticks_busy = 27,
             .time_ticks_total = 36,
             .cpu_count = null,
+            .cpu_time_ticks_busy = @splat(null),
         };
         try std.testing.expectEqual(expected, parseProcStat(text));
     }
@@ -291,6 +415,7 @@ test "parseProcStat when a line is bad" {
 test "parseProcStat when the text is cut" {
     var proc_stat_cut = proc_stat_node;
     proc_stat_cut.cpu_count = null;
+    proc_stat_cut.cpu_time_ticks_busy = @splat(null);
     const total_line_size = std.mem.findScalar(u8, proc_stat_text, '\n').? + 1;
     const intr_start = std.mem.find(u8, proc_stat_text, "intr ").?;
     for (0..proc_stat_text.len) |size| {
@@ -316,6 +441,11 @@ test "parseProcStat when the text is damaged" {
         const proc_stat = parseProcStat(&text_buffer) orelse continue;
         try std.testing.expect(proc_stat.time_ticks_busy <= proc_stat.time_ticks_total);
         try std.testing.expect((proc_stat.cpu_count orelse 0) <= cpu_count_max);
+        var cpu_count: u32 = 0;
+        for (proc_stat.cpu_time_ticks_busy) |busy| {
+            if (busy != null) cpu_count += 1;
+        }
+        try std.testing.expectEqual(proc_stat.cpu_count orelse 0, cpu_count);
     }
 }
 
@@ -376,12 +506,178 @@ test "parseModel" {
     }
 }
 
+/// These are a node's placeholders, the same for every CPU.
+const placeholders_node: FrequencyPlaceholders = .{
+    .scaling_min_freq = 600_000,
+    .cpuinfo_min_freq = 600_000,
+};
+
+const sums_zero: FrequencySums = .{ .time_ticks = 0, .khz_time_ticks = 0 };
+
+const sums_max: FrequencySums = .{
+    .time_ticks = std.math.maxInt(u64),
+    .khz_time_ticks = std.math.maxInt(u64),
+};
+
+test "FrequencySums.add" {
+    // These are two ticks of the node, 270 ms apart.
+    // CPU 0 was busy but shows its placeholder.
+    // CPUs 9, 11, 12, 14, and 15 were not busy.
+    const proc_stat_previous: ProcStat = .{
+        .time_ticks_busy = 0,
+        .time_ticks_total = 0,
+        .cpu_count = 16,
+        .cpu_time_ticks_busy = cpuArray(u64, &.{
+            7030368, 114905627, 114885532, 114891130, 114890306, 114889213, 114560877, 1014868,
+            3649015, 2119631,   1917665,   2291079,   278445,    255442,    376663,    238459,
+        }),
+    };
+    const proc_stat: ProcStat = .{
+        .time_ticks_busy = 0,
+        .time_ticks_total = 0,
+        .cpu_count = 16,
+        .cpu_time_ticks_busy = cpuArray(u64, &.{
+            7030370, 114905654, 114885558, 114891156, 114890331, 114889239, 114560903, 1014869,
+            3649018, 2119631,   1917666,   2291079,   278445,    255444,    376663,    238459,
+        }),
+    };
+    const frequencies_khz = cpuArray(u32, &.{
+        600000,  4557314, 4557316, 4557298, 4557299, 4557291, 4557297, 4553942,
+        1866551, 4263502, 3359515, 4313461, 4310680, 4310775, 4312517, 4312273,
+    });
+    const placeholders_online: [16]?FrequencyPlaceholders = @splat(placeholders_node);
+    const placeholders = cpuArray(FrequencyPlaceholders, &placeholders_online);
+    // The node ran at 4.50 GHz.
+    const cases = [_]struct { sums: FrequencySums, sums_next: FrequencySums }{
+        .{ .sums = sums_zero, .sums_next = .{ .time_ticks = 163, .khz_time_ticks = 733073865 } },
+        .{ .sums = sums_max, .sums_next = .{ .time_ticks = 162, .khz_time_ticks = 733073864 } },
+    };
+    for (cases) |case| {
+        const sums_next = case.sums.add(.{
+            .proc_stat_previous = &proc_stat_previous,
+            .proc_stat = &proc_stat,
+            .frequencies_khz = &frequencies_khz,
+            .placeholders = &placeholders,
+        });
+        try std.testing.expectEqual(case.sums_next, sums_next);
+    }
+}
+
+test "FrequencySums.add when a CPU is skipped" {
+    // CPU 1 counts in every case: 2 ticks at 4.50 GHz.
+    const sums_cpu_1: FrequencySums = .{ .time_ticks = 2, .khz_time_ticks = 9_000_000 };
+    const frequency_khz = 4_500_000;
+
+    // CPU 0 adds nothing when it is offline or its busy time did not grow.
+    for ([_]struct { time_ticks_busy_previous: ?u64, time_ticks_busy: ?u64 }{
+        .{ .time_ticks_busy_previous = null, .time_ticks_busy = 12 },
+        .{ .time_ticks_busy_previous = 10, .time_ticks_busy = null },
+        .{ .time_ticks_busy_previous = 12, .time_ticks_busy = 12 },
+        .{ .time_ticks_busy_previous = 12, .time_ticks_busy = 10 },
+    }) |busy| {
+        const sums = addTwoCpus(.{
+            .time_ticks_busy_previous = busy.time_ticks_busy_previous,
+            .time_ticks_busy = busy.time_ticks_busy,
+            .frequency_khz = frequency_khz,
+            .placeholders = placeholders_node,
+        });
+        try std.testing.expectEqual(sums_cpu_1, sums);
+    }
+
+    // The reading is missing, 0, or one of two different placeholders.
+    for ([_]?u32{ null, 0, 700_000, 600_000 }) |reading_khz| {
+        const sums = addTwoCpus(.{
+            .time_ticks_busy_previous = 10,
+            .time_ticks_busy = 12,
+            .frequency_khz = reading_khz,
+            .placeholders = .{ .scaling_min_freq = 700_000, .cpuinfo_min_freq = 600_000 },
+        });
+        try std.testing.expectEqual(sums_cpu_1, sums);
+    }
+
+    // The CPU has no placeholders, as on a machine that is not supported.
+    const sums_unsupported = addTwoCpus(.{
+        .time_ticks_busy_previous = 10,
+        .time_ticks_busy = 12,
+        .frequency_khz = frequency_khz,
+        .placeholders = null,
+    });
+    try std.testing.expectEqual(sums_cpu_1, sums_unsupported);
+
+    // The product of busy time and reading is over the limit or a `u64`.
+    for ([_]struct { time_ticks_busy: u64, frequency_khz: u32 }{
+        .{ .time_ticks_busy = khz_time_ticks_max + 1, .frequency_khz = 1 },
+        .{ .time_ticks_busy = std.math.maxInt(u64), .frequency_khz = 2 },
+    }) |reading| {
+        const sums = addTwoCpus(.{
+            .time_ticks_busy_previous = 0,
+            .time_ticks_busy = reading.time_ticks_busy,
+            .frequency_khz = reading.frequency_khz,
+            .placeholders = placeholders_node,
+        });
+        try std.testing.expectEqual(sums_cpu_1, sums);
+    }
+
+    // A product exactly at the limit still counts.
+    const sums_max_counted = addTwoCpus(.{
+        .time_ticks_busy_previous = 0,
+        .time_ticks_busy = khz_time_ticks_max,
+        .frequency_khz = 1,
+        .placeholders = placeholders_node,
+    });
+    const sums_max_expected: FrequencySums = .{
+        .time_ticks = khz_time_ticks_max + 2,
+        .khz_time_ticks = khz_time_ticks_max + 9_000_000,
+    };
+    try std.testing.expectEqual(sums_max_expected, sums_max_counted);
+}
+
+/// This returns the sums of CPU 0 from `options` and CPU 1, which always counts.
+fn addTwoCpus(options: struct {
+    time_ticks_busy_previous: ?u64,
+    time_ticks_busy: ?u64,
+    frequency_khz: ?u32,
+    placeholders: ?FrequencyPlaceholders,
+}) FrequencySums {
+    const proc_stat_previous: ProcStat = .{
+        .time_ticks_busy = 0,
+        .time_ticks_total = 0,
+        .cpu_count = 2,
+        .cpu_time_ticks_busy = cpuArray(u64, &.{ options.time_ticks_busy_previous, 10 }),
+    };
+    const proc_stat: ProcStat = .{
+        .time_ticks_busy = 0,
+        .time_ticks_total = 0,
+        .cpu_count = 2,
+        .cpu_time_ticks_busy = cpuArray(u64, &.{ options.time_ticks_busy, 12 }),
+    };
+    const frequencies_khz = cpuArray(u32, &.{ options.frequency_khz, 4_500_000 });
+    const placeholders = cpuArray(
+        FrequencyPlaceholders,
+        &.{ options.placeholders, placeholders_node },
+    );
+    return sums_zero.add(.{
+        .proc_stat_previous = &proc_stat_previous,
+        .proc_stat = &proc_stat,
+        .frequencies_khz = &frequencies_khz,
+        .placeholders = &placeholders,
+    });
+}
+
 test "Cpu.fromSamples" {
     const samples = [_]?CpuSample{
         null,
-        .{ .time_ticks_busy = 1000, .time_ticks_total = 4000 },
-        .{ .time_ticks_busy = 1200, .time_ticks_total = 4400 },
-        .{ .time_ticks_busy = 1630, .time_ticks_total = 5200 },
+        .{
+            .time_ticks_busy = 1000,
+            .time_ticks_total = 4000,
+            .frequency_sums = .{ .time_ticks = 100, .khz_time_ticks = 400_000_000 },
+        },
+        null,
+        .{
+            .time_ticks_busy = 1630,
+            .time_ticks_total = 5200,
+            .frequency_sums = .{ .time_ticks = 300, .khz_time_ticks = 1_300_000_000 },
+        },
     };
     const cpu = Cpu.fromSamples(&samples, .{
         .model = "Ryzen 9 9955HX",
@@ -393,6 +689,7 @@ test "Cpu.fromSamples" {
     try std.testing.expectEqualStrings("Ryzen 9 9955HX", model);
     try std.testing.expectEqual(16, cpu.count);
     try std.testing.expectEqual(840, cpu.busy_count);
+    try std.testing.expectEqual(450, cpu.frequency_ghz);
     try std.testing.expectEqual(51000, cpu.temperature_millicelsius);
     try std.testing.expectEqual(453, cpu.thread_count);
 }
@@ -400,15 +697,15 @@ test "Cpu.fromSamples" {
 test "Cpu.fromSamples when a value is unknown" {
     for ([_][]const ?CpuSample{
         &.{},
-        &.{.{ .time_ticks_busy = 1, .time_ticks_total = 2 }},
-        &.{ .{ .time_ticks_busy = 0, .time_ticks_total = 0 }, null },
+        &.{.{ .time_ticks_busy = 1, .time_ticks_total = 2, .frequency_sums = sums_zero }},
+        &.{ .{ .time_ticks_busy = 0, .time_ticks_total = 0, .frequency_sums = sums_zero }, null },
         &.{
-            .{ .time_ticks_busy = 9, .time_ticks_total = 9 },
-            .{ .time_ticks_busy = 5, .time_ticks_total = 20 },
+            .{ .time_ticks_busy = 9, .time_ticks_total = 9, .frequency_sums = sums_zero },
+            .{ .time_ticks_busy = 5, .time_ticks_total = 20, .frequency_sums = sums_zero },
         },
         &.{
-            .{ .time_ticks_busy = 0, .time_ticks_total = 9 },
-            .{ .time_ticks_busy = 5, .time_ticks_total = 9 },
+            .{ .time_ticks_busy = 0, .time_ticks_total = 9, .frequency_sums = sums_zero },
+            .{ .time_ticks_busy = 5, .time_ticks_total = 9, .frequency_sums = sums_zero },
         },
     }) |samples| {
         const cpu = Cpu.fromSamples(samples, .{
@@ -418,9 +715,14 @@ test "Cpu.fromSamples when a value is unknown" {
             .temperature_millicelsius = null,
         });
         try std.testing.expectEqual(null, cpu.busy_count);
+        try std.testing.expectEqual(null, cpu.frequency_ghz);
     }
 
-    const sample_oldest: CpuSample = .{ .time_ticks_busy = 0, .time_ticks_total = 0 };
+    const sample_oldest: CpuSample = .{
+        .time_ticks_busy = 0,
+        .time_ticks_total = 0,
+        .frequency_sums = sums_zero,
+    };
     const time_ticks_total = 200;
     const cases = [_]struct { time_ticks_busy: u64, count: ?u32, busy_count: ?u32 }{
         .{ .time_ticks_busy = 0, .count = 2, .busy_count = 0 },
@@ -432,6 +734,7 @@ test "Cpu.fromSamples when a value is unknown" {
         const sample_newest: CpuSample = .{
             .time_ticks_busy = case.time_ticks_busy,
             .time_ticks_total = time_ticks_total,
+            .frequency_sums = sums_zero,
         };
         const cpu = Cpu.fromSamples(&.{ sample_oldest, sample_newest }, .{
             .model = null,
@@ -440,5 +743,51 @@ test "Cpu.fromSamples when a value is unknown" {
             .temperature_millicelsius = null,
         });
         try std.testing.expectEqual(case.busy_count, cpu.busy_count);
+    }
+}
+
+test "Cpu.fromSamples when the frequency is at a limit" {
+    const cases = [_]struct {
+        sums_oldest: FrequencySums,
+        sums_newest: FrequencySums,
+        frequency_ghz: ?u32,
+    }{
+        .{
+            .sums_oldest = sums_zero,
+            .sums_newest = .{ .time_ticks = 1, .khz_time_ticks = 4_494_999 },
+            .frequency_ghz = 449,
+        },
+        .{
+            .sums_oldest = sums_zero,
+            .sums_newest = .{ .time_ticks = 1, .khz_time_ticks = 4_495_000 },
+            .frequency_ghz = 450,
+        },
+        .{
+            .sums_oldest = sums_max,
+            .sums_newest = .{ .time_ticks = 0, .khz_time_ticks = 4_499_999 },
+            .frequency_ghz = 450,
+        },
+        .{
+            .sums_oldest = sums_zero,
+            .sums_newest = .{ .time_ticks = 0, .khz_time_ticks = 4_500_000 },
+            .frequency_ghz = null,
+        },
+        .{
+            .sums_oldest = sums_zero,
+            .sums_newest = .{ .time_ticks = 1, .khz_time_ticks = std.math.maxInt(u32) },
+            .frequency_ghz = 429_497,
+        },
+    };
+    for (cases) |case| {
+        const cpu = Cpu.fromSamples(&.{
+            .{ .time_ticks_busy = 0, .time_ticks_total = 0, .frequency_sums = case.sums_oldest },
+            .{ .time_ticks_busy = 0, .time_ticks_total = 0, .frequency_sums = case.sums_newest },
+        }, .{
+            .model = null,
+            .count = null,
+            .thread_count = null,
+            .temperature_millicelsius = null,
+        });
+        try std.testing.expectEqual(case.frequency_ghz, cpu.frequency_ghz);
     }
 }

@@ -11,7 +11,7 @@ Follow these rules, based on [TigerStyle](https://tigerstyle.dev) and
 - Capitalize only the first letter of an acronym, like `CpuTime` and `addInvalidUtf8`.
 - Write whole words, like `character`, except `cli`, `err`, `io`, `max`, `min`, `ms`, and `us`.
 - Copy Linux and Monad names exactly, like `MemTotal` and `monad_total_uptime_us`.
-- Use `_ms` or `_us` for time, `_size` for bytes, and `_count` for items, like `tick_ms`.
+- Use `_ms` or `_us` for time, `_size` for bytes, `_count` for items, or a unit symbol, like `_khz`.
 - Put the thing first, then the unit, then the qualifier, like `file_count_max`.
 - Keep a count and how much it grew in two fields, like `error_count` and `error_count_increase`.
 - Name a helper after its caller, like `tidyFile` for `tidy`, unless it is a general check.
