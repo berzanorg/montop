@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const constants = @import("constants.zig");
 const stdx = @import("stdx.zig");
 
 /// This is the field count of a block `stat` line (`block/genhd.c`).
@@ -121,6 +122,7 @@ fn diskSizeUsed(options: struct { total: ?u64, used: ?u64 }) ?u64 {
 /// So a drop in any count starts the window again.
 /// It is `null` when there are no samples or the newest is unknown.
 fn windowFromSamples(samples: []const DiskStatSample) ?[]const DiskStatSample {
+    assert(samples.len <= constants.sample_count_max);
     if (samples.len == 0) return null;
     for (samples[0 .. samples.len - 1], samples[1..]) |earlier, later| {
         assert(earlier.time_ms <= later.time_ms);
@@ -152,6 +154,7 @@ fn isDrop(options: struct { earlier: DiskStat, later: DiskStat }) bool {
 /// This is the slowest latency between two neighbour samples of the window.
 /// It is `null` when no gap has a latency.
 fn readLatencyUsMax(window: []const DiskStatSample) ?u32 {
+    assert(window.len <= constants.sample_count_max);
     assert(window.len > 0);
     var latency_us_max: ?u32 = null;
     for (window[0 .. window.len - 1], window[1..]) |earlier_sample, later_sample| {

@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const constants = @import("constants.zig");
 const stdx = @import("stdx.zig");
 
 /// This fits 64 cores with 2 threads each, like a Threadripper PRO 7985WX.
@@ -184,6 +185,7 @@ pub const Cpu = struct {
 
 /// This is the busy share of the CPU time in the window, times the CPU count.
 fn busyCount(samples: []const ?CpuSample, cpu_count: ?u32) ?u32 {
+    assert(samples.len <= constants.sample_count_max);
     const count = cpu_count orelse return null;
     assert(count <= cpu_count_max);
 

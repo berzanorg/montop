@@ -1,0 +1,21 @@
+//! These are the limits that several files use.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+/// This is the time between two samples.
+/// Four samples a second keep the screen live and the node's load light.
+const tick_ms = 250;
+
+/// This is the time the rates look back over.
+/// Three seconds smooths one slow sample and still shows a change quickly.
+const window_ms = 3_000;
+
+/// This is one sample per tick over the window, both ends included.
+pub const sample_count_max = window_ms / tick_ms + 1;
+
+comptime {
+    assert(window_ms % tick_ms == 0);
+    // A rate needs at least one gap.
+    assert(sample_count_max >= 2);
+}

@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const constants = @import("constants.zig");
 const stdx = @import("stdx.zig");
 
 /// This fits the header and 31 routes of `/proc/net/route`.
@@ -230,6 +231,7 @@ pub const Network = struct {
         /// This holds the counters at the start, taken again after a count drops.
         baseline: ?LinkStats,
     }) Network {
+        assert(samples.len <= constants.sample_count_max);
         if (samples.len == 0) return unknown;
         for (samples[0 .. samples.len - 1], samples[1..]) |earlier, later| {
             assert(earlier.time_ms <= later.time_ms);
@@ -272,6 +274,7 @@ fn bytesPerSecond(
     samples: []const NetworkSample,
     comptime field: std.meta.FieldEnum(LinkStats),
 ) ?u64 {
+    assert(samples.len <= constants.sample_count_max);
     var window_start: ?Reading = null;
     var window_end: ?Reading = null;
     for (samples) |sample| {
