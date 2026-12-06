@@ -41,4 +41,7 @@ Tidy fails when:
   `the text is cut`.
 - Give each action one general test without a case.
 - Use a fixed seed for random input.
+- Name a table `cases` and give its rows named fields, without defaults, for only what changes.
+- Name a value that many rows share above the table, like `const ok = "HTTP/1.1 200 OK\r\n";`.
+- Loop over inputs with the same result in an unnamed list, like `for ([_]u8{ 1, 2 }) |count|`.
 - Skip a test with `error.SkipZigTest` when the host lacks what it needs.
