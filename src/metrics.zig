@@ -5,7 +5,7 @@ const assert = std.debug.assert;
 const stdx = @import("stdx.zig");
 
 /// This is three times the 85 KB response of monad-bft 0.16.5.
-const response_size_max = 256 * 1024;
+const response_size_max = 256 * stdx.KiB;
 
 /// This keeps every value below 2^53, so a JSON number holds it exactly.
 const metric_digit_count_max = 15;

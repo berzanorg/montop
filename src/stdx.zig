@@ -3,6 +3,11 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+/// These are sizes in bytes, named as their unit symbols.
+pub const KiB = 1 << 10;
+pub const MiB = 1 << 20;
+pub const GiB = 1 << 30;
+
 const decimal_digit_count_max = std.fmt.count("{d}", .{std.math.maxInt(u64)});
 
 /// This returns `null` unless the text is only digits, with no leading zero.

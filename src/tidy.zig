@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const stdx = @import("stdx.zig");
 
 /// The maximum number of columns in a line.
 const column_count_max = 100;
@@ -13,7 +14,7 @@ const file_count_max = 32;
 const path_size_max = 32;
 
 /// The maximum size of a file in bytes.
-const file_size_max = 128 * 1024;
+const file_size_max = 128 * stdx.KiB;
 
 const Errors = struct {
     count: u32 = 0,
@@ -94,7 +95,7 @@ fn tidyFile(io: std.Io, path: []const u8, errors: *Errors) !void {
         return err;
     };
     if (text.len > file_size_max) {
-        std.debug.print("{s}: error: file exceeds {d} KiB\n", .{ path, file_size_max / 1024 });
+        std.debug.print("{s}: error: file exceeds {d} KiB\n", .{ path, file_size_max / stdx.KiB });
         return error.FileTooBig;
     }
 

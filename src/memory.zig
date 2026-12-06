@@ -5,11 +5,11 @@ const assert = std.debug.assert;
 const stdx = @import("stdx.zig");
 
 /// These are the hugepage sizes of x86-64 (`Documentation/admin-guide/mm/hugetlbpage.rst`).
-pub const page_size_2mib = 2 * 1024 * 1024;
-pub const page_size_1gib = 1024 * 1024 * 1024;
+pub const page_size_2mib = 2 * stdx.MiB;
+pub const page_size_1gib = 1 * stdx.GiB;
 
 /// This is the largest kB value whose size in bytes fits a `u64`.
-const value_kb_max = std.math.maxInt(u64) / 1024;
+const value_kb_max = std.math.maxInt(u64) / stdx.KiB;
 
 /// This holds values from `/proc/meminfo` under the kernel's names.
 /// The kernel's kB is 1024 bytes (`fs/proc/meminfo.c`).
