@@ -8,10 +8,10 @@ const stdx = @import("stdx.zig");
 pub const page_size_2mib = 2 * stdx.MiB;
 pub const page_size_1gib = 1 * stdx.GiB;
 
-/// This is the largest kB value whose size in bytes fits a `u64`.
-const value_kb_max = std.math.maxInt(u64) / stdx.KiB;
+/// This is the largest KiB value whose size in bytes fits a `u64`.
+const value_kib_max = std.math.maxInt(u64) / stdx.KiB;
 
-/// This holds values from `/proc/meminfo` under the kernel's names.
+/// This holds values from `/proc/meminfo` under the kernel's names, in KiB.
 /// The kernel's kB is 1024 bytes (`fs/proc/meminfo.c`).
 pub const Meminfo = struct {
     MemTotal: u64,
@@ -30,9 +30,9 @@ pub const Meminfo = struct {
 pub fn parseMeminfo(text: []const u8) ?Meminfo {
     var meminfo: Meminfo = undefined;
     inline for (comptime std.meta.fieldNames(Meminfo)) |key| {
-        const value_kb = stdx.parseKeyValue(.{ .text = text, .key = key }) orelse return null;
-        if (value_kb > value_kb_max) return null;
-        @field(meminfo, key) = value_kb;
+        const value_kib = stdx.parseKeyValue(.{ .text = text, .key = key }) orelse return null;
+        if (value_kib > value_kib_max) return null;
+        @field(meminfo, key) = value_kib;
     }
     return meminfo;
 }
@@ -58,30 +58,30 @@ pub const Memory = struct {
         hugepage_count_free_1gib: ?u64,
     }) Memory {
         inline for (comptime std.meta.fieldNames(Meminfo)) |key| {
-            assert(@field(meminfo, key) <= value_kb_max);
+            assert(@field(meminfo, key) <= value_kib_max);
         }
 
         // Shared memory is in `Cached`, but it is in use (`Documentation/filesystems/proc.rst`).
-        const cache_kb = (meminfo.Buffers + meminfo.Cached + meminfo.SReclaimable) -| meminfo.Shmem;
+        const cache_kib = meminfo.Buffers + meminfo.Cached + meminfo.SReclaimable -| meminfo.Shmem;
         // The kernel reads each counter at a different moment, so the parts can exceed `MemTotal`.
-        const cache_kb_clamped = @min(cache_kb, meminfo.MemTotal);
-        const used_kb = meminfo.MemTotal -| meminfo.MemFree -| meminfo.Hugetlb -| cache_kb_clamped;
+        const cache_kib_clamped = @min(cache_kib, meminfo.MemTotal);
+        const used_kib = meminfo.MemTotal -| meminfo.MemFree -| meminfo.Hugetlb -| cache_kib;
         return .{
-            .size_total = meminfo.MemTotal * 1024,
-            .size_used = used_kb * 1024,
-            .size_cache = cache_kb_clamped * 1024,
-            .size_free = meminfo.MemFree * 1024,
-            .hugepage_size_total = meminfo.Hugetlb * 1024,
+            .size_total = meminfo.MemTotal * stdx.KiB,
+            .size_used = used_kib * stdx.KiB,
+            .size_cache = cache_kib_clamped * stdx.KiB,
+            .size_free = meminfo.MemFree * stdx.KiB,
+            .hugepage_size_total = meminfo.Hugetlb * stdx.KiB,
             .hugepage_size_used = hugepageSizeUsed(.{
-                .size_total = meminfo.Hugetlb * 1024,
+                .size_total = meminfo.Hugetlb * stdx.KiB,
                 .count_free_2mib = options.hugepage_count_free_2mib,
                 .count_free_1gib = options.hugepage_count_free_1gib,
             }),
-            .swap_size_total = meminfo.SwapTotal * 1024,
+            .swap_size_total = meminfo.SwapTotal * stdx.KiB,
             .swap_size_used = if (meminfo.SwapFree > meminfo.SwapTotal)
                 null
             else
-                (meminfo.SwapTotal - meminfo.SwapFree) * 1024,
+                (meminfo.SwapTotal - meminfo.SwapFree) * stdx.KiB,
         };
     }
 };
@@ -153,10 +153,10 @@ test "parseMeminfo when a key is missing or repeated" {
 
 test "parseMeminfo when a value is too big" {
     const rest = comptime joinLines(meminfo_lines[1..]);
-    const text_max = std.fmt.comptimePrint("MemTotal: {d} kB\n", .{value_kb_max}) ++ rest;
-    const text_over = std.fmt.comptimePrint("MemTotal: {d} kB\n", .{value_kb_max + 1}) ++ rest;
+    const text_max = std.fmt.comptimePrint("MemTotal: {d} kB\n", .{value_kib_max}) ++ rest;
+    const text_over = std.fmt.comptimePrint("MemTotal: {d} kB\n", .{value_kib_max + 1}) ++ rest;
     var expected = meminfo_node;
-    expected.MemTotal = value_kb_max;
+    expected.MemTotal = value_kib_max;
     try std.testing.expectEqual(expected, parseMeminfo(text_max));
     try std.testing.expectEqual(null, parseMeminfo(text_over));
 }
@@ -178,7 +178,7 @@ test "parseMeminfo when the text is damaged" {
         }
         const meminfo = parseMeminfo(&text_buffer) orelse continue;
         inline for (comptime std.meta.fieldNames(Meminfo)) |key| {
-            try std.testing.expect(@field(meminfo, key) <= value_kb_max);
+            try std.testing.expect(@field(meminfo, key) <= value_kib_max);
         }
         _ = Memory.fromMeminfo(&meminfo, .{
             .hugepage_count_free_2mib = random.int(u64),
@@ -243,7 +243,7 @@ test "Memory.fromMeminfo when the readings disagree" {
         .hugepage_count_free_2mib = null,
         .hugepage_count_free_1gib = 4,
     });
-    try std.testing.expectEqual(meminfo.MemTotal * 1024, memory.size_cache);
+    try std.testing.expectEqual(meminfo.MemTotal * stdx.KiB, memory.size_cache);
     try std.testing.expectEqual(0, memory.size_used);
     try std.testing.expectEqual(null, memory.hugepage_size_used);
 
