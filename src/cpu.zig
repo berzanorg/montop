@@ -169,15 +169,19 @@ pub const Cpu = struct {
         model: ?[]const u8,
         count: ?u32,
         thread_count: ?u32,
-        /// This holds Tctl, the `temp1_input` of each k10temp device (`drivers/hwmon/k10temp.c`).
-        /// There is one device per CPU socket.
-        temperatures_millicelsius: []const ?u32,
+        /// This is Tctl, the `temp1_input` of the k10temp device (`drivers/hwmon/k10temp.c`).
+        /// It is `null` unless the machine has exactly one k10temp device.
+        /// The kernel makes one device per data fabric, so one per socket from Zen 2 on.
+        /// A Zen 2 Threadripper 3970X shows one (https://lkml.org/lkml/2020/1/23/896).
+        /// A Zen 1 Threadripper or EPYC shows one per die (https://bugs.kde.org/484019).
+        /// An Intel CPU shows none.
+        temperature_millicelsius: ?u32,
     }) Cpu {
         return .{
             .model = options.model,
             .count = options.count,
             .busy_count = busyCount(samples, options.count),
-            .temperature_millicelsius = temperatureMax(options.temperatures_millicelsius),
+            .temperature_millicelsius = options.temperature_millicelsius,
             .thread_count = options.thread_count,
         };
     }
@@ -204,16 +208,6 @@ fn busyCount(samples: []const ?CpuSample, cpu_count: ?u32) ?u32 {
         return @intCast(busy_count);
     }
     return null;
-}
-
-/// This returns the hottest sensor, or `null` when one failed or there is none.
-fn temperatureMax(temperatures_millicelsius: []const ?u32) ?u32 {
-    var temperature_max: ?u32 = null;
-    for (temperatures_millicelsius) |temperature| {
-        const value = temperature orelse return null;
-        temperature_max = @max(temperature_max orelse 0, value);
-    }
-    return temperature_max;
 }
 
 /// These are a node's `/proc/stat` lines, with the `intr` line cut short.
@@ -379,7 +373,7 @@ test "Cpu.fromSamples" {
         .model = "Ryzen 9 9955HX",
         .count = 16,
         .thread_count = 453,
-        .temperatures_millicelsius = &.{ 48125, 51000 },
+        .temperature_millicelsius = 51000,
     });
     const model = cpu.model orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("Ryzen 9 9955HX", model);
@@ -394,25 +388,25 @@ fn cpuSample(busy: u64, total: u64) ?CpuSample {
 }
 
 test "Cpu.fromSamples when a value is unknown" {
-    const cases = [_]struct { []const ?CpuSample, ?u32, []const ?u32, ?u32, ?u32 }{
-        .{ &.{}, 2, &.{}, null, null },
-        .{ &.{cpuSample(1, 2)}, 2, &.{null}, null, null },
-        .{ &.{ cpuSample(0, 0), null }, 2, &.{ 1, null }, null, null },
-        .{ &.{ cpuSample(0, 0), cpuSample(50, 200) }, 2, &.{40000}, 50, 40000 },
-        .{ &.{ cpuSample(0, 0), cpuSample(50, 200) }, null, &.{}, null, null },
-        .{ &.{ cpuSample(0, 0), cpuSample(250, 200) }, 2, &.{}, 200, null },
-        .{ &.{ cpuSample(9, 9), cpuSample(5, 20) }, 2, &.{}, null, null },
-        .{ &.{ cpuSample(0, 9), cpuSample(5, 9) }, 2, &.{}, null, null },
+    const cases = [_]struct { []const ?CpuSample, ?u32, ?u32 }{
+        .{ &.{}, 2, null },
+        .{ &.{cpuSample(1, 2)}, 2, null },
+        .{ &.{ cpuSample(0, 0), null }, 2, null },
+        .{ &.{ cpuSample(0, 0), cpuSample(50, 200) }, 2, 50 },
+        .{ &.{ cpuSample(0, 0), cpuSample(50, 200) }, null, null },
+        .{ &.{ cpuSample(0, 0), cpuSample(250, 200) }, 2, 200 },
+        .{ &.{ cpuSample(9, 9), cpuSample(5, 20) }, 2, null },
+        .{ &.{ cpuSample(0, 9), cpuSample(5, 9) }, 2, null },
     };
     for (cases) |case| {
-        const samples, const count, const temperatures, const busy_count, const temperature = case;
+        const samples, const count, const busy_count = case;
         const cpu = Cpu.fromSamples(samples, .{
             .model = null,
             .count = count,
             .thread_count = null,
-            .temperatures_millicelsius = temperatures,
+            .temperature_millicelsius = null,
         });
         try std.testing.expectEqual(busy_count, cpu.busy_count);
-        try std.testing.expectEqual(temperature, cpu.temperature_millicelsius);
+        try std.testing.expectEqual(null, cpu.temperature_millicelsius);
     }
 }
