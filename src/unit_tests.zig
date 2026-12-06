@@ -3,6 +3,7 @@ comptime {
     _ = @import("cpu.zig");
     _ = @import("memory.zig");
     _ = @import("metrics.zig");
+    _ = @import("network.zig");
     _ = @import("node.zig");
     _ = @import("stdx.zig");
 }
