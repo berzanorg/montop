@@ -101,16 +101,16 @@ pub fn formatDecimal(
 }
 
 test "parseDecimal" {
-    const accepted = [_]struct { text: []const u8, value: u64 }{
+    const cases = [_]struct { text: []const u8, value: u64 }{
         .{ .text = "0", .value = 0 },
         .{ .text = "9143", .value = 9143 },
         .{ .text = "18446744073709551615", .value = std.math.maxInt(u64) },
     };
-    for (accepted) |case| {
+    for (cases) |case| {
         try std.testing.expectEqual(case.value, parseDecimal(case.text));
     }
 
-    const rejected = [_][]const u8{
+    for ([_][]const u8{
         "",
         "01",
         "+1",
@@ -121,8 +121,7 @@ test "parseDecimal" {
         "0x1a",
         "18446744073709551616",
         "100000000000000000000",
-    };
-    for (rejected) |text| {
+    }) |text| {
         try std.testing.expectEqual(null, parseDecimal(text));
     }
 }
@@ -150,22 +149,21 @@ test "parseDecimal when the text is random" {
 }
 
 test "parseDecimalLine" {
-    const accepted = [_]struct { text: []const u8, value: u64 }{
+    const cases = [_]struct { text: []const u8, value: u64 }{
         .{ .text = "0\n", .value = 0 },
         .{ .text = "9143\n", .value = 9143 },
     };
-    for (accepted) |case| {
+    for (cases) |case| {
         try std.testing.expectEqual(case.value, parseDecimalLine(case.text));
     }
 
-    const rejected = [_][]const u8{
+    for ([_][]const u8{
         "",
         "\n",
         "9143",
         "9143\n\n",
         "9143\r\n",
-    };
-    for (rejected) |text| {
+    }) |text| {
         try std.testing.expectEqual(null, parseDecimalLine(text));
     }
 }
@@ -209,19 +207,24 @@ test "parseKeyValue" {
         .{ .text = memory_stat, .key = "anon", .value = 123456 },
         .{ .text = memory_stat, .key = "anon_thp", .value = 0 },
         .{ .text = memory_stat, .key = "file", .value = 789 },
-        .{ .text = "", .key = "anon", .value = null },
-        .{ .text = "anon 1", .key = "anon", .value = null },
-        .{ .text = "anon 1\nanon 2\n", .key = "anon", .value = null },
-        .{ .text = "anon\n", .key = "anon", .value = null },
-        .{ .text = "anon \n", .key = "anon", .value = null },
-        .{ .text = "anon\t1\n", .key = "anon", .value = null },
-        .{ .text = "anon 01\n", .key = "anon", .value = null },
-        .{ .text = "anon 1 MB\n", .key = "anon", .value = null },
-        .{ .text = "x anon 1\n", .key = "anon", .value = null },
     };
     for (cases) |case| {
         const value = parseKeyValue(.{ .text = case.text, .key = case.key });
         try std.testing.expectEqual(case.value, value);
+    }
+
+    for ([_][]const u8{
+        "",
+        "anon 1",
+        "anon 1\nanon 2\n",
+        "anon\n",
+        "anon \n",
+        "anon\t1\n",
+        "anon 01\n",
+        "anon 1 MB\n",
+        "x anon 1\n",
+    }) |text| {
+        try std.testing.expectEqual(null, parseKeyValue(.{ .text = text, .key = "anon" }));
     }
 }
 

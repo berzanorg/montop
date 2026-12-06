@@ -215,7 +215,7 @@ test "parseDiskStat when the numbers are small" {
 }
 
 test "parseDiskStat when a field is bad" {
-    const texts = [_][]const u8{
+    for ([_][]const u8{
         "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n",
         "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18\n",
         "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 x\n",
@@ -224,8 +224,7 @@ test "parseDiskStat when a field is bad" {
         "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17",
         "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17\n\n",
         "1\t2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17\n",
-    };
-    for (texts) |text| try std.testing.expectEqual(null, parseDiskStat(text));
+    }) |text| try std.testing.expectEqual(null, parseDiskStat(text));
     const text_max = "1 2 3 4294967295 5 6 7 4294967295 9 10 11 12 13 14 15 16 17\n";
     const disk_stat = parseDiskStat(text_max) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(std.math.maxInt(u32), disk_stat.read_ticks);
@@ -310,7 +309,11 @@ test "Triedb.fromSamples" {
 }
 
 test "Triedb.fromSamples when a rate is unknown" {
-    const cases = [_][]const DiskStatSample{
+    const samples_elapsed_overflow = [_]DiskStatSample{
+        diskStatSample(.{ .time_ms = 0 }),
+        diskStatSample(.{ .time_ms = std.math.maxInt(u64), .read_ios = 10, .read_ticks = 100 }),
+    };
+    for ([_][]const DiskStatSample{
         &.{},
         &.{ diskStatSample(.{ .time_ms = 0 }), .{ .time_ms = 250, .disk_stat = null } },
         &.{diskStatSample(.{ .time_ms = 0, .read_ios = 10, .read_ticks = 100 })},
@@ -318,18 +321,14 @@ test "Triedb.fromSamples when a rate is unknown" {
             diskStatSample(.{ .time_ms = 250 }),
             diskStatSample(.{ .time_ms = 250, .read_ios = 10, .read_ticks = 100 }),
         },
-        &.{
-            diskStatSample(.{ .time_ms = 0 }),
-            diskStatSample(.{ .time_ms = std.math.maxInt(u64), .read_ios = 10, .read_ticks = 100 }),
-        },
-    };
-    for (cases) |samples| {
+        &samples_elapsed_overflow,
+    }) |samples| {
         const triedb = fromSamplesUnsized(samples);
         try std.testing.expectEqual(null, triedb.reads_per_second);
         try std.testing.expectEqual(null, triedb.write_bytes_per_second);
     }
     // The latency needs no elapsed time, so it is known when the elapsed time overflows.
-    const triedb = fromSamplesUnsized(cases[4]);
+    const triedb = fromSamplesUnsized(&samples_elapsed_overflow);
     try std.testing.expectEqual(10_000, triedb.read_latency_us);
 }
 

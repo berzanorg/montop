@@ -349,40 +349,34 @@ test "parseRoute" {
 }
 
 test "parseRoute when several default routes exist" {
-    const cases = [_]struct { []const u8, ?[]const u8 }{
-        .{ comptime routeText(&.{
-            "eth0\t00000000\t0101A8C0\t0003\t0\t0\t200\t00000000\t0\t0\t0",
-            "eth1\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0",
-        }), "eth1" },
-        .{ comptime routeText(&.{
-            "eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0",
-            "eth1\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0",
-        }), "eth0" },
-        .{ comptime routeText(&.{
-            "eth0\t00000000\t0101A8C0\t0003\t0\t0\t-1\t00000000\t0\t0\t0",
-            "eth1\t00000000\t0101A8C0\t0003\t0\t0\t4294\t00000000\t0\t0\t0",
-        }), "eth1" },
-        .{ comptime routeText(&.{
-            "eth0\t00000000\t0101A8C0\t0003\t0\t0\t-2147483648\t00000000\t0\t0\t0",
-            "eth1\t00000000\t0101A8C0\t0003\t0\t0\t2147483647\t00000000\t0\t0\t0",
-        }), "eth1" },
+    const cases = [_]struct {
+        metric_eth0: []const u8,
+        metric_eth1: []const u8,
+        interface_name: []const u8,
+    }{
+        .{ .metric_eth0 = "200", .metric_eth1 = "100", .interface_name = "eth1" },
+        .{ .metric_eth0 = "100", .metric_eth1 = "100", .interface_name = "eth0" },
+        .{ .metric_eth0 = "-1", .metric_eth1 = "4294", .interface_name = "eth1" },
+        .{ .metric_eth0 = "-2147483648", .metric_eth1 = "2147483647", .interface_name = "eth1" },
     };
-    for (cases) |case| {
-        const text, const interface_name = case;
-        try expectRoute(interface_name, text);
+    inline for (cases) |case| {
+        const text = comptime routeText(&.{
+            "eth0\t00000000\t0101A8C0\t0003\t0\t0\t" ++ case.metric_eth0 ++ "\t00000000\t0\t0\t0",
+            "eth1\t00000000\t0101A8C0\t0003\t0\t0\t" ++ case.metric_eth1 ++ "\t00000000\t0\t0\t0",
+        });
+        try expectRoute(case.interface_name, text);
     }
 }
 
 test "parseRoute when no default route exists" {
     try expectRoute(null, comptime routeText(&.{}));
-    const lines = [_][]const u8{
+    inline for ([_][]const u8{
         "*\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0",
         "eth0\t00000000\t00000000\t0201\t0\t0\t0\t00000000\t0\t0\t0",
         "eth0\t00000000\t0101A8C0\t0002\t0\t0\t100\t00000000\t0\t0\t0",
         "eth0\t00000000\t00000000\t0001\t0\t0\t100\t000000FF\t0\t0\t0",
         "eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00000000\t0\t0\t0",
-    };
-    inline for (lines) |line| {
+    }) |line| {
         try expectRoute(null, comptime routeText(&.{line}));
         try expectRoute("enp4s0", comptime routeText(&.{ line, route_line_default }));
     }
@@ -395,7 +389,7 @@ test "parseRoute when the name is the longest" {
 }
 
 test "parseRoute when a line is bad" {
-    const lines_bad = [_][]const u8{
+    inline for ([_][]const u8{
         "eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0",
         "eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\t0",
         "abcdefghijklmnop\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0",
@@ -415,8 +409,7 @@ test "parseRoute when a line is bad" {
         "eth0\t00000000\t0101A8C0\t0003\t0\t0\t01\t00000000\t0\t0\t0",
         "eth0\t00000000\t0101A8C0\t0003\t0\t0\t+1\t00000000\t0\t0\t0",
         "eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t0000000\t0\t0\t0",
-    };
-    inline for (lines_bad) |line| {
+    }) |line| {
         try expectRoute(null, comptime routeText(&.{line}));
         try expectRoute(null, comptime routeText(&.{ line, route_line_default }));
     }
@@ -511,31 +504,34 @@ test "parseLinkStats" {
 }
 
 test "parseLinkStats when the reply answers another request" {
-    const replies = [_]StatsReply{
+    for ([_]StatsReply{
         replyWith(.{ .nlmsg_type = 2 }),
         replyWith(.{ .nlmsg_seq = 8 }),
         replyWith(.{ .ifindex = 3 }),
         replyWith(.{ .nla_type = 0 }),
-    };
-    for (replies) |reply| {
+    }) |reply| {
         const bytes = replyBytes(reply);
         try std.testing.expectEqual(null, parseNodeReply(&bytes));
     }
 }
 
 test "parseLinkStats when a length is wrong" {
-    const cases = [_]struct { StatsReply, ?LinkStats }{
-        .{ replyWith(.{ .nla_len = 67 }), null },
-        .{ replyWith(.{ .nla_len = 68 }), link_stats_node },
-        .{ replyWith(.{ .nlmsg_len = 95 }), null },
-        .{ replyWith(.{ .nlmsg_len = 96 }), null },
-        .{ replyWith(.{ .nlmsg_len = 96, .nla_len = 68 }), link_stats_node },
-        .{ replyWith(.{ .nlmsg_len = 4096 }), link_stats_node },
-    };
-    for (cases) |case| {
-        const reply, const link_stats = case;
+    for ([_]StatsReply{
+        replyWith(.{ .nla_len = 67 }),
+        replyWith(.{ .nlmsg_len = 95 }),
+        replyWith(.{ .nlmsg_len = 96 }),
+    }) |reply| {
         const bytes = replyBytes(reply);
-        try std.testing.expectEqual(link_stats, parseNodeReply(&bytes));
+        try std.testing.expectEqual(null, parseNodeReply(&bytes));
+    }
+
+    for ([_]StatsReply{
+        replyWith(.{ .nla_len = 68 }),
+        replyWith(.{ .nlmsg_len = 96, .nla_len = 68 }),
+        replyWith(.{ .nlmsg_len = 4096 }),
+    }) |reply| {
+        const bytes = replyBytes(reply);
+        try std.testing.expectEqual(link_stats_node, parseNodeReply(&bytes));
     }
 }
 
@@ -608,7 +604,7 @@ test "Network.fromSamples" {
 }
 
 test "Network.fromSamples when a rate is unknown" {
-    const cases = [_][]const NetworkSample{
+    for ([_][]const NetworkSample{
         &.{},
         &.{
             bytesSample(.{ .time_ms = 0 }),
@@ -623,8 +619,7 @@ test "Network.fromSamples when a rate is unknown" {
             bytesSample(.{ .time_ms = 0 }),
             bytesSample(.{ .time_ms = std.math.maxInt(u64), .rx_bytes = 1, .tx_bytes = 1 }),
         },
-    };
-    for (cases) |samples| {
+    }) |samples| {
         const network = Network.fromSamples(samples, .{ .baseline = null });
         try std.testing.expectEqual(null, network.receive_bytes_per_second);
         try std.testing.expectEqual(null, network.send_bytes_per_second);
@@ -632,67 +627,102 @@ test "Network.fromSamples when a rate is unknown" {
 }
 
 test "Network.fromSamples when a count is unknown" {
-    const cases = [_]struct { ?LinkStats, ?LinkStats, Network }{
-        .{ null, null, Network.unknown },
-        .{ linkStatsWith(.{ .rx_errors = 3, .tx_dropped = 4 }), null, .{
-            .receive_bytes_per_second = null,
-            .send_bytes_per_second = null,
-            .error_count = 3,
-            .error_count_increase = null,
-            .drop_count = 4,
-            .drop_count_increase = null,
-        } },
+    const cases = [_]struct {
+        link_stats: ?LinkStats,
+        baseline: ?LinkStats,
+        error_count: ?u64,
+        drop_count: ?u64,
+    }{
         .{
-            linkStatsWith(.{ .rx_errors = std.math.maxInt(u64), .tx_errors = 1, .rx_dropped = 1 }),
-            linkStatsWith(.{ .rx_dropped = 2 }),
-            .{
-                .receive_bytes_per_second = null,
-                .send_bytes_per_second = null,
-                .error_count = null,
-                .error_count_increase = null,
-                .drop_count = 1,
-                .drop_count_increase = null,
-            },
+            .link_stats = null,
+            .baseline = null,
+            .error_count = null,
+            .drop_count = null,
+        },
+        .{
+            .link_stats = linkStatsWith(.{ .rx_errors = 3, .tx_dropped = 4 }),
+            .baseline = null,
+            .error_count = 3,
+            .drop_count = 4,
+        },
+        .{
+            .link_stats = linkStatsWith(.{
+                .rx_errors = std.math.maxInt(u64),
+                .tx_errors = 1,
+                .rx_dropped = 1,
+            }),
+            .baseline = linkStatsWith(.{ .rx_dropped = 2 }),
+            .error_count = null,
+            .drop_count = 1,
         },
     };
     for (cases) |case| {
-        const link_stats, const baseline, const expected = case;
-        const samples = [_]NetworkSample{.{ .time_ms = 0, .link_stats = link_stats }};
+        const samples = [_]NetworkSample{.{ .time_ms = 0, .link_stats = case.link_stats }};
+        const expected: Network = .{
+            .receive_bytes_per_second = null,
+            .send_bytes_per_second = null,
+            .error_count = case.error_count,
+            .error_count_increase = null,
+            .drop_count = case.drop_count,
+            .drop_count_increase = null,
+        };
         try std.testing.expectEqual(expected, Network.fromSamples(&samples, .{
-            .baseline = baseline,
+            .baseline = case.baseline,
         }));
     }
 }
 
 test "Network.fromSamples when a counter goes down" {
-    const cases = [_]struct { []const NetworkSample, ?u64, ?u64 }{
-        .{ &.{
-            bytesSample(.{ .time_ms = 0, .rx_bytes = 900 }),
-            bytesSample(.{ .time_ms = 1000, .rx_bytes = 950, .tx_bytes = 1000 }),
-            bytesSample(.{ .time_ms = 2000, .rx_bytes = 0, .tx_bytes = 2000 }),
-            bytesSample(.{ .time_ms = 3000, .rx_bytes = 1000, .tx_bytes = 3000 }),
-        }, 1000, 1000 },
-        .{ &.{
-            bytesSample(.{ .time_ms = 0, .rx_bytes = 900 }),
-            bytesSample(.{ .time_ms = 1000, .rx_bytes = 0, .tx_bytes = 1000 }),
-        }, null, 1000 },
-        .{ &.{
-            bytesSample(.{ .time_ms = 0, .rx_bytes = 900 }),
-            bytesSample(.{ .time_ms = 1000 }),
-            bytesSample(.{ .time_ms = 2000, .rx_bytes = 500 }),
-            bytesSample(.{ .time_ms = 3000, .rx_bytes = 100 }),
-            bytesSample(.{ .time_ms = 4000, .rx_bytes = 300 }),
-        }, 200, 0 },
-        .{ &.{
-            bytesSample(.{ .time_ms = 0, .rx_bytes = 900, .tx_bytes = 5 }),
-            .{ .time_ms = 1000, .link_stats = null },
-            bytesSample(.{ .time_ms = 2000, .rx_bytes = 1000, .tx_bytes = 5 }),
-        }, 50, 0 },
+    const cases = [_]struct {
+        samples: []const NetworkSample,
+        receive_bytes_per_second: ?u64,
+        send_bytes_per_second: ?u64,
+    }{
+        .{
+            .samples = &.{
+                bytesSample(.{ .time_ms = 0, .rx_bytes = 900 }),
+                bytesSample(.{ .time_ms = 1000, .rx_bytes = 950, .tx_bytes = 1000 }),
+                bytesSample(.{ .time_ms = 2000, .rx_bytes = 0, .tx_bytes = 2000 }),
+                bytesSample(.{ .time_ms = 3000, .rx_bytes = 1000, .tx_bytes = 3000 }),
+            },
+            .receive_bytes_per_second = 1000,
+            .send_bytes_per_second = 1000,
+        },
+        .{
+            .samples = &.{
+                bytesSample(.{ .time_ms = 0, .rx_bytes = 900 }),
+                bytesSample(.{ .time_ms = 1000, .rx_bytes = 0, .tx_bytes = 1000 }),
+            },
+            .receive_bytes_per_second = null,
+            .send_bytes_per_second = 1000,
+        },
+        .{
+            .samples = &.{
+                bytesSample(.{ .time_ms = 0, .rx_bytes = 900 }),
+                bytesSample(.{ .time_ms = 1000 }),
+                bytesSample(.{ .time_ms = 2000, .rx_bytes = 500 }),
+                bytesSample(.{ .time_ms = 3000, .rx_bytes = 100 }),
+                bytesSample(.{ .time_ms = 4000, .rx_bytes = 300 }),
+            },
+            .receive_bytes_per_second = 200,
+            .send_bytes_per_second = 0,
+        },
+        .{
+            .samples = &.{
+                bytesSample(.{ .time_ms = 0, .rx_bytes = 900, .tx_bytes = 5 }),
+                .{ .time_ms = 1000, .link_stats = null },
+                bytesSample(.{ .time_ms = 2000, .rx_bytes = 1000, .tx_bytes = 5 }),
+            },
+            .receive_bytes_per_second = 50,
+            .send_bytes_per_second = 0,
+        },
     };
     for (cases) |case| {
-        const samples, const receive_bytes_per_second, const send_bytes_per_second = case;
-        const network = Network.fromSamples(samples, .{ .baseline = null });
-        try std.testing.expectEqual(receive_bytes_per_second, network.receive_bytes_per_second);
-        try std.testing.expectEqual(send_bytes_per_second, network.send_bytes_per_second);
+        const network = Network.fromSamples(case.samples, .{ .baseline = null });
+        try std.testing.expectEqual(
+            case.receive_bytes_per_second,
+            network.receive_bytes_per_second,
+        );
+        try std.testing.expectEqual(case.send_bytes_per_second, network.send_bytes_per_second);
     }
 }

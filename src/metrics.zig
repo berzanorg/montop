@@ -286,91 +286,121 @@ const response_body =
 const response = responseFrom(response_body);
 
 test "parse" {
-    const cases = [_]struct { []const u8, ParseResult }{
-        .{ "", .incomplete },
-        .{ "HTTP/1.1 2", .incomplete },
-        .{ "HTTP/1.1 200 OK\r\ncontent-length: 1\r\n", .incomplete },
-        .{ "HTTP/1.1 200 OK\r\nContent-Length:\t3 \r\n\r\nab", .incomplete },
-        .{ "HTTP/1.0 200 OK\r\n", .{ .invalid = .header } },
-        .{ "HTTP/1.1 404 Not Found\r\n\r\n", .{ .invalid = .header } },
-        .{ "HTTP/1.1 200 OK\r\n\r\n", .{ .invalid = .header } },
-        .{ "HTTP/1.1 200 OK\r\nx-content-length: 0\r\n\r\n", .{ .invalid = .header } },
-        .{
-            "HTTP/1.1 200 OK\r\ncontent-length: 0\r\ncontent-length: 0\r\n\r\n",
-            .{ .invalid = .header },
-        },
-        .{ "HTTP/1.1 200 OK\r\ncontent-length: 01\r\n\r\n", .{ .invalid = .header } },
-        .{ "HTTP/1.1 200 OK\r\ncontent-length: -1\r\n\r\n", .{ .invalid = .header } },
-        .{ "HTTP/1.1 200 OK\r\ncontent-length: 262101\r\n\r\n", .incomplete },
-        .{ "HTTP/1.1 200 OK\r\ncontent-length: 262102\r\n\r\n", .{ .invalid = .response_size } },
-        .{
-            "HTTP/1.1 200 OK\r\ncontent-length: 18446744073709551615\r\n\r\n",
-            .{ .invalid = .response_size },
-        },
-        .{ responseFrom("monad_total_uptime_us 1"), .{ .invalid = .line_end } },
-        .{ responseFrom(""), .{ .invalid = .line_end } },
-        .{ responseFrom("\n"), .{ .invalid = .uptime } },
-        .{
-            responseFrom("monad_total_uptime_us 1\nmonad_total_uptime_us 1\n"),
-            .{ .invalid = .uptime },
-        },
-        .{ responseFrom("monad_total_uptime_us 1 1700000000\n"), .{ .invalid = .uptime } },
-    };
-    for (cases) |case| {
-        const text, const result = case;
-        try std.testing.expectEqual(result, parse(text));
+    const ok = "HTTP/1.1 200 OK\r\n";
+    for ([_][]const u8{
+        "",
+        "HTTP/1.1 2",
+        ok ++ "content-length: 1\r\n",
+        ok ++ "Content-Length:\t3 \r\n\r\nab",
+        ok ++ "content-length: 262101\r\n\r\n",
+    }) |text| {
+        try std.testing.expectEqual(ParseResult.incomplete, parse(text));
     }
 
-    const text = comptime responseFrom("monad_total_uptime_us 1\n") ++ "HTTP/1.1 200 OK\r\n";
+    const name = "monad_total_uptime_us";
+    const cases = [_]struct { text: []const u8, invalid: InvalidReason }{
+        .{ .text = "HTTP/1.0 200 OK\r\n", .invalid = .header },
+        .{ .text = "HTTP/1.1 404 Not Found\r\n\r\n", .invalid = .header },
+        .{ .text = ok ++ "\r\n", .invalid = .header },
+        .{ .text = ok ++ "x-content-length: 0\r\n\r\n", .invalid = .header },
+        .{ .text = ok ++ "content-length: 0\r\ncontent-length: 0\r\n\r\n", .invalid = .header },
+        .{ .text = ok ++ "content-length: 01\r\n\r\n", .invalid = .header },
+        .{ .text = ok ++ "content-length: -1\r\n\r\n", .invalid = .header },
+        .{ .text = ok ++ "content-length: 262102\r\n\r\n", .invalid = .response_size },
+        .{
+            .text = ok ++ "content-length: 18446744073709551615\r\n\r\n",
+            .invalid = .response_size,
+        },
+        .{ .text = responseFrom(name ++ " 1"), .invalid = .line_end },
+        .{ .text = responseFrom(""), .invalid = .line_end },
+        .{ .text = responseFrom("\n"), .invalid = .uptime },
+        .{ .text = responseFrom(name ++ " 1\n" ++ name ++ " 1\n"), .invalid = .uptime },
+        .{ .text = responseFrom(name ++ " 1 1700000000\n"), .invalid = .uptime },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(ParseResult{ .invalid = case.invalid }, parse(case.text));
+    }
+
+    const text = comptime responseFrom(name ++ " 1\n") ++ ok;
     try std.testing.expectEqual(1, parse(text).complete.metrics.get(.monad_total_uptime_us));
 }
 
 test "parse when a value is bad" {
-    const cases = [_]struct { []const u8, ?u64 }{
-        .{ "monad_execution_ledger_block_num 7\n", 7 },
-        .{ "monad_execution_ledger_block_num{a=\"}\"} 7\n", 7 },
-        .{ "monad_execution_ledger_block_num 999999999999999\n", 999999999999999 },
-        .{ "monad_execution_ledger_block_num 1000000000000000\n", null },
-        .{ "monad_execution_ledger_block_num 07\n", null },
-        .{ "monad_execution_ledger_block_num  7\n", null },
-        .{ "monad_execution_ledger_block_num\t7\n", null },
-        .{ "monad_execution_ledger_block_num 7 1700000000\n", null },
-        .{ "monad_execution_ledger_block_num{a=\"b\" 7\n", null },
-        .{ "monad_execution_ledger_block_num\n", null },
-        .{ "monad_execution_ledger_block_num 7\nmonad_execution_ledger_block_num 7\n", null },
-        .{ "monad_execution_ledger_block_num\nmonad_execution_ledger_block_num 7\n", null },
-        .{ "monad_execution_ledger_block_num_x 7\n", null },
-        .{ "\n# monad_execution_ledger_block_num 7\n", null },
+    const name = "monad_execution_ledger_block_num";
+    const cases = [_]struct { body: []const u8, value: u64 }{
+        .{ .body = name ++ " 7\n", .value = 7 },
+        .{ .body = name ++ "{a=\"}\"} 7\n", .value = 7 },
+        .{ .body = name ++ " 999999999999999\n", .value = 999999999999999 },
     };
     inline for (cases) |case| {
-        const body, const value = case;
-        const metrics = parse(responseFrom("monad_total_uptime_us 1\n" ++ body)).complete.metrics;
-        try std.testing.expectEqual(value, metrics.get(.monad_execution_ledger_block_num));
+        const text = "monad_total_uptime_us 1\n" ++ case.body;
+        const metrics = parse(responseFrom(text)).complete.metrics;
+        try std.testing.expectEqual(case.value, metrics.get(.monad_execution_ledger_block_num));
+    }
+
+    inline for ([_][]const u8{
+        name ++ " 1000000000000000\n",
+        name ++ " 07\n",
+        name ++ "  7\n",
+        name ++ "\t7\n",
+        name ++ " 7 1700000000\n",
+        name ++ "{a=\"b\" 7\n",
+        name ++ "\n",
+        name ++ " 7\n" ++ name ++ " 7\n",
+        name ++ "\n" ++ name ++ " 7\n",
+        name ++ "_x 7\n",
+        "\n# " ++ name ++ " 7\n",
+    }) |body| {
+        const text = "monad_total_uptime_us 1\n" ++ body;
+        const metrics = parse(responseFrom(text)).complete.metrics;
+        try std.testing.expectEqual(null, metrics.get(.monad_execution_ledger_block_num));
     }
 }
 
 test "parse when the labels are unusual" {
     const version: Version = .{ .major = 0, .minor = 16, .patch = 5 };
-    const cases = [_]struct { []const u8, ?Chain, ?Version }{
-        .{ "{network=\"mainnet\",service_version=\"0.16.5\"}", .mainnet, version },
-        .{ "{network=\"testnet\"}", .testnet, null },
-        .{ "{network=\"devnet\",service_version=\"1.2\"}", null, null },
-        .{ "{service_version=\"0.16.5-rc1\"}", null, version },
-        .{ "{service_version=\"65535.0.0\"}", null, .{ .major = 65535, .minor = 0, .patch = 0 } },
-        .{ "{service_version=\"65536.0.0\"}", null, null },
-        .{ "{service_version=\"0.016.5\"}", null, null },
-        .{ "{service_version=\"0.16.\"}", null, null },
-        .{ "{service_version=\"0.16.x\"}", null, null },
-        .{ "{network=\"mainnet\",network=\"mainnet\"}", null, null },
-        .{ "{xnetwork=\"mainnet\"}", null, null },
-        .{ "{network=\"mainnet}", null, null },
-        .{ "", null, null },
+    const cases = [_]struct { labels: []const u8, chain: ?Chain, service_version: ?Version }{
+        .{
+            .labels = "{network=\"mainnet\",service_version=\"0.16.5\"}",
+            .chain = .mainnet,
+            .service_version = version,
+        },
+        .{
+            .labels = "{network=\"testnet\"}",
+            .chain = .testnet,
+            .service_version = null,
+        },
+        .{
+            .labels = "{service_version=\"0.16.5-rc1\"}",
+            .chain = null,
+            .service_version = version,
+        },
+        .{
+            .labels = "{service_version=\"65535.0.0\"}",
+            .chain = null,
+            .service_version = .{ .major = 65535, .minor = 0, .patch = 0 },
+        },
     };
     inline for (cases) |case| {
-        const labels, const chain, const service_version = case;
+        const result = parse(responseFrom("monad_total_uptime_us" ++ case.labels ++ " 1\n"));
+        try std.testing.expectEqual(case.chain, result.complete.chain);
+        try std.testing.expectEqual(case.service_version, result.complete.service_version);
+    }
+
+    inline for ([_][]const u8{
+        "{network=\"devnet\",service_version=\"1.2\"}",
+        "{service_version=\"65536.0.0\"}",
+        "{service_version=\"0.016.5\"}",
+        "{service_version=\"0.16.\"}",
+        "{service_version=\"0.16.x\"}",
+        "{network=\"mainnet\",network=\"mainnet\"}",
+        "{xnetwork=\"mainnet\"}",
+        "{network=\"mainnet}",
+        "",
+    }) |labels| {
         const result = parse(responseFrom("monad_total_uptime_us" ++ labels ++ " 1\n"));
-        try std.testing.expectEqual(chain, result.complete.chain);
-        try std.testing.expectEqual(service_version, result.complete.service_version);
+        try std.testing.expectEqual(null, result.complete.chain);
+        try std.testing.expectEqual(null, result.complete.service_version);
     }
 
     const body = "monad_total_uptime_us 1\n" ++

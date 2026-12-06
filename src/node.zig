@@ -290,50 +290,51 @@ fn narrow(comptime T: type, value: ?u64) ?T {
     return std.math.cast(T, value orelse return null);
 }
 
-const MetricValue = struct { Metric, u64 };
+/// This is one line of the metrics text, left out when the value is `null`.
+const MetricValue = struct { metric: Metric, value: ?u64 };
 
 fn metricsFrom(values: []const MetricValue) Metrics {
     var result: Metrics = .{ .values = .initFill(0), .present = .empty };
     for (values) |metric_value| {
-        const metric, const value = metric_value;
-        result.values.set(metric, value);
-        result.present.insert(metric);
+        const value = metric_value.value orelse continue;
+        result.values.set(metric_value.metric, value);
+        result.present.insert(metric_value.metric);
     }
     return result;
 }
 
 const full_node_values = [_]MetricValue{
-    .{ .monad_total_uptime_us, 412328239137 },
-    .{ .monad_execution_ledger_block_num, 126006777 },
-    .{ .monad_execution_ledger_num_commits, 1362987 },
-    .{ .monad_execution_ledger_num_tx_commits, 47171157 },
-    .{ .monad_statesync_syncing, 0 },
-    .{ .monad_statesync_last_target, 0 },
-    .{ .monad_statesync_progress_estimate, 0 },
-    .{ .monad_state_consensus_events_rx_execution_lagging, 1451 },
-    .{ .monad_state_consensus_events_rx_bad_state_root, 0 },
-    .{ .monad_state_consensus_events_enter_new_round_qc, 1362166 },
-    .{ .monad_state_consensus_events_enter_new_round_tc, 1768 },
-    .{ .monad_state_consensus_events_created_vote, 1358949 },
-    .{ .monad_state_consensus_events_creating_proposal, 0 },
-    .{ .monad_state_consensus_events_local_timeout, 2033 },
-    .{ .monad_state_vote_delay_ready_after_timer_start_p50_ms, 76 },
-    .{ .monad_state_vote_delay_ready_after_timer_start_p90_ms, 190 },
-    .{ .monad_state_vote_delay_ready_after_timer_start_p99_ms, 295 },
-    .{ .monad_state_node_state_self_stake_bps, 0 },
-    .{ .monad_bft_txpool_pool_tracked_txs, 0 },
-    .{ .monad_bft_txpool_pool_drop_pool_full, 0 },
-    .{ .monad_peer_disc_num_peers, 226 },
-    .{ .monad_peer_disc_num_upstream_validators, 3 },
-    .{ .monad_peer_disc_num_downstream_fullnodes, 0 },
-    .{ .monad_bft_raptorcast_secondary_client_num_current_groups, 3 },
-    .{ .monad_bft_raptorcast_udp_primary_broadcast_latency_p99_ms, 0 },
-    .{ .monad_bft_raptorcast_udp_secondary_broadcast_latency_p99_ms, 149 },
-    .{ .monad_bft_raptorcast_udp_primary_broadcast_latency_count, 0 },
-    .{ .monad_bft_raptorcast_udp_secondary_broadcast_latency_count, 234 },
-    .{ .monad_dataplane_udp_total_receive_errors, 0 },
-    .{ .monad_dataplane_udp_total_send_errors, 0 },
-    .{ .monad_dataplane_udp_total_egress_messages_dropped, 0 },
+    .{ .metric = .monad_total_uptime_us, .value = 412328239137 },
+    .{ .metric = .monad_execution_ledger_block_num, .value = 126006777 },
+    .{ .metric = .monad_execution_ledger_num_commits, .value = 1362987 },
+    .{ .metric = .monad_execution_ledger_num_tx_commits, .value = 47171157 },
+    .{ .metric = .monad_statesync_syncing, .value = 0 },
+    .{ .metric = .monad_statesync_last_target, .value = 0 },
+    .{ .metric = .monad_statesync_progress_estimate, .value = 0 },
+    .{ .metric = .monad_state_consensus_events_rx_execution_lagging, .value = 1451 },
+    .{ .metric = .monad_state_consensus_events_rx_bad_state_root, .value = 0 },
+    .{ .metric = .monad_state_consensus_events_enter_new_round_qc, .value = 1362166 },
+    .{ .metric = .monad_state_consensus_events_enter_new_round_tc, .value = 1768 },
+    .{ .metric = .monad_state_consensus_events_created_vote, .value = 1358949 },
+    .{ .metric = .monad_state_consensus_events_creating_proposal, .value = 0 },
+    .{ .metric = .monad_state_consensus_events_local_timeout, .value = 2033 },
+    .{ .metric = .monad_state_vote_delay_ready_after_timer_start_p50_ms, .value = 76 },
+    .{ .metric = .monad_state_vote_delay_ready_after_timer_start_p90_ms, .value = 190 },
+    .{ .metric = .monad_state_vote_delay_ready_after_timer_start_p99_ms, .value = 295 },
+    .{ .metric = .monad_state_node_state_self_stake_bps, .value = 0 },
+    .{ .metric = .monad_bft_txpool_pool_tracked_txs, .value = 0 },
+    .{ .metric = .monad_bft_txpool_pool_drop_pool_full, .value = 0 },
+    .{ .metric = .monad_peer_disc_num_peers, .value = 226 },
+    .{ .metric = .monad_peer_disc_num_upstream_validators, .value = 3 },
+    .{ .metric = .monad_peer_disc_num_downstream_fullnodes, .value = 0 },
+    .{ .metric = .monad_bft_raptorcast_secondary_client_num_current_groups, .value = 3 },
+    .{ .metric = .monad_bft_raptorcast_udp_primary_broadcast_latency_p99_ms, .value = 0 },
+    .{ .metric = .monad_bft_raptorcast_udp_secondary_broadcast_latency_p99_ms, .value = 149 },
+    .{ .metric = .monad_bft_raptorcast_udp_primary_broadcast_latency_count, .value = 0 },
+    .{ .metric = .monad_bft_raptorcast_udp_secondary_broadcast_latency_count, .value = 234 },
+    .{ .metric = .monad_dataplane_udp_total_receive_errors, .value = 0 },
+    .{ .metric = .monad_dataplane_udp_total_send_errors, .value = 0 },
+    .{ .metric = .monad_dataplane_udp_total_egress_messages_dropped, .value = 0 },
 };
 
 fn responseFrom(values: []const MetricValue) metrics.Response {
@@ -418,19 +419,19 @@ test "Node.fromMetrics" {
 
 test "Node.fromMetrics when the node is a validator" {
     const response = responseFrom(&.{
-        .{ .monad_statesync_syncing, 0 },
-        .{ .monad_state_node_state_self_stake_bps, 120 },
-        .{ .monad_state_consensus_events_enter_new_round_qc, 90 },
-        .{ .monad_state_consensus_events_enter_new_round_tc, 10 },
-        .{ .monad_state_consensus_events_created_vote, 95 },
-        .{ .monad_state_consensus_events_creating_proposal, 5 },
-        .{ .monad_bft_txpool_pool_tracked_txs, 10 },
-        .{ .monad_bft_txpool_pool_drop_pool_full, 2 },
-        .{ .monad_peer_disc_num_upstream_validators, 3 },
-        .{ .monad_peer_disc_num_downstream_fullnodes, 5 },
-        .{ .monad_bft_raptorcast_secondary_client_num_current_groups, 4 },
-        .{ .monad_bft_raptorcast_udp_primary_broadcast_latency_count, 3 },
-        .{ .monad_bft_raptorcast_udp_primary_broadcast_latency_p99_ms, 40 },
+        .{ .metric = .monad_statesync_syncing, .value = 0 },
+        .{ .metric = .monad_state_node_state_self_stake_bps, .value = 120 },
+        .{ .metric = .monad_state_consensus_events_enter_new_round_qc, .value = 90 },
+        .{ .metric = .monad_state_consensus_events_enter_new_round_tc, .value = 10 },
+        .{ .metric = .monad_state_consensus_events_created_vote, .value = 95 },
+        .{ .metric = .monad_state_consensus_events_creating_proposal, .value = 5 },
+        .{ .metric = .monad_bft_txpool_pool_tracked_txs, .value = 10 },
+        .{ .metric = .monad_bft_txpool_pool_drop_pool_full, .value = 2 },
+        .{ .metric = .monad_peer_disc_num_upstream_validators, .value = 3 },
+        .{ .metric = .monad_peer_disc_num_downstream_fullnodes, .value = 5 },
+        .{ .metric = .monad_bft_raptorcast_secondary_client_num_current_groups, .value = 4 },
+        .{ .metric = .monad_bft_raptorcast_udp_primary_broadcast_latency_count, .value = 3 },
+        .{ .metric = .monad_bft_raptorcast_udp_primary_broadcast_latency_p99_ms, .value = 40 },
     });
     const node = nodeFrom(&response);
     try std.testing.expectEqual(.validator, node.role);
@@ -448,47 +449,81 @@ test "Node.fromMetrics when the node is a validator" {
 }
 
 test "Node.fromMetrics when the role changes" {
-    const stake: Metric = .monad_state_node_state_self_stake_bps;
-    const syncing: Metric = .monad_statesync_syncing;
-    const cases = [_]struct { []const MetricValue, @FieldType(Node, "role") }{
-        .{ &.{ .{ stake, 0 }, .{ syncing, 0 } }, .full_node },
-        .{ &.{ .{ stake, 0 }, .{ syncing, 1 } }, null },
-        .{ &.{ .{ stake, 0 }, .{ syncing, 2 } }, null },
-        .{ &.{.{ stake, 0 }}, null },
-        .{ &.{ .{ stake, 1 }, .{ syncing, 0 } }, .validator },
-        .{ &.{.{ syncing, 0 }}, null },
+    // A `null` metric is missing from the response.
+    const cases = [_]struct {
+        stake: ?u64,
+        syncing: ?u64,
+        role: @FieldType(Node, "role"),
+    }{
+        .{ .stake = 0, .syncing = 0, .role = .full_node },
+        .{ .stake = 0, .syncing = 1, .role = null },
+        .{ .stake = 0, .syncing = 2, .role = null },
+        .{ .stake = 0, .syncing = null, .role = null },
+        .{ .stake = 1, .syncing = 0, .role = .validator },
+        .{ .stake = null, .syncing = 0, .role = null },
     };
     for (cases) |case| {
-        const values, const role = case;
-        const response = responseFrom(values);
+        const response = responseFrom(&.{
+            .{ .metric = .monad_state_node_state_self_stake_bps, .value = case.stake },
+            .{ .metric = .monad_statesync_syncing, .value = case.syncing },
+        });
         const node = nodeFrom(&response);
-        try std.testing.expectEqual(role, node.role);
+        try std.testing.expectEqual(case.role, node.role);
     }
 }
 
 test "Node.fromMetrics when the status changes" {
-    const syncing: Metric = .monad_statesync_syncing;
-    const target: Metric = .monad_statesync_last_target;
-    const progress: Metric = .monad_statesync_progress_estimate;
-    const block: Metric = .monad_execution_ledger_block_num;
-    const cases = [_]struct { []const MetricValue, @FieldType(Node, "status"), ?u64 }{
-        .{ &.{.{ syncing, 1 }}, null, null },
-        .{ &.{ .{ syncing, 1 }, .{ target, 0 } }, .starting, null },
-        .{ &.{ .{ syncing, 1 }, .{ target, 500 }, .{ progress, 200 } }, .statesync, 300 },
-        .{ &.{ .{ syncing, 1 }, .{ target, 500 }, .{ progress, 600 } }, .statesync, null },
-        .{ &.{.{ syncing, 0 }}, null, null },
-        .{ &.{ .{ syncing, 0 }, .{ block, 0 } }, .starting, null },
-        .{ &.{ .{ syncing, 0 }, .{ block, 7 } }, .live, null },
-        .{ &.{ .{ syncing, 2 }, .{ block, 7 } }, null, null },
-        .{ &.{ .{ syncing, 2 }, .{ target, 500 } }, null, null },
-        .{ &.{.{ block, 7 }}, null, null },
+    // A `null` metric is missing from the response.
+    const cases = [_]struct {
+        syncing: ?u64,
+        target: ?u64,
+        block: ?u64,
+        status: @FieldType(Node, "status"),
+    }{
+        .{ .syncing = 0, .target = null, .block = null, .status = null },
+        .{ .syncing = 0, .target = null, .block = 0, .status = .starting },
+        .{ .syncing = 0, .target = null, .block = 7, .status = .live },
+        .{ .syncing = 2, .target = null, .block = 7, .status = null },
+        .{ .syncing = 2, .target = 500, .block = null, .status = null },
+        .{ .syncing = null, .target = null, .block = 7, .status = null },
     };
     for (cases) |case| {
-        const values, const status, const remaining = case;
-        const response = responseFrom(values);
+        const response = responseFrom(&.{
+            .{ .metric = .monad_statesync_syncing, .value = case.syncing },
+            .{ .metric = .monad_statesync_last_target, .value = case.target },
+            .{ .metric = .monad_execution_ledger_block_num, .value = case.block },
+        });
         const node = nodeFrom(&response);
-        try std.testing.expectEqual(status, node.status);
-        try std.testing.expectEqual(remaining, node.statesync_block_count_remaining);
+        try std.testing.expectEqual(case.status, node.status);
+        try std.testing.expectEqual(null, node.statesync_block_count_remaining);
+    }
+}
+
+test "Node.fromMetrics when statesync runs" {
+    // A `null` metric is missing from the response.
+    const cases = [_]struct {
+        target: ?u64,
+        progress: ?u64,
+        status: @FieldType(Node, "status"),
+        block_count_remaining: ?u64,
+    }{
+        .{ .target = null, .progress = null, .status = null, .block_count_remaining = null },
+        .{ .target = 0, .progress = null, .status = .starting, .block_count_remaining = null },
+        .{ .target = 500, .progress = 200, .status = .statesync, .block_count_remaining = 300 },
+        .{ .target = 500, .progress = 600, .status = .statesync, .block_count_remaining = null },
+    };
+    for (cases) |case| {
+        const response = responseFrom(&.{
+            .{ .metric = .monad_statesync_syncing, .value = 1 },
+            .{ .metric = .monad_statesync_last_target, .value = case.target },
+            .{ .metric = .monad_statesync_progress_estimate, .value = case.progress },
+        });
+        const node = nodeFrom(&response);
+        try std.testing.expectEqual(case.status, node.status);
+        try std.testing.expectEqual(
+            case.block_count_remaining,
+            node.statesync_block_count_remaining,
+        );
     }
 }
 
@@ -533,12 +568,12 @@ test "Node.fromMetrics when no time has passed" {
 
 test "Node.fromMetrics when the node has just started" {
     const response = responseFrom(&.{
-        .{ .monad_statesync_syncing, 1 },
-        .{ .monad_statesync_last_target, 0 },
-        .{ .monad_state_consensus_events_enter_new_round_qc, 0 },
-        .{ .monad_state_consensus_events_enter_new_round_tc, 0 },
-        .{ .monad_state_consensus_events_created_vote, 1 },
-        .{ .monad_state_vote_delay_ready_after_timer_start_p50_ms, 0 },
+        .{ .metric = .monad_statesync_syncing, .value = 1 },
+        .{ .metric = .monad_statesync_last_target, .value = 0 },
+        .{ .metric = .monad_state_consensus_events_enter_new_round_qc, .value = 0 },
+        .{ .metric = .monad_state_consensus_events_enter_new_round_tc, .value = 0 },
+        .{ .metric = .monad_state_consensus_events_created_vote, .value = 1 },
+        .{ .metric = .monad_state_vote_delay_ready_after_timer_start_p50_ms, .value = 0 },
     });
     const node = nodeFrom(&response);
     try std.testing.expectEqual(.starting, node.status);

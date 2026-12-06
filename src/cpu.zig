@@ -246,28 +246,37 @@ test "parseProcStat" {
 test "parseProcStat when a line is bad" {
     const total = "cpu  1 2 3 4 5 6 7 8 9 10\n";
     const zeros = " 0 0 0 0 0 0 0 0 0 0\n";
-    const cases = [_]struct { []const u8, ?u32 }{
-        .{ total ++ "intr 0\n", 0 },
-        .{ total ++ "cpu127" ++ zeros ++ "intr 0\n", 1 },
-        .{ total ++ "cpu128" ++ zeros ++ "intr 0\n", null },
-        .{ total ++ "cpu1" ++ zeros ++ "cpu1" ++ zeros ++ "intr 0\n", null },
-        .{ total ++ "cpu2" ++ zeros ++ "cpu1" ++ zeros ++ "intr 0\n", null },
-        .{ total ++ "cpu00" ++ zeros ++ "intr 0\n", null },
-        .{ total ++ "cpu0 0 0 0 0 0 0 0 0 0\nintr 0\n", null },
-        .{ total ++ "cpu0" ++ zeros ++ "intr", null },
-        .{ total ++ "cpu0" ++ zeros ++ "ctxt 0\n", null },
+    const cases = [_]struct { text: []const u8, cpu_count: u32 }{
+        .{ .text = total ++ "intr 0\n", .cpu_count = 0 },
+        .{ .text = total ++ "cpu127" ++ zeros ++ "intr 0\n", .cpu_count = 1 },
     };
     for (cases) |case| {
-        const text, const cpu_count = case;
         const expected: ProcStat = .{
             .time_ticks_busy = 27,
             .time_ticks_total = 36,
-            .cpu_count = cpu_count,
+            .cpu_count = case.cpu_count,
+        };
+        try std.testing.expectEqual(expected, parseProcStat(case.text));
+    }
+
+    for ([_][]const u8{
+        total ++ "cpu128" ++ zeros ++ "intr 0\n",
+        total ++ "cpu1" ++ zeros ++ "cpu1" ++ zeros ++ "intr 0\n",
+        total ++ "cpu2" ++ zeros ++ "cpu1" ++ zeros ++ "intr 0\n",
+        total ++ "cpu00" ++ zeros ++ "intr 0\n",
+        total ++ "cpu0 0 0 0 0 0 0 0 0 0\nintr 0\n",
+        total ++ "cpu0" ++ zeros ++ "intr",
+        total ++ "cpu0" ++ zeros ++ "ctxt 0\n",
+    }) |text| {
+        const expected: ProcStat = .{
+            .time_ticks_busy = 27,
+            .time_ticks_total = 36,
+            .cpu_count = null,
         };
         try std.testing.expectEqual(expected, parseProcStat(text));
     }
 
-    const totals_bad = [_][]const u8{
+    for ([_][]const u8{
         "cpu  1 2 3 4 5 6 7 8 9\nintr 0\n",
         "cpu  1 2 3 4 5 6 7 8 9 10 11\nintr 0\n",
         "cpu  1 2 3 4 5 6 7 8 9 x\nintr 0\n",
@@ -276,8 +285,7 @@ test "parseProcStat when a line is bad" {
         "cpu  18446744073709551615 1 0 0 0 0 0 0 0 0\nintr 0\n",
         "cpu  0 0 0 18446744073709551615 1 0 0 0 0 0\nintr 0\n",
         "cpu  18446744073709551615 0 0 1 0 0 0 0 0 0\nintr 0\n",
-    };
-    for (totals_bad) |text| try std.testing.expectEqual(null, parseProcStat(text));
+    }) |text| try std.testing.expectEqual(null, parseProcStat(text));
 }
 
 test "parseProcStat when the text is cut" {
@@ -312,53 +320,59 @@ test "parseProcStat when the text is damaged" {
 }
 
 test "parseThreadCount" {
-    const cases = [_]struct { []const u8, ?u32 }{
-        .{ "6.19 6.26 6.26 7/453 281372\n", 453 },
-        .{ "0.00 0.00 0.00 0/1 1\n", 1 },
-        .{ "0.52 0.58 0.59 3/4294967295 56789\n", 4294967295 },
-        .{ "0.52 0.58 0.59 3/4294967296 56789\n", null },
-        .{ "6.19 6.26 6.26 7/453 281372", null },
-        .{ "6.19 6.26 6.26 7/453\n", null },
-        .{ "6.19 6.26 6.26 7/453 281372 7\n", null },
-        .{ "6.19 6.26 6.26 453 281372\n", null },
-        .{ "6.19 6.26 6.26 x/453 281372\n", null },
-        .{ "6.19 6.26 6.26 7/ 281372\n", null },
-        .{ "", null },
+    const cases = [_]struct { text: []const u8, thread_count: u32 }{
+        .{ .text = "6.19 6.26 6.26 7/453 281372\n", .thread_count = 453 },
+        .{ .text = "0.00 0.00 0.00 0/1 1\n", .thread_count = 1 },
+        .{ .text = "0.52 0.58 0.59 3/4294967295 56789\n", .thread_count = 4294967295 },
     };
     for (cases) |case| {
-        const text, const thread_count = case;
-        try std.testing.expectEqual(thread_count, parseThreadCount(text));
+        try std.testing.expectEqual(case.thread_count, parseThreadCount(case.text));
+    }
+
+    for ([_][]const u8{
+        "0.52 0.58 0.59 3/4294967296 56789\n",
+        "6.19 6.26 6.26 7/453 281372",
+        "6.19 6.26 6.26 7/453\n",
+        "6.19 6.26 6.26 7/453 281372 7\n",
+        "6.19 6.26 6.26 453 281372\n",
+        "6.19 6.26 6.26 x/453 281372\n",
+        "6.19 6.26 6.26 7/ 281372\n",
+        "",
+    }) |text| {
+        try std.testing.expectEqual(null, parseThreadCount(text));
     }
 }
 
 test "parseModel" {
-    const cases = [_]struct { []const u8, ?[]const u8 }{
-        .{ "AMD Ryzen 9 9955HX 16-Core Processor            ", "Ryzen 9 9955HX" },
-        .{ "AMD Ryzen Threadripper PRO 7985WX 64-Cores", "Threadripper PRO 7985WX" },
-        .{ "AMD EPYC 9575F 64-Core Processor", "EPYC 9575F" },
-        .{ "AMD Ryzen 7 2700X Eight-Core Processor", "Ryzen 7 2700X" },
-        .{ "AMD Ryzen 7 7840HS w/ Radeon 780M Graphics", "Ryzen 7 7840HS" },
-        .{ "AMD Ryzen 5 3600 6-Core Processor\x00\x00\x00", "Ryzen 5 3600" },
-        .{ "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz", "Xeon Platinum 8375C" },
-        .{ "Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz", "Xeon E5-2680 v4" },
-        .{ "      Intel(R) Xeon(R) CPU E5520  @ 2.27GHz", "Xeon E5520" },
-        .{ "13th Gen Intel(R) Core(TM) i9-13900K", "Core i9-13900K" },
-        .{ "Intel(R) Core(TM) Ultra 9 285K", "Core Ultra 9 285K" },
-        .{ "AMD Ryzen (TM) 9 9955HX", "Ryzen 9 9955HX" },
-        .{ "\x00\x00\x00\x00", null },
-        .{ "AMD Ryzen 9\x01", null },
-        .{ "AMD Processor", null },
+    const cases = [_]struct { brand: []const u8, model: []const u8 }{
+        .{ .brand = "AMD Ryzen 9 9955HX 16-Core Processor            ", .model = "Ryzen 9 9955HX" },
+        .{
+            .brand = "AMD Ryzen Threadripper PRO 7985WX 64-Cores",
+            .model = "Threadripper PRO 7985WX",
+        },
+        .{ .brand = "AMD EPYC 9575F 64-Core Processor", .model = "EPYC 9575F" },
+        .{ .brand = "AMD Ryzen 7 2700X Eight-Core Processor", .model = "Ryzen 7 2700X" },
+        .{ .brand = "AMD Ryzen 7 7840HS w/ Radeon 780M Graphics", .model = "Ryzen 7 7840HS" },
+        .{ .brand = "AMD Ryzen 5 3600 6-Core Processor\x00\x00\x00", .model = "Ryzen 5 3600" },
+        .{
+            .brand = "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
+            .model = "Xeon Platinum 8375C",
+        },
+        .{ .brand = "Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz", .model = "Xeon E5-2680 v4" },
+        .{ .brand = "      Intel(R) Xeon(R) CPU E5520  @ 2.27GHz", .model = "Xeon E5520" },
+        .{ .brand = "13th Gen Intel(R) Core(TM) i9-13900K", .model = "Core i9-13900K" },
+        .{ .brand = "Intel(R) Core(TM) Ultra 9 285K", .model = "Core Ultra 9 285K" },
+        .{ .brand = "AMD Ryzen (TM) 9 9955HX", .model = "Ryzen 9 9955HX" },
     };
     var model_buffer: [brand_size_max]u8 = undefined;
     for (cases) |case| {
-        const brand, const model = case;
-        const result = parseModel(brand, &model_buffer);
-        if (model) |expected| {
-            const actual = result orelse return error.TestUnexpectedResult;
-            try std.testing.expectEqualStrings(expected, actual);
-        } else {
-            try std.testing.expectEqual(null, result);
-        }
+        const model = parseModel(case.brand, &model_buffer) orelse
+            return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(case.model, model);
+    }
+
+    for ([_][]const u8{ "\x00\x00\x00\x00", "AMD Ryzen 9\x01", "AMD Processor" }) |brand| {
+        try std.testing.expectEqual(null, parseModel(brand, &model_buffer));
     }
 }
 
@@ -383,30 +397,47 @@ test "Cpu.fromSamples" {
     try std.testing.expectEqual(453, cpu.thread_count);
 }
 
-fn cpuSample(busy: u64, total: u64) ?CpuSample {
-    return .{ .time_ticks_busy = busy, .time_ticks_total = total };
-}
-
 test "Cpu.fromSamples when a value is unknown" {
-    const cases = [_]struct { []const ?CpuSample, ?u32, ?u32 }{
-        .{ &.{}, 2, null },
-        .{ &.{cpuSample(1, 2)}, 2, null },
-        .{ &.{ cpuSample(0, 0), null }, 2, null },
-        .{ &.{ cpuSample(0, 0), cpuSample(50, 200) }, 2, 50 },
-        .{ &.{ cpuSample(0, 0), cpuSample(50, 200) }, null, null },
-        .{ &.{ cpuSample(0, 0), cpuSample(250, 200) }, 2, 200 },
-        .{ &.{ cpuSample(9, 9), cpuSample(5, 20) }, 2, null },
-        .{ &.{ cpuSample(0, 9), cpuSample(5, 9) }, 2, null },
-    };
-    for (cases) |case| {
-        const samples, const count, const busy_count = case;
+    for ([_][]const ?CpuSample{
+        &.{},
+        &.{.{ .time_ticks_busy = 1, .time_ticks_total = 2 }},
+        &.{ .{ .time_ticks_busy = 0, .time_ticks_total = 0 }, null },
+        &.{
+            .{ .time_ticks_busy = 9, .time_ticks_total = 9 },
+            .{ .time_ticks_busy = 5, .time_ticks_total = 20 },
+        },
+        &.{
+            .{ .time_ticks_busy = 0, .time_ticks_total = 9 },
+            .{ .time_ticks_busy = 5, .time_ticks_total = 9 },
+        },
+    }) |samples| {
         const cpu = Cpu.fromSamples(samples, .{
             .model = null,
-            .count = count,
+            .count = 2,
             .thread_count = null,
             .temperature_millicelsius = null,
         });
-        try std.testing.expectEqual(busy_count, cpu.busy_count);
-        try std.testing.expectEqual(null, cpu.temperature_millicelsius);
+        try std.testing.expectEqual(null, cpu.busy_count);
+    }
+
+    const sample_oldest: CpuSample = .{ .time_ticks_busy = 0, .time_ticks_total = 0 };
+    const time_ticks_total = 200;
+    const cases = [_]struct { time_ticks_busy: u64, count: ?u32, busy_count: ?u32 }{
+        .{ .time_ticks_busy = 50, .count = 2, .busy_count = 50 },
+        .{ .time_ticks_busy = 50, .count = null, .busy_count = null },
+        .{ .time_ticks_busy = 250, .count = 2, .busy_count = 200 },
+    };
+    for (cases) |case| {
+        const sample_newest: CpuSample = .{
+            .time_ticks_busy = case.time_ticks_busy,
+            .time_ticks_total = time_ticks_total,
+        };
+        const cpu = Cpu.fromSamples(&.{ sample_oldest, sample_newest }, .{
+            .model = null,
+            .count = case.count,
+            .thread_count = null,
+            .temperature_millicelsius = null,
+        });
+        try std.testing.expectEqual(case.busy_count, cpu.busy_count);
     }
 }

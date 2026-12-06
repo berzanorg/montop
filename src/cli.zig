@@ -140,52 +140,82 @@ pub fn writeInvalid(writer: *std.Io.Writer, invalid: Command.Invalid) std.Io.Wri
 }
 
 test "parse" {
-    const accepted = [_]struct { []const [*:0]const u8, Command }{
-        .{ &.{}, .{ .run = .{ .json = false, .port = port_default } } },
-        .{ &.{"--json"}, .{ .run = .{ .json = true, .port = port_default } } },
-        .{ &.{"--port=1"}, .{ .run = .{ .json = false, .port = 1 } } },
-        .{ &.{ "--port=65535", "--json" }, .{ .run = .{ .json = true, .port = 65535 } } },
-        .{ &.{"-h"}, .help },
-        .{ &.{"--help"}, .help },
-        .{ &.{"version"}, .version },
+    const cases = [_]struct { arguments: []const [*:0]const u8, json: bool, port: u16 }{
+        .{ .arguments = &.{}, .json = false, .port = port_default },
+        .{ .arguments = &.{"--json"}, .json = true, .port = port_default },
+        .{ .arguments = &.{"--port=1"}, .json = false, .port = 1 },
+        .{ .arguments = &.{ "--port=65535", "--json" }, .json = true, .port = 65535 },
     };
-    for (accepted) |case| {
-        const arguments, const command = case;
-        try std.testing.expectEqualDeep(command, parse(arguments));
+    for (cases) |case| {
+        const command: Command = .{ .run = .{ .json = case.json, .port = case.port } };
+        try std.testing.expectEqualDeep(command, parse(case.arguments));
     }
+    for ([_][*:0]const u8{ "-h", "--help" }) |argument| {
+        try std.testing.expectEqualDeep(Command.help, parse(&.{argument}));
+    }
+    try std.testing.expectEqualDeep(Command.version, parse(&.{"version"}));
+}
 
-    const rejected = [_]struct { []const [*:0]const u8, Command.Reason, []const u8 }{
-        .{ &.{ "--help", "--json" }, .unexpected_argument, "--json" },
-        .{ &.{ "-h", "--json" }, .unexpected_argument, "--json" },
-        .{ &.{ "--json", "--help" }, .unexpected_argument, "--help" },
-        .{ &.{ "version", "--json" }, .unexpected_argument, "--json" },
-        .{ &.{ "--json", "version" }, .unexpected_argument, "version" },
-        .{ &.{"foo"}, .unknown_subcommand, "foo" },
-        .{ &.{""}, .unknown_subcommand, "" },
-        .{ &.{ "--json", "foo" }, .unexpected_argument, "foo" },
-        .{ &.{"-"}, .unexpected_argument, "-" },
-        .{ &.{"--"}, .unexpected_argument, "--" },
-        .{ &.{"-x"}, .unexpected_argument, "-x" },
-        .{ &.{"--json=1"}, .unexpected_argument, "--json=1" },
-        .{ &.{"--portx=1"}, .unexpected_argument, "--portx=1" },
-        .{ &.{ "--json", "--json" }, .duplicate_argument, "--json" },
-        .{ &.{ "--port=1", "--port=2" }, .duplicate_argument, "--port=2" },
-        .{ &.{"--port"}, .expected_value_separator, "--port" },
-        .{ &.{ "--port", "9143" }, .expected_value_separator, "--port" },
-        .{ &.{"--port="}, .argument_requires_value, "--port=" },
-        .{ &.{"--port=0"}, .expected_port, "--port=0" },
-        .{ &.{"--port=65536"}, .expected_port, "--port=65536" },
-        .{ &.{"--port=09143"}, .expected_port, "--port=09143" },
-        .{ &.{"--port=+1"}, .expected_port, "--port=+1" },
-        .{ &.{"--port=-1"}, .expected_port, "--port=-1" },
-        .{ &.{"--port=9_143"}, .expected_port, "--port=9_143" },
-        .{ &.{"--port=abc"}, .expected_port, "--port=abc" },
-        .{ &.{ "a", "b", "c" }, .unexpected_argument, "c" },
-        .{ &.{ "--json", "--json", "--port=1" }, .unexpected_argument, "--port=1" },
+test "parse when an argument is unexpected" {
+    const cases = [_]struct { arguments: []const [*:0]const u8, argument: []const u8 }{
+        .{ .arguments = &.{ "--help", "--json" }, .argument = "--json" },
+        .{ .arguments = &.{ "-h", "--json" }, .argument = "--json" },
+        .{ .arguments = &.{ "--json", "--help" }, .argument = "--help" },
+        .{ .arguments = &.{ "version", "--json" }, .argument = "--json" },
+        .{ .arguments = &.{ "--json", "version" }, .argument = "version" },
+        .{ .arguments = &.{ "--json", "foo" }, .argument = "foo" },
+        .{ .arguments = &.{"-"}, .argument = "-" },
+        .{ .arguments = &.{"--"}, .argument = "--" },
+        .{ .arguments = &.{"-x"}, .argument = "-x" },
+        .{ .arguments = &.{"--json=1"}, .argument = "--json=1" },
+        .{ .arguments = &.{"--portx=1"}, .argument = "--portx=1" },
+        .{ .arguments = &.{ "a", "b", "c" }, .argument = "c" },
+        .{ .arguments = &.{ "--json", "--json", "--port=1" }, .argument = "--port=1" },
     };
-    for (rejected) |case| {
-        const arguments, const reason, const argument = case;
-        try std.testing.expectEqualDeep(invalidArgument(reason, argument), parse(arguments));
+    for (cases) |case| {
+        const command = invalidArgument(.unexpected_argument, case.argument);
+        try std.testing.expectEqualDeep(command, parse(case.arguments));
+    }
+}
+
+test "parse when a subcommand is unknown" {
+    for ([_][*:0]const u8{ "foo", "" }) |subcommand| {
+        const command = invalidArgument(.unknown_subcommand, std.mem.span(subcommand));
+        try std.testing.expectEqualDeep(command, parse(&.{subcommand}));
+    }
+}
+
+test "parse when an argument is duplicated" {
+    const cases = [_]struct { arguments: []const [*:0]const u8, argument: []const u8 }{
+        .{ .arguments = &.{ "--json", "--json" }, .argument = "--json" },
+        .{ .arguments = &.{ "--port=1", "--port=2" }, .argument = "--port=2" },
+    };
+    for (cases) |case| {
+        const command = invalidArgument(.duplicate_argument, case.argument);
+        try std.testing.expectEqualDeep(command, parse(case.arguments));
+    }
+}
+
+test "parse when the port has no value" {
+    const separator_missing = invalidArgument(.expected_value_separator, "--port");
+    try std.testing.expectEqualDeep(separator_missing, parse(&.{"--port"}));
+    try std.testing.expectEqualDeep(separator_missing, parse(&.{ "--port", "9143" }));
+    const value_missing = invalidArgument(.argument_requires_value, "--port=");
+    try std.testing.expectEqualDeep(value_missing, parse(&.{"--port="}));
+}
+
+test "parse when the port is bad" {
+    for ([_][*:0]const u8{
+        "--port=0",
+        "--port=65536",
+        "--port=09143",
+        "--port=+1",
+        "--port=-1",
+        "--port=9_143",
+        "--port=abc",
+    }) |argument| {
+        const command = invalidArgument(.expected_port, std.mem.span(argument));
+        try std.testing.expectEqualDeep(command, parse(&.{argument}));
     }
 }
 
