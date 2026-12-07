@@ -143,7 +143,7 @@ fn vendorEnd(text: []const u8) usize {
     return 0;
 }
 
-/// This drops a trademark mark, like `Core` from `Core(TM)`.
+/// This drops a trademark mark, like the `(TM)` in `Core(TM)`.
 fn withoutMark(word: []const u8) []const u8 {
     return std.mem.cutSuffix(u8, word, "(R)") orelse
         std.mem.cutSuffix(u8, word, "(TM)") orelse

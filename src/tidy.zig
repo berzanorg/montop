@@ -4,16 +4,16 @@ const std = @import("std");
 const assert = std.debug.assert;
 const stdx = @import("stdx.zig");
 
-/// The maximum number of columns in a line.
+/// This is the most columns in a line, so two files fit side by side on one screen.
 const column_count_max = 100;
 
-/// The maximum number of files in src.
+/// This is the most files in `src/`, with room for the 23 planned in one flat folder.
 const file_count_max = 32;
 
-/// The maximum size of a file path in bytes.
+/// This is the most bytes in a path, above the 25 of `src/integration_tests.zig`.
 const path_size_max = 32;
 
-/// The maximum size of a file in bytes.
+/// This is the most bytes in a file, above 1,000 lines of 100 ASCII columns (about 99 KiB).
 const file_size_max = 128 * stdx.KiB;
 
 const Errors = struct {
@@ -140,14 +140,14 @@ fn isBannedCharacter(character: u21) bool {
 }
 
 test "isBannedCharacter" {
-    // Characters from each banned group.
+    // These are characters from each banned group.
     try std.testing.expect(isBannedCharacter(0x0085)); // Next line.
     try std.testing.expect(isBannedCharacter(0x00A0)); // No-break space.
     try std.testing.expect(isBannedCharacter(0x200B)); // Zero width space.
     try std.testing.expect(isBannedCharacter(0x202E)); // Right-to-left override.
     try std.testing.expect(isBannedCharacter(0x2800)); // Braille pattern blank.
 
-    // The characters that the screen may draw.
+    // These are characters that the screen may draw.
     try std.testing.expect(!isBannedCharacter(' '));
     try std.testing.expect(!isBannedCharacter('a'));
     try std.testing.expect(!isBannedCharacter('°'));

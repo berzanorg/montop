@@ -2,12 +2,12 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const target = b.resolveTargetQuery(.{
-        // This matches the CPU Monad targets.
+        // This matches the CPU Monad targets (`scripts/build-binaries` in monad-bft).
         .cpu_arch = .x86_64,
         .cpu_model = .{ .explicit = &std.Target.x86.cpu.haswell },
-        // This is the only system Monad runs on.
+        // This is the only system Monad ships for (`debian/` in monad-bft).
         .os_tag = .linux,
-        // This is the oldest kernel Monad supports.
+        // This is the kernel of Ubuntu 24.04, which Monad supports (`a816ed0d6` in monad-services).
         .os_version_min = .{ .semver = .{ .major = 6, .minor = 8, .patch = 0 } },
         // This means no libc.
         .abi = .none,
@@ -22,7 +22,6 @@ pub fn build(b: *std.Build) void {
             .optimize = .ReleaseSafe,
             // This removes thread-safety overhead.
             .single_threaded = true,
-            // This removes the libc dependency.
             .link_libc = false,
         }),
     });
