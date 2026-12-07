@@ -8,8 +8,8 @@ Follow these rules, based on [TigerStyle](https://tigerstyle.dev) and
 - Name types and errors in `TitleCase`, like `NetworkSample` and `error.FileTooBig`.
 - Name functions in `camelCase`, like `addLongLine`.
 - Name everything else in `snake_case`, like `line_number` and `unit_tests.zig`.
-- Capitalize only the first letter of an acronym, like `CpuTime` and `addInvalidUtf8`.
-- Write whole words, like `character`, except `cli`, `err`, `io`, `max`, `min`, `ms`, and `us`.
+- Capitalize only the first letter of an acronym, like `CpuTime`, except `IO`, not Zig's `std.Io`.
+- Write whole words, like `count`, except `cli`, `err`, `fd`, `io`, `max`, `min`, `ms`, and `us`.
 - Copy Linux and Monad names exactly, like `MemTotal` and `monad_total_uptime_us`.
 - Use `_ms` or `_us` for time, `_size` for bytes, `_count` for items, or a unit symbol, like `_khz`.
 - Put the thing first, then the unit, then the qualifier, like `file_count_max`.

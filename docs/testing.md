@@ -1,10 +1,28 @@
 # Testing
 
-Run all tests, tidy included:
+Run the tests, tidy included:
 
 ```console
 nix develop -c zig build test
 ```
+
+This runs the tests on this machine. The Linux tests in [`src/io_linux.zig`](../src/io_linux.zig)
+skip on other systems. It also builds the same tests for montop's target, x86_64 Linux, into
+`zig-out/test/unit_tests_linux`, without running them. Run that file on a Linux machine, like a
+Monad node:
+
+```console
+scp zig-out/test/unit_tests_linux HOST:/tmp/ && ssh HOST /tmp/unit_tests_linux
+```
+
+On a Mac, build the tests for Arm and run them in a Linux container:
+
+```console
+nix develop -c zig build test -Dlinux-test-arch=aarch64
+container run --rm --volume "$PWD/zig-out/test:/work" busybox:1.37 /work/unit_tests_linux
+```
+
+The tests pass when the last line is `All N tests passed.`, with no test skipped.
 
 Build, test, and check the formatting before every commit:
 

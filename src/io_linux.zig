@@ -1,0 +1,533 @@
+//! This file holds every syscall the program makes.
+//! Each tick's reads go through one io_uring ring.
+//! Plain syscalls run only at startup and on rare events.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const assert = std.debug.assert;
+const linux = std.os.linux;
+const constants = @import("constants.zig");
+
+/// This is the size of the submission queue.
+/// It is the smallest power of two above 188, the most operations in use at once.
+pub const submission_entry_count = 256;
+
+/// This is the size of the completion queue.
+/// The kernel makes it twice the submission queue by default (`io_uring/io_uring.c`).
+pub const completion_entry_count = 2 * submission_entry_count;
+
+/// This is what an operation is for.
+/// It tells which part of the program gets the completion.
+pub const Operation = enum(u8) {
+    file_read,
+};
+
+/// This is the `user_data` of an operation.
+/// It holds no pointer.
+pub const UserData = packed struct(u64) {
+    operation: Operation,
+    slot: u16 = 0,
+    generation: u32 = 0,
+    padding: u8 = 0,
+};
+
+/// This is one finished operation.
+/// Its `result` is a negative errno on failure.
+pub const Completion = struct { user_data: UserData, result: i32 };
+
+/// This says why the ring could not be made.
+pub const InitError = error{
+    /// This means the kernel has no io_uring or lacks a needed feature.
+    NotSupported,
+    /// This means the sysctl `kernel.io_uring_disabled` or a seccomp policy forbids io_uring.
+    PermissionDenied,
+    /// This means the kernel had no memory or no file descriptor left.
+    SystemResources,
+};
+
+/// This is the ring with its two counts.
+pub const IO = struct {
+    ring: linux.IoUring,
+    /// This counts operations written but not yet taken by the kernel.
+    queued_count: u32,
+    /// This counts operations the kernel took whose completion is not read yet.
+    in_flight_count: u32,
+
+    /// This makes the ring.
+    pub fn init() InitError!IO {
+        var ring = linux.IoUring.init(
+            submission_entry_count,
+            linux.IORING_SETUP_SUBMIT_ALL,
+        ) catch |err| return switch (err) {
+            // A kernel without io_uring gives `ENOSYS`.
+            // A kernel older than `SUBMIT_ALL` gives `EINVAL`.
+            // An errno std does not know counts the same.
+            error.SystemOutdated, error.ArgumentsInvalid, error.Unexpected => error.NotSupported,
+            error.PermissionDenied => error.PermissionDenied,
+            error.SystemResources,
+            error.ProcessFdQuotaExceeded,
+            error.SystemFdQuotaExceeded,
+            error.OutOfMemory,
+            error.LockedMemoryLimitExceeded,
+            // A security module can deny the mapping (`security_mmap_file` in `mm/util.c`).
+            error.AccessDenied,
+            => error.SystemResources,
+            // This file and std choose the entry count, the parameters and the mapping.
+            // So these are bugs.
+            error.EntriesZero,
+            error.EntriesNotPowerOfTwo,
+            error.ParamsOutsideAccessibleAddressSpace,
+            error.MemoryMappingNotSupported,
+            error.MappingAlreadyExists,
+            => unreachable,
+        };
+        errdefer ring.deinit();
+        // Linux 6.8 has both features (`io_uring/io_uring.c`).
+        // The wait needs `EXT_ARG`.
+        // With `NODROP` a completion that finds the queue full waits in kernel memory.
+        // The queue holds 512 and never fills, since at most 256 operations exist.
+        const features = linux.IORING_FEAT_EXT_ARG | linux.IORING_FEAT_NODROP;
+        if (ring.features & features != features) return error.NotSupported;
+        assert(ring.sq.sqes.len == submission_entry_count);
+        assert(ring.cq.cqes.len == completion_entry_count);
+        return .{ .ring = ring, .queued_count = 0, .in_flight_count = 0 };
+    }
+
+    /// This is only for the tests.
+    /// The program exits without it.
+    pub fn deinit(io: *IO) void {
+        io.ring.deinit();
+    }
+
+    /// This queues a read from offset 0, so a `/proc` file starts over (`fs/seq_file.c`).
+    /// The buffer must stay unchanged until the completion is taken.
+    pub fn queueRead(io: *IO, user_data: UserData, fd: i32, buffer: []u8) void {
+        assert(user_data.padding == 0);
+        assert(fd >= 0);
+        assert(buffer.len > 0);
+        assert(buffer.len <= std.math.maxInt(u32));
+        // At most 188 operations exist, since a source is never queued twice.
+        assert(io.queued_count + io.in_flight_count < submission_entry_count);
+        // So the submission queue has room, and the read cannot fail.
+        _ = io.ring.read(@bitCast(user_data), fd, .{ .buffer = buffer }, 0) catch unreachable;
+        io.queued_count += 1;
+    }
+
+    /// This passes the queued operations to the kernel without waiting.
+    /// Entries the kernel did not take stay queued and go with the next call.
+    pub fn submit(io: *IO) void {
+        if (io.queued_count == 0) return;
+        const taken_count = io.ring.submit() catch |err| switch (err) {
+            // The kernel had no memory for a request (`EAGAIN` from `io_submit_sqes`).
+            error.SystemResources => 0,
+            // Linux 6.8 to 6.12 never give `EBUSY` (`io_uring/io_uring.c`).
+            // Only a wait gives `EINTR`.
+            error.CompletionQueueOvercommitted, error.SignalInterrupt => 0,
+            // Std turns `ENOMEM` from the first submit into this (`io_uring/tctx.c`).
+            // No other errno of a plain submit becomes this.
+            error.Unexpected => 0,
+            error.FileDescriptorInvalid,
+            error.FileDescriptorInBadState,
+            error.SubmissionQueueEntryInvalid,
+            error.BufferInvalid,
+            error.RingShuttingDown,
+            error.OpcodeNotSupported,
+            error.InvalidThread,
+            => unreachable, // This file makes the ring and its entries, so these are bugs.
+        };
+        io.countTaken(taken_count);
+    }
+
+    /// This passes the queued operations to the kernel and waits for one completion or the
+    /// timeout.
+    /// It returns early on a signal, or when the kernel took only some entries.
+    pub fn submitAndWait(io: *IO, timeout_ms: u64) void {
+        assert(io.ring.fd >= 0);
+        assert(timeout_ms > 0);
+        assert(timeout_ms <= constants.tick_ms);
+        const submit_count = io.ring.flush_sq();
+        assert(submit_count == io.queued_count);
+
+        // The timeout counts from now on `CLOCK_MONOTONIC` (`io_uring/io_uring.c`).
+        // It is under 1 s, so `sec` is 0.
+        comptime assert(constants.tick_ms < std.time.ms_per_s);
+        const timeout: linux.kernel_timespec = .{
+            .sec = 0,
+            .nsec = @intCast(timeout_ms * std.time.ns_per_ms),
+        };
+        var argument: linux.io_uring_getevents_arg = .{
+            .sigmask = 0,
+            .sigmask_sz = 0,
+            .pad = 0,
+            .ts = @intFromPtr(&timeout),
+        };
+        // Std's `enter` always sends a signal mask, so it cannot pass a timeout (`os/linux.zig`).
+        const result = linux.syscall6(
+            .io_uring_enter,
+            @as(u32, @bitCast(io.ring.fd)),
+            submit_count,
+            1,
+            linux.IORING_ENTER_GETEVENTS | linux.IORING_ENTER_EXT_ARG,
+            @intFromPtr(&argument),
+            @sizeOf(linux.io_uring_getevents_arg),
+        );
+        switch (linux.errno(result)) {
+            .SUCCESS => {},
+            // Each of these means the kernel took nothing (`io_uring/io_uring.c`).
+            .AGAIN, .NOMEM, .BUSY, .INTR, .TIME => return,
+            // This file makes the ring and the argument, so any other errno is a bug.
+            else => unreachable,
+        }
+        // This is the count the kernel took.
+        // A timeout or signal after it is not reported.
+        assert(result <= submit_count);
+        io.countTaken(@intCast(result));
+    }
+
+    /// This moves the operations the kernel took from queued to in flight.
+    fn countTaken(io: *IO, taken_count: u32) void {
+        assert(taken_count <= io.queued_count);
+        io.queued_count -= taken_count;
+        io.in_flight_count += taken_count;
+        assert(io.queued_count == io.ring.sq_ready());
+    }
+
+    /// This takes one completion, or returns `null` when none is ready. It never calls the kernel.
+    pub fn take(io: *IO) ?Completion {
+        if (io.ring.cq_ready() == 0) return null;
+        assert(io.in_flight_count > 0);
+        const entry = io.ring.cq.cqes[io.ring.cq.head.* & io.ring.cq.mask];
+        io.ring.cq_advance(1);
+        io.in_flight_count -= 1;
+
+        // The kernel returns `user_data` unchanged, so a bad value means memory is broken.
+        // Safety checks make `@fromBackingInt` crash on a byte that is not a tag.
+        // The low byte is `operation`, since a packed struct starts at its lowest bits.
+        _ = @as(Operation, @fromBackingInt(@as(u8, @truncate(entry.user_data))));
+        const user_data: UserData = @bitCast(entry.user_data);
+        assert(user_data.padding == 0);
+        return .{ .user_data = user_data, .result = entry.res };
+    }
+
+    /// This opens a file to read, or returns `null` when it cannot.
+    /// The flag `O_NONBLOCK` keeps ring reads off kernel worker threads in normal running.
+    /// A ring read that would block waits by `poll`, if the file has it (`io_uring/poll.c`).
+    pub fn open(io: *IO, path: [:0]const u8) ?i32 {
+        _ = io;
+        assert(path.len > 0);
+        const flags: linux.O = .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true };
+        const result = linux.open(path, flags, 0);
+        switch (linux.errno(result)) {
+            .SUCCESS => {},
+            // The path comes from the program, and `open` takes no directory, so these are bugs.
+            // A file system can give `EINVAL` (`fs/kernfs/file.c`), so that one is `null`.
+            .FAULT, .BADF => unreachable,
+            else => return null,
+        }
+        // A file descriptor is below 2^31.
+        return @intCast(result);
+    }
+
+    /// This closes a file. Linux frees the descriptor even when `close` fails (`fs/open.c`).
+    pub fn close(io: *IO, fd: i32) void {
+        _ = io;
+        assert(fd >= 0);
+        const result = linux.close(fd);
+        assert(linux.errno(result) != .BADF);
+    }
+
+    /// This reads a file once from offset 0, or returns `null` when it cannot.
+    /// A result equal to the buffer length means the file may be longer.
+    pub fn read(io: *IO, fd: i32, buffer: []u8) ?usize {
+        _ = io;
+        assert(fd >= 0);
+        assert(buffer.len > 0);
+        const result = linux.pread(fd, buffer.ptr, buffer.len, 0);
+        switch (linux.errno(result)) {
+            .SUCCESS => {},
+            // The buffer and the file come from the program, so these are bugs.
+            // A sysfs file can give `EINVAL` from its read (`fs/kernfs/file.c`), so that is `null`.
+            .FAULT, .BADF, .SPIPE => unreachable,
+            else => return null,
+        }
+        assert(result <= buffer.len);
+        return result;
+    }
+
+    /// This returns the time on `CLOCK_MONOTONIC` in whole ms, rounded down.
+    /// Rounding down means a wait to a deadline never ends early.
+    pub fn clockMs(io: *IO) u64 {
+        _ = io;
+        var time: linux.timespec = undefined;
+        // Linux always has `CLOCK_MONOTONIC` (`kernel/time/posix-timers.c`).
+        const result = linux.clock_gettime(.MONOTONIC, &time);
+        assert(linux.errno(result) == .SUCCESS);
+        assert(time.sec >= 0);
+        assert(time.nsec >= 0);
+        assert(time.nsec < std.time.ns_per_s);
+        const seconds: u64 = @intCast(time.sec);
+        const nanoseconds: u64 = @intCast(time.nsec);
+        return seconds * std.time.ms_per_s + nanoseconds / std.time.ns_per_ms;
+    }
+};
+
+const testing = std.testing;
+
+/// This makes a ring, or skips the test where io_uring is not allowed.
+fn testInit() !IO {
+    comptime assert(builtin.os.tag == .linux);
+    return IO.init() catch |err| switch (err) {
+        error.NotSupported, error.PermissionDenied => error.SkipZigTest,
+        error.SystemResources => err,
+    };
+}
+
+/// This fails when the process has a second thread, like an io_uring worker `iou-wrk-*`.
+/// Workers are threads of the process (`create_io_thread` in `kernel/fork.c`).
+/// An idle worker lives 5 s (`io_uring/io-wq.c`), so a check right after a step sees it.
+fn expectNoWorker(io: *IO) !void {
+    // This holds `/proc/self/status`, even with long CPU and node masks.
+    var buffer: [16 * 1024]u8 = undefined;
+    const fd = io.open("/proc/self/status").?;
+    defer io.close(fd);
+    const size = io.read(fd, &buffer).?;
+    try testing.expect(size < buffer.len);
+    try testing.expect(std.mem.find(u8, buffer[0..size], "\nThreads:\t1\n") != null);
+}
+
+/// This makes a pipe whose read end does not block.
+fn testPipe() ![2]i32 {
+    var fds: [2]i32 = undefined;
+    const result = linux.pipe2(&fds, .{ .NONBLOCK = true, .CLOEXEC = true });
+    try testing.expectEqual(.SUCCESS, linux.errno(result));
+    return fds;
+}
+
+/// This writes all the bytes to a pipe.
+fn testWrite(fd: i32, bytes: []const u8) !void {
+    const result = linux.write(fd, bytes.ptr, bytes.len);
+    try testing.expectEqual(.SUCCESS, linux.errno(result));
+    try testing.expectEqual(bytes.len, result);
+}
+
+test "IO.queueRead" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const fd = io.open("/proc/stat").?;
+    defer io.close(fd);
+
+    for (0..2) |_| {
+        var buffer: [32 * 1024]u8 = undefined;
+        io.queueRead(.{ .operation = .file_read }, fd, &buffer);
+        io.submit();
+        // A `/proc` read does not wait for data, so its first try in the submit ends it
+        // (`io_uring/rw.c`).
+        const completion = io.take().?;
+        try expectNoWorker(&io);
+        try testing.expect(completion.result > 0);
+        const size: usize = @intCast(completion.result);
+        // Offset 0 starts the file over (`fs/seq_file.c`), so the second read starts at the top.
+        try testing.expect(std.mem.startsWith(u8, buffer[0..size], "cpu "));
+    }
+    try testing.expectEqual(0, io.queued_count);
+    try testing.expectEqual(0, io.in_flight_count);
+}
+
+test "IO.queueRead when the queue is full" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const fd = io.open("/proc/loadavg").?;
+    defer io.close(fd);
+
+    // This is the most `queueRead` allows.
+    const read_count = submission_entry_count;
+    var buffers: [read_count][1]u8 = undefined;
+    for (&buffers) |*buffer| io.queueRead(.{ .operation = .file_read }, fd, buffer);
+    try testing.expectEqual(read_count, io.queued_count);
+    io.submit();
+    try expectNoWorker(&io);
+    try testing.expectEqual(0, io.queued_count);
+    try testing.expectEqual(read_count, io.in_flight_count);
+
+    var completion_count: u32 = 0;
+    while (io.take()) |completion| : (completion_count += 1) {
+        assert(completion_count < read_count);
+        try testing.expectEqual(1, completion.result);
+    }
+    try testing.expectEqual(read_count, completion_count);
+    for (buffers) |buffer| try testing.expect(std.ascii.isDigit(buffer[0]));
+    try testing.expectEqual(0, io.in_flight_count);
+}
+
+test "IO.submit" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const fds = try testPipe();
+    defer io.close(fds[0]);
+    defer io.close(fds[1]);
+    try testWrite(fds[1], "abc");
+
+    var buffer: [8]u8 = undefined;
+    io.queueRead(.{ .operation = .file_read, .slot = 7, .generation = 9 }, fds[0], &buffer);
+    try testing.expectEqual(1, io.queued_count);
+    io.submit();
+    // The data is there, so the read is done when the submit returns.
+    const completion = io.take().?;
+    try expectNoWorker(&io);
+    try testing.expectEqual(
+        UserData{ .operation = .file_read, .slot = 7, .generation = 9 },
+        completion.user_data,
+    );
+    try testing.expectEqual(3, completion.result);
+    try testing.expectEqualStrings("abc", buffer[0..3]);
+    try testing.expectEqual(null, io.take());
+    try testing.expectEqual(0, io.queued_count);
+    try testing.expectEqual(0, io.in_flight_count);
+}
+
+test "IO.submit when nothing is queued" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    io.submit();
+    try testing.expectEqual(null, io.take());
+    try testing.expectEqual(0, io.queued_count);
+    try testing.expectEqual(0, io.in_flight_count);
+}
+
+test "IO.submitAndWait" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const result = linux.timerfd_create(.MONOTONIC, .{ .NONBLOCK = true, .CLOEXEC = true });
+    try testing.expectEqual(.SUCCESS, linux.errno(result));
+    const timer: i32 = @intCast(result);
+    defer io.close(timer);
+    const expiry_ms = 20;
+    const expiry: linux.itimerspec = .{
+        .it_interval = .{ .sec = 0, .nsec = 0 },
+        .it_value = .{ .sec = 0, .nsec = expiry_ms * std.time.ns_per_ms },
+    };
+
+    // A try shows the timer ending the wait early.
+    // A scheduling delay can spoil a try, so a few are allowed.
+    const try_count_max = 3;
+    var try_count: u32 = 0;
+    while (try_count < try_count_max) : (try_count += 1) {
+        var buffer: [8]u8 = undefined;
+        io.queueRead(.{ .operation = .file_read }, timer, &buffer);
+        io.submit();
+        // The timer is not armed, so the read waits by `poll`.
+        try testing.expectEqual(null, io.take());
+        try expectNoWorker(&io);
+
+        const start_ms = io.clockMs();
+        const settime_result = linux.timerfd_settime(timer, .{}, &expiry, null);
+        try testing.expectEqual(.SUCCESS, linux.errno(settime_result));
+        // A try counts only if the wait starts within 1 ms of arming.
+        // The timer is then at least 18 ms away.
+        // An 18 ms stall between this clock read and the kernel's queue check would still spoil it.
+        // User space cannot read the clock inside the syscall.
+        const before_wait_ms = io.clockMs();
+        // This is the longest wait allowed.
+        io.submitAndWait(constants.tick_ms);
+        const wait_ms = io.clockMs() - start_ms;
+        try expectNoWorker(&io);
+
+        const completion = io.take().?;
+        // A timer read gives the expiry count as a `u64` in the CPU's byte order
+        // (`fs/timerfd.c`).
+        try testing.expectEqual(8, completion.result);
+        try testing.expectEqual(1, std.mem.readInt(u64, &buffer, builtin.cpu.arch.endian()));
+        try testing.expect(wait_ms >= expiry_ms);
+        try testing.expectEqual(0, io.queued_count);
+        try testing.expectEqual(0, io.in_flight_count);
+        if (before_wait_ms - start_ms <= 1 and wait_ms < constants.tick_ms) break;
+    } else return error.TestUnexpectedResult;
+}
+
+test "IO.submitAndWait when nothing completes" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const fds = try testPipe();
+    defer io.close(fds[0]);
+
+    var buffer: [8]u8 = undefined;
+    io.queueRead(.{ .operation = .file_read }, fds[0], &buffer);
+    try testing.expectEqual(1, io.queued_count);
+    const start_ms = io.clockMs();
+    // This is the shortest wait allowed. The wait itself submits the read.
+    io.submitAndWait(1);
+    try testing.expect(io.clockMs() - start_ms >= 1);
+    try expectNoWorker(&io);
+    try testing.expectEqual(null, io.take());
+    try testing.expectEqual(0, io.queued_count);
+    try testing.expectEqual(1, io.in_flight_count);
+
+    // Closing the write end ends the read with 0 bytes.
+    io.close(fds[1]);
+    io.submitAndWait(constants.tick_ms);
+    const completion = io.take().?;
+    try testing.expectEqual(0, completion.result);
+    try testing.expectEqual(0, io.queued_count);
+    try testing.expectEqual(0, io.in_flight_count);
+}
+
+test "IO.open" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const fd = io.open("/proc/loadavg").?;
+    try testing.expect(fd >= 0);
+    io.close(fd);
+}
+
+test "IO.open when the file is missing" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    try testing.expectEqual(null, io.open("/proc/montop-missing"));
+}
+
+test "IO.read" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const fd = io.open("/proc/loadavg").?;
+    defer io.close(fd);
+
+    var buffer: [128]u8 = undefined;
+    const size = io.read(fd, &buffer).?;
+    try testing.expect(size < buffer.len);
+    try testing.expect(std.mem.endsWith(u8, buffer[0..size], "\n"));
+    // The second read starts at offset 0 again.
+    // Its length can differ, since the counts in the file change.
+    const size_again = io.read(fd, &buffer).?;
+    try testing.expect(std.ascii.isDigit(buffer[0]));
+    try testing.expect(std.mem.endsWith(u8, buffer[0..size_again], "\n"));
+}
+
+test "IO.read when the buffer is full" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const fd = io.open("/proc/loadavg").?;
+    defer io.close(fd);
+
+    var buffer: [1]u8 = undefined;
+    try testing.expectEqual(1, io.read(fd, &buffer).?);
+    try testing.expect(std.ascii.isDigit(buffer[0]));
+}
+
+test "IO.clockMs" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const first_ms = io.clockMs();
+    try testing.expect(first_ms > 0);
+    try testing.expect(io.clockMs() >= first_ms);
+}

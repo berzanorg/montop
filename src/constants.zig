@@ -5,7 +5,7 @@ const assert = std.debug.assert;
 
 /// This is the time between two samples.
 /// Four samples a second keep the screen live and the node's load light.
-const tick_ms = 250;
+pub const tick_ms = 250;
 
 /// This is the time the rates look back over.
 /// Three seconds smooths one slow sample and still shows a change quickly.

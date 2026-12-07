@@ -52,14 +52,41 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/unit_tests.zig"),
             // This makes the tests run where the build runs.
             .target = b.graph.host,
+            // This keeps the tests on one thread, so on Linux another thread is an io_uring worker.
+            .single_threaded = true,
         }),
     });
     addBuildZon(b, unit_tests.root_module);
     const run_unit_tests = b.addRunArtifact(unit_tests);
 
-    const @"test" = b.step("test", "Run all tests");
+    // This builds the same tests for Linux, where the tests in `src/io_linux.zig` run.
+    // It installs `zig-out/test/unit_tests_linux` and does not run it.
+    const linux_test_arch = b.option(
+        enum { x86_64, aarch64 },
+        "linux-test-arch",
+        "Build the Linux tests for this CPU, like aarch64 for an Arm container (default x86_64)",
+    ) orelse .x86_64;
+    const linux_tests = b.addTest(.{
+        .name = "unit_tests_linux",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/unit_tests.zig"),
+            .target = switch (linux_test_arch) {
+                .x86_64 => target,
+                .aarch64 => b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux }),
+            },
+            // This keeps the tests on one thread, as above.
+            .single_threaded = true,
+        }),
+    });
+    addBuildZon(b, linux_tests.root_module);
+    const install_linux_tests = b.addInstallArtifact(linux_tests, .{
+        .dest_dir = .{ .override = .{ .custom = "test" } },
+    });
+
+    const @"test" = b.step("test", "Run the tests and build them for Linux");
     @"test".dependOn(&run_tidy.step);
     @"test".dependOn(&run_unit_tests.step);
+    @"test".dependOn(&install_linux_tests.step);
 }
 
 /// This lets the code read the version in `build.zig.zon`, so `src/` has no copy of it.
