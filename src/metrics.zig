@@ -78,13 +78,13 @@ test "Metrics.get" {
 /// This is the `network` label, set from `network_name` in `monad-node/src/main.rs`.
 pub const Chain = enum { mainnet, testnet };
 
-/// This is the start of `service_version`, like `0.16.5`.
+/// This is the start of a version string, like `0.16.5`.
 pub const Version = struct {
     major: u16,
     minor: u16,
     patch: u16,
 
-    fn parse(text: []const u8) ?Version {
+    pub fn parse(text: []const u8) ?Version {
         const major, const after_major = std.mem.cutScalar(u8, text, '.') orelse return null;
         const minor, const after_minor = std.mem.cutScalar(u8, after_major, '.') orelse return null;
         const patch_end = std.mem.findNone(u8, after_minor, "0123456789") orelse after_minor.len;

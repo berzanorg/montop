@@ -25,6 +25,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = false,
         }),
     });
+    addBuildZon(b, montop.root_module);
     // This compresses the debug info to save space.
     montop.compress_debug_sections = .zlib;
     b.installArtifact(montop);
@@ -53,9 +54,15 @@ pub fn build(b: *std.Build) void {
             .target = b.graph.host,
         }),
     });
+    addBuildZon(b, unit_tests.root_module);
     const run_unit_tests = b.addRunArtifact(unit_tests);
 
     const @"test" = b.step("test", "Run all tests");
     @"test".dependOn(&run_tidy.step);
     @"test".dependOn(&run_unit_tests.step);
+}
+
+/// This lets the code read the version in `build.zig.zon`, so `src/` has no copy of it.
+fn addBuildZon(b: *std.Build, module: *std.Build.Module) void {
+    module.addAnonymousImport("build_zon", .{ .root_source_file = b.path("build.zig.zon") });
 }
