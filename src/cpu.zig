@@ -416,8 +416,8 @@ test "parseProcStat when the text is cut" {
     var proc_stat_cut = proc_stat_node;
     proc_stat_cut.cpu_count = null;
     proc_stat_cut.cpu_time_ticks_busy = @splat(null);
-    const total_line_size = std.mem.findScalar(u8, proc_stat_text, '\n').? + 1;
-    const intr_start = std.mem.find(u8, proc_stat_text, "intr ").?;
+    const total_line_size = comptime std.mem.findScalar(u8, proc_stat_text, '\n').? + 1;
+    const intr_start = comptime std.mem.find(u8, proc_stat_text, "intr ").?;
     for (0..proc_stat_text.len) |size| {
         const expected: ?ProcStat = if (size < total_line_size)
             null
