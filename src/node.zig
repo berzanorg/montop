@@ -207,7 +207,7 @@ fn statesyncBlockCountRemaining(now: *const Metrics, status: @FieldType(Node, "s
     if (status != .statesync) return null;
     const target = now.get(.monad_statesync_last_target) orelse return null;
     const progress = now.get(.monad_statesync_progress_estimate) orelse return null;
-    return if (progress > target) null else target - progress;
+    return std.math.sub(u64, target, progress) catch null;
 }
 
 /// This is an older response and the newest one, to see how much the metrics grew.
@@ -220,7 +220,7 @@ const Window = struct {
         const window_start = window.start orelse return null;
         const start = window_start.get(metric) orelse return null;
         const end = window.end.get(metric) orelse return null;
-        return if (end < start) null else end - start;
+        return std.math.sub(u64, end, start) catch null;
     }
 };
 

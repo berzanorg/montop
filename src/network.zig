@@ -310,7 +310,7 @@ fn bytesPerSecond(
 fn countIncrease(options: struct { count: ?u64, baseline: ?u64 }) ?u64 {
     const count = options.count orelse return null;
     const baseline = options.baseline orelse return null;
-    return if (count < baseline) null else count - baseline;
+    return std.math.sub(u64, count, baseline) catch null;
 }
 
 /// This pads a line with spaces, as the kernel does.

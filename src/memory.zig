@@ -99,7 +99,7 @@ fn hugepageSizeUsed(options: struct {
     const size_free_1gib = std.math.mul(u64, count_free_1gib, page_size_1gib) catch return null;
     const size_free = std.math.add(u64, size_free_2mib, size_free_1gib) catch return null;
     // The free counts come from other files read later, so they can exceed `Hugetlb`.
-    return if (size_free > options.size_total) null else options.size_total - size_free;
+    return std.math.sub(u64, options.size_total, size_free) catch null;
 }
 
 /// These lines come from a node's `/proc/meminfo`, including three that montop skips.
