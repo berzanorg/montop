@@ -603,6 +603,19 @@ test "Network.fromSamples" {
     }, network);
 }
 
+test "Network.fromSamples when the window is full" {
+    // All bytes arrive in the first gap, so a rate that does not span the whole window shows.
+    comptime assert(constants.sample_count_max == 13);
+    var samples: [constants.sample_count_max]NetworkSample = undefined;
+    for (&samples, 0..) |*sample, index| {
+        const bytes: u64 = if (index == 0) 0 else 300_000_000;
+        sample.* = bytesSample(.{ .time_ms = index * 250, .rx_bytes = bytes, .tx_bytes = bytes });
+    }
+    const network = Network.fromSamples(&samples, .{ .baseline = null });
+    try std.testing.expectEqual(100_000_000, network.receive_bytes_per_second);
+    try std.testing.expectEqual(100_000_000, network.send_bytes_per_second);
+}
+
 test "Network.fromSamples when a rate is unknown" {
     for ([_][]const NetworkSample{
         &.{},

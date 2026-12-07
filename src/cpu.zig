@@ -449,6 +449,24 @@ test "parseProcStat when the text is damaged" {
     }
 }
 
+test "parseProcStat when the CPU count is at its limit" {
+    // Each CPU's busy time is its number, so a line read into the wrong slot shows.
+    const text = comptime text: {
+        @setEvalBranchQuota(100_000);
+        var text: []const u8 = "cpu  8128 0 0 0 0 0 0 0 0 0\n";
+        for (0..cpu_count_max) |cpu| {
+            text = text ++ std.fmt.comptimePrint("cpu{d} {d} 0 0 0 0 0 0 0 0 0\n", .{ cpu, cpu });
+        }
+        break :text text ++ "intr 0\n";
+    };
+    const proc_stat = parseProcStat(text) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(8128, proc_stat.time_ticks_busy);
+    try std.testing.expectEqual(cpu_count_max, proc_stat.cpu_count);
+    for (proc_stat.cpu_time_ticks_busy, 0..) |time_ticks_busy, cpu| {
+        try std.testing.expectEqual(cpu, time_ticks_busy);
+    }
+}
+
 test "parseThreadCount" {
     const cases = [_]struct { text: []const u8, thread_count: u32 }{
         .{ .text = "6.19 6.26 6.26 7/453 281372\n", .thread_count = 453 },
@@ -790,4 +808,32 @@ test "Cpu.fromSamples when the frequency is at a limit" {
         });
         try std.testing.expectEqual(case.frequency_ghz, cpu.frequency_ghz);
     }
+}
+
+test "Cpu.fromSamples when the window is full" {
+    // The CPUs work in the first 6 of 12 gaps only, at 3 GHz in the first gap and 4.5 GHz after.
+    // So a rate that does not span the whole window shows.
+    comptime assert(constants.sample_count_max == 13);
+    const time_ticks_gap = cpu_count_max * 25;
+    var samples: [constants.sample_count_max]?CpuSample = undefined;
+    for (&samples, 0..) |*sample, index| {
+        const gap_count_busy: u64 = @min(index, 6);
+        const time_ticks_busy = gap_count_busy * time_ticks_gap;
+        sample.* = .{
+            .time_ticks_busy = time_ticks_busy,
+            .time_ticks_total = index * time_ticks_gap,
+            .frequency_sums = .{
+                .time_ticks = time_ticks_busy,
+                .khz_time_ticks = time_ticks_busy * 4_500_000 -| time_ticks_gap * 1_500_000,
+            },
+        };
+    }
+    const cpu = Cpu.fromSamples(&samples, .{
+        .model = null,
+        .count = cpu_count_max,
+        .thread_count = null,
+        .temperature_millicelsius = null,
+    });
+    try std.testing.expectEqual(6400, cpu.busy_count);
+    try std.testing.expectEqual(425, cpu.frequency_ghz);
 }

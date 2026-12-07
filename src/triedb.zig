@@ -308,6 +308,36 @@ test "Triedb.fromSamples" {
     }, triedb);
 }
 
+test "Triedb.fromSamples when the window is full" {
+    // The writes happen in the first gap only, and the last gap has the slowest reads.
+    // So a window that does not start at the oldest sample or end at the newest shows.
+    comptime assert(constants.sample_count_max == 13);
+    var samples: [constants.sample_count_max]DiskStatSample = undefined;
+    var read_ticks: u32 = 0;
+    for (&samples, 0..) |*sample, index| {
+        // Each gap waits 100 ms for its 1000 reads, and the last gap 500 ms.
+        if (index > 0) read_ticks += if (index == samples.len - 1) 500 else 100;
+        const is_written = index > 0;
+        sample.* = diskStatSample(.{
+            .time_ms = index * 250,
+            .read_ios = index * 1000,
+            .read_ticks = read_ticks,
+            .write_ios = if (is_written) 30 else 0,
+            .write_sectors = if (is_written) 300_000 else 0,
+            .write_ticks = if (is_written) 60 else 0,
+        });
+    }
+    try std.testing.expectEqual(Triedb{
+        .disk_size_total = null,
+        .disk_size_used = null,
+        .reads_per_second = 4000,
+        .read_latency_us = 133,
+        .read_latency_us_max = 500,
+        .write_bytes_per_second = 51_200_000,
+        .write_latency_us = 2000,
+    }, fromSamplesUnsized(&samples));
+}
+
 test "Triedb.fromSamples when a rate is unknown" {
     const samples_elapsed_overflow = [_]DiskStatSample{
         diskStatSample(.{ .time_ms = 0 }),
