@@ -187,10 +187,11 @@ fn latencyUs(
 }
 
 /// This is a node's `stat` line of the Triedb partition.
-const stat_text = "441799726  1087413 4062479368 57220245 21648925 658341933 5439926664  1586917" ++
+const disk_stat_text =
+    "441799726  1087413 4062479368 57220245 21648925 658341933 5439926664  1586917" ++
     "        0 10067132 58809425     5342        0 2799489008     2262        0        0\n";
 
-/// These are the fields of `stat_text`.
+/// These are the fields of `disk_stat_text`.
 const disk_stat_node: DiskStat = .{
     .read_ios = 441799726,
     .read_ticks = 57220245,
@@ -200,7 +201,7 @@ const disk_stat_node: DiskStat = .{
 };
 
 test "parseDiskStat" {
-    try std.testing.expectEqual(disk_stat_node, parseDiskStat(stat_text));
+    try std.testing.expectEqual(disk_stat_node, parseDiskStat(disk_stat_text));
 }
 
 test "parseDiskStat when the numbers are small" {
@@ -233,17 +234,17 @@ test "parseDiskStat when a field is bad" {
 }
 
 test "parseDiskStat when the text is cut" {
-    for (0..stat_text.len) |size| {
-        try std.testing.expectEqual(null, parseDiskStat(stat_text[0..size]));
+    for (0..disk_stat_text.len) |size| {
+        try std.testing.expectEqual(null, parseDiskStat(disk_stat_text[0..size]));
     }
 }
 
 test "parseDiskStat when the text is damaged" {
     var generator = std.Random.DefaultPrng.init(42);
     const random = generator.random();
-    var text_buffer: [stat_text.len]u8 = undefined;
+    var text_buffer: [disk_stat_text.len]u8 = undefined;
     for (0..10_000) |_| {
-        @memcpy(&text_buffer, stat_text);
+        @memcpy(&text_buffer, disk_stat_text);
         for (0..random.intRangeAtMost(u32, 1, 8)) |_| {
             text_buffer[random.uintLessThan(usize, text_buffer.len)] = random.int(u8);
         }
