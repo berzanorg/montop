@@ -228,7 +228,7 @@ pub const Network = struct {
     };
 
     pub fn fromSamples(samples: []const NetworkSample, options: struct {
-        /// This holds the counters at the start, taken again after a count drops.
+        /// This holds the counters at the start, or 0 after a count drops.
         baseline: ?LinkStats,
     }) Network {
         assert(samples.len <= constants.sample_count_max);

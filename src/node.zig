@@ -19,6 +19,7 @@ pub const percent_scale = 2;
 /// This holds `null` when unknown, too big, or not for this role.
 /// Each `_count` is a total since the node started.
 /// Each `_increase` is its growth since montop started.
+/// After a node restart it is the growth since the node started.
 pub const Node = struct {
     role: ?enum { full_node, validator },
     status: ?enum { starting, statesync, live },
