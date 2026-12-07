@@ -583,7 +583,7 @@ test "History.push when the interface changes" {
     try std.testing.expectEqual(5, history.interface_index);
 }
 
-test "History.push when a link counter drops" {
+test "History.push when a link counter goes down" {
     inline for (comptime std.meta.fieldNames(network.LinkStats)) |name| {
         for ([_]u64{ 1999, 2000 }) |value| {
             var history: History = .empty;
@@ -616,7 +616,7 @@ test "History.push when a link reading is missing" {
     try std.testing.expectEqual(linkStats(0), history.link_stats_baseline);
 }
 
-test "History.push when a metric count drops" {
+test "History.push when a metric count goes down" {
     const metric: Metric = .monad_state_consensus_events_local_timeout;
     const cases = [_]struct { values: []const ?u64, baseline: u64 }{
         .{ .values = &.{ 50, 40 }, .baseline = 0 },

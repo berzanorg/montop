@@ -608,7 +608,7 @@ test "Service.fromSamples when the CPU time is unknown" {
     }
 }
 
-test "Service.fromSamples when the CPU time drops" {
+test "Service.fromSamples when the CPU time goes down" {
     // The samples are 250 ms apart.
     const cases = [_]struct { usage_usec: []const ?u64, cpu_busy_count: ?u32 }{
         // Each gap after the drop has its own rate, so a window that starts one sample off fails.
