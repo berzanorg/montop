@@ -77,6 +77,7 @@ pub const History = struct {
     metrics_baseline: Metrics,
     /// This holds each metric's last known value, kept when a response lacks it.
     metrics_previous: Metrics,
+    /// This is the node's uptime when its block number last changed.
     block_change_uptime_us: ?u64,
     /// This is the last known interface of the default route.
     interface_index: ?u32,

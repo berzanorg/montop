@@ -124,7 +124,7 @@ fn parseMetric(text: []const u8) ?u32 {
     return @intCast(metric);
 }
 
-/// This holds the first 8 counters of an interface (`include/uapi/linux/if_link.h`).
+/// This holds the first 8 counters of `rtnl_link_stats64` (`include/uapi/linux/if_link.h`).
 pub const LinkStats = extern struct {
     rx_packets: u64,
     tx_packets: u64,
@@ -151,8 +151,8 @@ pub const LinkStats = extern struct {
 };
 
 /// This is the start of a netlink stats reply, in the machine's byte order.
-/// It has three headers, then the counters.
-/// They are in `include/uapi/linux/netlink.h` and `include/uapi/linux/if_link.h`.
+/// It is `nlmsghdr`, `if_stats_msg`, and `nlattr`, then the counters
+/// (`include/uapi/linux/netlink.h` and `include/uapi/linux/if_link.h`).
 const StatsReply = extern struct {
     nlmsg_len: u32,
     nlmsg_type: u16,
@@ -178,7 +178,7 @@ const StatsReply = extern struct {
 
 /// This returns the counters of a netlink stats reply.
 /// It is `null` when the reply is too short or for another request.
-/// A cut reply still works, because only its start is read.
+/// A reply cut after the counters still works, because only its start is read.
 pub fn parseLinkStats(reply: []const u8, options: struct {
     sequence: u32,
     interface_index: u32,
@@ -305,7 +305,8 @@ fn bytesPerSecond(
     });
 }
 
-/// This is `null` when a count is unknown or below its baseline.
+/// This is the count's growth since its baseline.
+/// It is `null` when either is unknown, or the count is below the baseline.
 fn countIncrease(options: struct { count: ?u64, baseline: ?u64 }) ?u64 {
     const count = options.count orelse return null;
     const baseline = options.baseline orelse return null;

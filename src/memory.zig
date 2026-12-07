@@ -26,7 +26,7 @@ pub const Meminfo = struct {
     Hugetlb: u64,
 };
 
-/// This returns `null` when a key is missing or repeated, or a value is too big for bytes.
+/// This returns `null` when a key is missing or repeated, or a value is bad or too big for bytes.
 pub fn parseMeminfo(text: []const u8) ?Meminfo {
     var meminfo: Meminfo = undefined;
     inline for (comptime std.meta.fieldNames(Meminfo)) |key| {
@@ -86,6 +86,8 @@ pub const Memory = struct {
     }
 };
 
+/// This is the total minus the size of the free pages.
+/// It is `null` when a free count is unknown, or the free pages take more bytes than the total.
 fn hugepageSizeUsed(options: struct {
     size_total: u64,
     count_free_2mib: ?u64,

@@ -10,7 +10,7 @@ pub const GiB = 1 << 30;
 
 const decimal_digit_count_max = std.fmt.count("{d}", .{std.math.maxInt(u64)});
 
-/// This returns `null` unless the text is only digits, with no leading zero.
+/// This returns `null` unless the text is only digits, has no leading zero, and fits a `u64`.
 pub fn parseDecimal(text: []const u8) ?u64 {
     if (text.len == 0 or text.len > decimal_digit_count_max) return null;
     if (text.len > 1 and text[0] == '0') return null;

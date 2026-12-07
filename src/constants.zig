@@ -16,6 +16,6 @@ pub const sample_count_max = window_ms / tick_ms + 1;
 
 comptime {
     assert(window_ms % tick_ms == 0);
-    // A rate needs at least one gap.
+    // A rate needs time between two samples.
     assert(sample_count_max >= 2);
 }

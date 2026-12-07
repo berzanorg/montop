@@ -1,4 +1,4 @@
-//! Checks the style rules that the compiler does not.
+//! This checks the style rules that the compiler does not.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -121,10 +121,10 @@ fn tidyFile(io: std.Io, path: []const u8, errors: *Errors) !void {
     }
 }
 
-/// Returns whether a character can obscure code.
+/// This is true for a character that can hide or disguise code.
 fn isBannedCharacter(character: u21) bool {
     return switch (character) {
-        // These are control characters.
+        // These are control characters outside ASCII.
         0x0080...0x009F => true,
         // These are space and line break characters.
         0x00A0, 0x1680, 0x2000...0x200A, 0x2028...0x2029, 0x202F, 0x205F, 0x2800, 0x3000 => true,

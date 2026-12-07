@@ -54,7 +54,8 @@ pub const Command = union(enum) {
     };
 };
 
-/// This returns the command, or the first bad argument, checking the count first.
+/// This returns the command, or the first bad argument.
+/// With too many arguments, the first extra one is the bad one.
 pub fn parse(arguments: []const [*:0]const u8) Command {
     if (arguments.len > argument_count_max) {
         return invalidArgument(.unexpected_argument, std.mem.span(arguments[argument_count_max]));

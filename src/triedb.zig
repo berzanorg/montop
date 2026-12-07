@@ -12,7 +12,8 @@ const stat_field_count = 17;
 const sector_size = 512;
 
 /// This is the least wait growth that gives a latency.
-/// The kernel prints whole ms (`block/genhd.c`), so a growth of 10 ms is under 1 ms off.
+/// The kernel prints whole ms (`block/genhd.c`), so the growth is less than 1 ms off.
+/// From 10 ms up, that is less than 10 % of the growth montop reads.
 const latency_wait_ms_min = 10;
 
 /// This holds the fields montop reads, named after `Documentation/block/stat.rst`.
@@ -310,7 +311,7 @@ test "Triedb.fromSamples" {
 
 test "Triedb.fromSamples when the window is full" {
     // The writes happen in the first gap only, and the last gap has the slowest reads.
-    // So a window that does not start at the oldest sample or end at the newest shows.
+    // So a window that does not start at the oldest sample or end at the newest fails the test.
     comptime assert(constants.sample_count_max == 13);
     var samples: [constants.sample_count_max]DiskStatSample = undefined;
     var read_ticks: u32 = 0;

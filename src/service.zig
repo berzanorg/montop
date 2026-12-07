@@ -141,7 +141,7 @@ pub const Service = struct {
         assert(@sizeOf(Service) == 56);
     }
 
-    /// This returns `null` when the unit has no tasks, so it is not running.
+    /// This returns `null` when the unit has no tasks.
     /// An unknown `thread_count` keeps the row, because its files are open.
     pub fn fromSamples(unit: Unit, samples: []const ServiceSample, options: struct {
         memory_stat: ?MemoryStat,
@@ -164,7 +164,7 @@ pub const Service = struct {
 /// Systemd deletes the empty cgroup of a stopped unit (`unit_prune_cgroup` in systemd's
 /// `src/core/cgroup.c`).
 /// A new cgroup's CPU time starts at 0 (`cgroup_create` in `kernel/cgroup/cgroup.c`).
-/// It is `null` without a rate.
+/// The count is `null` when the newest sample is unknown, or no time passed in the window.
 fn cpuBusyCount(samples: []const ServiceSample) ?u32 {
     assert(samples.len <= constants.sample_count_max);
     for (0..samples.len -| 1) |index| assert(samples[index].time_ms <= samples[index + 1].time_ms);
@@ -202,7 +202,7 @@ fn cpuBusyCount(samples: []const ServiceSample) ?u32 {
 fn memorySizeUsed(memory_stat: ?MemoryStat) ?u64 {
     const stat = memory_stat orelse return null;
     // The kernel reads each counter on its own (`memcg_stat_format` in `mm/memcontrol.c`).
-    // So the slab can exceed `kernel`.
+    // So `slab_reclaimable` can exceed `kernel`.
     const kernel = stat.kernel -| stat.slab_reclaimable;
     var size = stat.anon;
     for ([_]u64{ stat.shmem, kernel, stat.sock }) |part| {
@@ -221,7 +221,7 @@ fn memorySizeCache(memory_stat: ?MemoryStat) ?u64 {
     return std.math.add(u64, file, stat.slab_reclaimable) catch null;
 }
 
-/// This holds the machine minus the rows, with `null` where any part is unknown.
+/// This holds the machine's totals minus the rows, with `null` where any part is unknown.
 pub const Others = struct {
     /// This is the number of busy CPUs, with `cpu.busy_count_scale` decimals.
     cpu_busy_count: ?u32,
@@ -305,8 +305,8 @@ const event_header_size = @sizeOf(linux.inotify_event);
 /// This is `NAME_MAX` (`include/uapi/linux/limits.h`).
 const file_name_size_max = 255;
 
-/// This is the size the kernel gives a name: its bytes and a zero, padded to a whole header
-/// (`round_event_name_len` in `fs/notify/inotify/inotify_user.c`).
+/// This is the size the kernel gives a name: its bytes and a zero, rounded up to a multiple of
+/// the header size (`round_event_name_len` in `fs/notify/inotify/inotify_user.c`).
 fn nameSizePadded(name_size: usize) usize {
     return std.mem.alignForward(usize, name_size + 1, event_header_size);
 }

@@ -21,13 +21,14 @@ pub const temperature_celsius_scale = 2;
 /// This is the longest CPUID brand, 3 leaves of 16 bytes (`arch/x86/kernel/cpu/common.c`).
 pub const brand_size_max = 48;
 
-/// This is the `cpu` line and the `cpuN` lines of one `/proc/stat` (`fs/proc/stat.c`).
+/// This is the `cpu` line and the `cpuN` lines of one `/proc/stat` read (`fs/proc/stat.c`).
 pub const ProcStat = struct {
     /// This is time the CPUs spent working, in `USER_HZ` ticks of 1/100 s (`man 5 proc`).
     time_ticks_busy: u64,
     /// This is all time the CPUs spent, idle included.
     time_ticks_total: u64,
-    /// This is `null` when the `cpuN` lines are cut or bad.
+    /// This is the number of online CPUs (`fs/proc/stat.c`).
+    /// It is `null` when the `cpuN` lines are cut or bad.
     cpu_count: ?u32,
     /// This is each CPU's busy time by CPU number, `null` for an offline CPU or a bad list.
     cpu_time_ticks_busy: [cpu_count_max]?u64,
@@ -74,8 +75,11 @@ fn parseCpuLines(text: []const u8, cpu_time_ticks_busy: *[cpu_count_max]?u64) ?u
     return if (std.mem.startsWith(u8, rest, "intr ")) cpu_count else null;
 }
 
-/// This reads user, nice, system, idle, iowait, irq, softirq, and steal, the first 8 of 10 fields.
-/// The last 2, guest time, are already inside user and nice (`fs/proc/stat.c`).
+/// This reads 10 fields and uses the first 8 (`man 5 proc`).
+/// This counts `user`, `nice`, `system`, `irq`, `softirq`, and `steal` as busy.
+/// It counts `idle` and `iowait` as idle.
+/// The last 2, `guest` and `guest_nice`, are already inside `user` and `nice`
+/// (`kernel/sched/cputime.c`).
 fn parseTimeTicks(fields_text: []const u8) ?struct { busy: u64, total: u64 } {
     var fields = std.mem.tokenizeScalar(u8, fields_text, ' ');
     var busy: u64 = 0;
@@ -147,14 +151,14 @@ fn vendorEnd(text: []const u8) usize {
     return 0;
 }
 
-/// This drops a trademark mark, like the `(TM)` in `Core(TM)`.
+/// This drops a final `(R)` or `(TM)`, like in `Core(TM)`.
 fn withoutMark(word: []const u8) []const u8 {
     return std.mem.cutSuffix(u8, word, "(R)") orelse
         std.mem.cutSuffix(u8, word, "(TM)") orelse
         word;
 }
 
-/// This is a word where the model name ends, like `Processor`, `w/`, or `@`.
+/// This is true for a word that ends the model name, like `Processor`, `w/`, or `16-Core`.
 fn isModelEnd(word: []const u8) bool {
     if (std.mem.find(u8, word, "-Core") != null) return true;
     for ([_][]const u8{ "with", "w/", "Processor", "@" }) |end| {
@@ -163,7 +167,7 @@ fn isModelEnd(word: []const u8) bool {
     return false;
 }
 
-/// A CPU that has not run for 20 ms shows one of these instead of its clock.
+/// A CPU that has not run for 20 ms shows one of these instead of its real frequency.
 /// Linux 6.8 shows `cpuinfo_min_freq`, and later versions show `scaling_min_freq`.
 /// The sources are `arch/x86/kernel/cpu/aperfmperf.c` and `drivers/cpufreq/amd-pstate.c`.
 pub const FrequencyPlaceholders = struct { scaling_min_freq: u32, cpuinfo_min_freq: u32 };
@@ -232,7 +236,7 @@ pub const Cpu = struct {
     count: ?u32,
     /// This is the number of busy CPUs, with `busy_count_scale` decimals.
     busy_count: ?u32,
-    /// This is the clock of the CPUs while busy, with `frequency_ghz_scale` decimals.
+    /// This is the average frequency of the CPUs while busy, with `frequency_ghz_scale` decimals.
     frequency_ghz: ?u32,
     /// This is the Tctl temperature, with `temperature_celsius_scale` decimals.
     temperature_celsius: ?u32,
@@ -288,7 +292,7 @@ fn busyCount(samples: []const ?CpuSample, cpu_count: ?u32) ?u32 {
     return null;
 }
 
-/// This is the busy-time-weighted average of the readings in the window, rounded.
+/// This is the average reading in the window, each weighted by its CPU's busy time, rounded.
 /// It is turbostat's `Bzy_MHz`, estimated without root.
 fn frequencyGhz(samples: []const ?CpuSample) ?u32 {
     assert(samples.len <= constants.sample_count_max);
@@ -307,8 +311,8 @@ fn frequencyGhz(samples: []const ?CpuSample) ?u32 {
         const khz_per_ghz = 1_000_000;
         const step_khz = khz_per_ghz / comptime std.math.pow(u128, 10, frequency_ghz_scale);
         const divisor = time_ticks * step_khz;
-        // Half the divisor rounds to the nearest step.
-        // The asserts keep this at most 429497.
+        // Adding half the divisor rounds to the nearest step.
+        // The asserts keep the result at most 429497, which fits a `u32`.
         return @intCast((khz_time_ticks + divisor / 2) / divisor);
     }
     return null;
@@ -475,7 +479,7 @@ test "parseProcStat when the text is damaged" {
 }
 
 test "parseProcStat when the CPU count is at its limit" {
-    // Each CPU's busy time is its number, so a line read into the wrong slot shows.
+    // Each CPU's busy time is its number, so a line read into the wrong slot fails the test.
     const text = comptime text: {
         @setEvalBranchQuota(100_000);
         var text: []const u8 = "cpu  8128 0 0 0 0 0 0 0 0 0\n";
@@ -837,7 +841,7 @@ test "Cpu.fromSamples when the frequency is at a limit" {
 
 test "Cpu.fromSamples when the window is full" {
     // The CPUs work in the first 6 of 12 gaps only, at 3 GHz in the first gap and 4.5 GHz after.
-    // So a rate that does not span the whole window shows.
+    // So a rate that does not span the whole window fails the test.
     comptime assert(constants.sample_count_max == 13);
     const time_ticks_gap = cpu_count_max * 25;
     var samples: [constants.sample_count_max]?CpuSample = undefined;

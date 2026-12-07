@@ -22,7 +22,7 @@ const Triedb = triedb.Triedb;
 const Unit = service.Unit;
 const UnitReading = @import("history.zig").UnitReading;
 
-// The build fails unless the version starts with three numbers.
+/// The build fails unless the version starts with three numbers.
 const montop_version = metrics.Version.parse(@import("build_zon").version).?;
 
 /// This holds every value of one tick, with `null` for an unknown value.

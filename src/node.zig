@@ -16,7 +16,7 @@ pub const transactions_per_second_scale = 1;
 /// This makes 9963 mean 99.63 %.
 pub const percent_scale = 2;
 
-/// This holds `null` when unknown, too big, or not for this role.
+/// A field is `null` when it is unknown, too big for its type, or not for this role.
 /// Each `_count` is a total since the node started.
 /// Each `_increase` is its growth since montop started.
 /// After a node restart it is the growth since the node started.
@@ -282,7 +282,7 @@ fn broadcastLatencyMs(now: *const Metrics, role: @FieldType(Node, "role")) ?u64 
     return now.get(p99_metric);
 }
 
-/// This keeps a count in a `u32`, as `docs/style.md` asks.
+/// This returns `null` when a count does not fit the `u32` that `docs/style.md` asks for.
 fn count(now: *const Metrics, metric: Metric) ?u32 {
     return narrow(u32, now.get(metric));
 }

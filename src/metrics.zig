@@ -54,6 +54,7 @@ pub const Metric = enum {
     monad_triedb_disk_used_bytes,
 };
 
+/// This holds one value per metric, and `present` marks the ones that are known.
 pub const Metrics = struct {
     values: std.enums.EnumArray(Metric, u64),
     present: std.enums.EnumSet(Metric),
@@ -100,7 +101,7 @@ pub const Version = struct {
     }
 };
 
-/// This is a copy, so nothing points into the buffer.
+/// This is one parsed response, copied so that nothing points into the read buffer.
 pub const Response = struct {
     metrics: Metrics,
     chain: ?Chain,
@@ -132,6 +133,7 @@ pub const InvalidReason = enum {
 pub fn parse(text: []const u8) ParseResult {
     assert(text.len <= response_size_max);
 
+    // Text still arriving is checked only as far as it goes.
     const status_text = text[0..@min(text.len, status_line_start.len)];
     if (!std.mem.startsWith(u8, status_line_start, status_text)) return .{ .invalid = .header };
 
@@ -142,7 +144,8 @@ pub fn parse(text: []const u8) ParseResult {
     const header_size = header_end_index + header_end.len;
 
     const content_length = parseHeader(text[0..header_size]) orelse return .{ .invalid = .header };
-    // This subtraction cannot overflow, but adding the claimed `content_length` could.
+    // The header fits in `response_size_max`, so this subtraction cannot go below 0.
+    // Adding the claimed `content_length` instead could overflow.
     if (content_length > response_size_max - header_size) return .{ .invalid = .response_size };
     const response_size = header_size + content_length;
     assert(response_size <= response_size_max);
@@ -200,6 +203,8 @@ fn parseHeader(header: []const u8) ?u64 {
 const MetricLine = struct { metric: Metric, value: ?u64, labels: []const u8 };
 
 /// This reads one Prometheus text line, like `name{...} 42`.
+/// It is `null` for a metric montop does not read.
+/// The value is `null` when it is not a number of at most 15 digits.
 fn parseLine(line: []const u8) ?MetricLine {
     const name_end = std.mem.findAny(u8, line, "{ ") orelse line.len;
     const metric = std.meta.stringToEnum(Metric, line[0..name_end]) orelse return null;
@@ -220,6 +225,7 @@ fn parseLine(line: []const u8) ?MetricLine {
 }
 
 /// This returns one label's value, as set in `monad-node/src/metrics.rs`.
+/// It is `null` when the label is missing, repeated, or has no closing quote.
 fn parseLabel(options: struct { labels: []const u8, name: []const u8 }) ?[]const u8 {
     assert(options.name.len > 0);
     assert(std.mem.findAny(u8, options.name, "{,=\"") == null);
