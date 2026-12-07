@@ -61,6 +61,7 @@ Start with the first verb below that fits.
 - Add `with tests` to `Add`, `Fix`, or `Change` if tests are added.
 - Write `with documentation and tests` if both are true.
 - Write at most 72 characters on the first line, with no period at the end.
+- Write no backticks in a commit message.
 
 ## Comments
 
