@@ -158,27 +158,43 @@ pub const Service = struct {
     }
 };
 
-/// This is the CPU time per second over the window, `null` without a rate.
+/// This is how many CPUs the unit kept busy, from its CPU time in the window.
+/// A drop in the CPU time starts the window again.
+/// A drop means the unit started again in a new cgroup.
+/// Systemd deletes the empty cgroup of a stopped unit (`unit_prune_cgroup` in systemd's
+/// `src/core/cgroup.c`).
+/// A new cgroup's CPU time starts at 0 (`cgroup_create` in `kernel/cgroup/cgroup.c`).
+/// It is `null` without a rate.
 fn cpuBusyCount(samples: []const ServiceSample) ?u32 {
     assert(samples.len <= constants.sample_count_max);
     for (0..samples.len -| 1) |index| assert(samples[index].time_ms <= samples[index + 1].time_ms);
     if (samples.len == 0) return null;
     const newest = samples[samples.len - 1];
     const usage_usec_newest = newest.usage_usec orelse return null;
-    for (samples[0 .. samples.len - 1]) |oldest| {
-        const usage_usec_oldest = oldest.usage_usec orelse continue;
-        const elapsed_ms = newest.time_ms - oldest.time_ms;
-        const elapsed_us = std.math.mul(u64, elapsed_ms, std.time.us_per_ms) catch return null;
-        // This is the µs of CPU time per second, times 10 to the power `busy_count_scale`.
-        const busy_us_per_second = stdx.perSecond(.{
-            .earlier = usage_usec_oldest,
-            .later = usage_usec_newest,
-            .elapsed_us = elapsed_us,
-            .scale = cpu.busy_count_scale,
-        }) orelse return null;
-        return std.math.cast(u32, busy_us_per_second / std.time.us_per_s);
+
+    var window_start: ?struct { time_ms: u64, usage_usec: u64 } = null;
+    var usage_usec_previous: ?u64 = null;
+    for (samples) |sample| {
+        const usage_usec = sample.usage_usec orelse continue;
+        const starts_window = if (usage_usec_previous) |previous| usage_usec < previous else true;
+        if (starts_window) window_start = .{ .time_ms = sample.time_ms, .usage_usec = usage_usec };
+        usage_usec_previous = usage_usec;
     }
-    return null;
+    // The newest sample has a value, so the loop always finds a start.
+    const start = window_start.?;
+    assert(start.usage_usec <= usage_usec_newest);
+
+    const elapsed_ms = newest.time_ms - start.time_ms;
+    const elapsed_us = std.math.mul(u64, elapsed_ms, std.time.us_per_ms) catch return null;
+    // This is the CPU time used per second, in µs, with `busy_count_scale` decimals.
+    const busy_us_per_second = stdx.perSecond(.{
+        .earlier = start.usage_usec,
+        .later = usage_usec_newest,
+        .elapsed_us = elapsed_us,
+        .scale = cpu.busy_count_scale,
+    }) orelse return null;
+    // One busy CPU uses 1,000,000 µs of CPU time per second.
+    return std.math.cast(u32, busy_us_per_second / std.time.us_per_s);
 }
 
 /// This is the anonymous, shared, kernel, and socket memory, without the reclaimable slab.
@@ -580,10 +596,6 @@ test "Service.fromSamples when the CPU time is unknown" {
             .{ .time_ms = 0, .usage_usec = 1000 },
         },
         &.{
-            .{ .time_ms = 0, .usage_usec = 1000 },
-            .{ .time_ms = 250, .usage_usec = 0 },
-        },
-        &.{
             .{ .time_ms = 0, .usage_usec = 0 },
             .{ .time_ms = std.math.maxInt(u64), .usage_usec = 1000 },
         },
@@ -593,6 +605,36 @@ test "Service.fromSamples when the CPU time is unknown" {
             .thread_count = 1,
         }) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(null, service.cpu_busy_count);
+    }
+}
+
+test "Service.fromSamples when the CPU time drops" {
+    // The samples are 250 ms apart.
+    const cases = [_]struct { usage_usec: []const ?u64, cpu_busy_count: ?u32 }{
+        // Each gap after the drop has its own rate, so a window that starts one sample off fails.
+        .{ .usage_usec = &.{ 900_000, 960_000, 10_000, 100_000, 130_000 }, .cpu_busy_count = 24 },
+        .{ .usage_usec = &.{ 900_000, null, 10_000, 100_000, 130_000 }, .cpu_busy_count = 24 },
+        // The last of two drops starts the window.
+        .{ .usage_usec = &.{ 900_000, 20_000, 10_000, 100_000, 130_000 }, .cpu_busy_count = 24 },
+        // The drop stays above the first sample.
+        .{ .usage_usec = &.{ 100_000, 500_000, 200_000, 260_000 }, .cpu_busy_count = 24 },
+        // The drop is the newest sample, so the window has no gap.
+        .{ .usage_usec = &.{ 900_000, 960_000, 10_000 }, .cpu_busy_count = null },
+        // An idle gap or an unknown sample is not a drop.
+        .{ .usage_usec = &.{ 100_000, 100_000, 160_000 }, .cpu_busy_count = 12 },
+        .{ .usage_usec = &.{ 100_000, null, 160_000 }, .cpu_busy_count = 12 },
+    };
+    for (cases) |case| {
+        var sample_buffer: [constants.sample_count_max]ServiceSample = undefined;
+        const samples = sample_buffer[0..case.usage_usec.len];
+        for (samples, case.usage_usec, 0..) |*sample, usage_usec, index| {
+            sample.* = .{ .time_ms = index * 250, .usage_usec = usage_usec };
+        }
+        const service = Service.fromSamples(.monad_bft, samples, .{
+            .memory_stat = null,
+            .thread_count = 1,
+        }) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(case.cpu_busy_count, service.cpu_busy_count);
     }
 }
 
