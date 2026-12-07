@@ -266,7 +266,7 @@ test "Report.fromHistory" {
         .count = 2,
         .busy_count = 160,
         .frequency_ghz = 400,
-        .temperature_millicelsius = 45_000,
+        .temperature_celsius = 4500,
         .thread_count = 500,
     }, report.cpu);
     try std.testing.expectEqual(Memory{
@@ -338,7 +338,7 @@ test "Report.fromHistory when nothing is known" {
         .count = null,
         .busy_count = null,
         .frequency_ghz = null,
-        .temperature_millicelsius = null,
+        .temperature_celsius = null,
         .thread_count = null,
     }, report.cpu);
     try std.testing.expectEqual(null, report.memory);

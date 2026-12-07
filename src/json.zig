@@ -17,9 +17,9 @@ const Service = service.Service;
 const Triedb = @import("triedb.zig").Triedb;
 const Unit = service.Unit;
 
-/// The longest line montop can write, in bytes.
+/// The longest line in bytes, with every value of the report at its type's largest.
 /// The test "write when every value is longest" checks it.
-pub const json_size_max = 5170;
+pub const json_size_max = 5166;
 
 /// This writes the report into `json_buffer` as one line, ending in a newline.
 /// An unknown value is written as `null`, not left out.
@@ -76,7 +76,11 @@ fn writeObject(
 ) std.Io.Writer.Error!void {
     // These fields are stored as whole numbers and written with decimals, like 210 as 2.10.
     const scales = comptime switch (Object) {
-        Cpu => .{ .busy_count = cpu.busy_count_scale, .frequency_ghz = cpu.frequency_ghz_scale },
+        Cpu => .{
+            .busy_count = cpu.busy_count_scale,
+            .frequency_ghz = cpu.frequency_ghz_scale,
+            .temperature_celsius = cpu.temperature_celsius_scale,
+        },
         Service, Others => .{ .cpu_busy_count = cpu.busy_count_scale },
         Node => .{
             .block_time_ms = node.block_time_ms_scale,
@@ -247,7 +251,7 @@ const report_example: Report = .{
         .count = 32,
         .busy_count = 524,
         .frequency_ghz = 450,
-        .temperature_millicelsius = 45_125,
+        .temperature_celsius = 4512,
         .thread_count = 1503,
     },
     .memory = .{
@@ -328,7 +332,7 @@ const line_example =
 ++
     \\"cpu":{"model":"Ryzen 9 9955HX","count":32,"busy_count":5.24,"frequency_ghz":4.50,
 ++
-    \\"temperature_millicelsius":45125,"thread_count":1503},
+    \\"temperature_celsius":45.12,"thread_count":1503},
 ++
     \\"memory":{"size_total":66571993088,"size_used":22011707392,"size_cache":12348030976,
 ++
@@ -415,7 +419,7 @@ test "write when nothing is known" {
     ++
         \\"cpu":{"model":null,"count":null,"busy_count":null,"frequency_ghz":null,
     ++
-        \\"temperature_millicelsius":null,"thread_count":null},
+        \\"temperature_celsius":null,"thread_count":null},
     ++
         \\"memory":null,
     ++

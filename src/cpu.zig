@@ -14,6 +14,10 @@ pub const busy_count_scale = 2;
 /// This makes 450 mean 4.50 GHz, since the readings are too rough for a third decimal.
 pub const frequency_ghz_scale = 2;
 
+/// This makes 4512 mean 45.12 °C, at most 0.005 °C off the reading.
+/// The sensor counts in steps of 0.125 °C (`get_raw_temp` in `drivers/hwmon/k10temp.c`).
+pub const temperature_celsius_scale = 2;
+
 /// This is the longest CPUID brand, 3 leaves of 16 bytes (`arch/x86/kernel/cpu/common.c`).
 pub const brand_size_max = 48;
 
@@ -230,7 +234,8 @@ pub const Cpu = struct {
     busy_count: ?u32,
     /// This is the clock of the CPUs while busy, with `frequency_ghz_scale` decimals.
     frequency_ghz: ?u32,
-    temperature_millicelsius: ?u32,
+    /// This is the Tctl temperature, with `temperature_celsius_scale` decimals.
+    temperature_celsius: ?u32,
     thread_count: ?u32,
 
     comptime {
@@ -254,7 +259,7 @@ pub const Cpu = struct {
             .count = options.count,
             .busy_count = busyCount(samples, options.count),
             .frequency_ghz = frequencyGhz(samples),
-            .temperature_millicelsius = options.temperature_millicelsius,
+            .temperature_celsius = temperatureCelsius(options.temperature_millicelsius),
             .thread_count = options.thread_count,
         };
     }
@@ -307,6 +312,26 @@ fn frequencyGhz(samples: []const ?CpuSample) ?u32 {
         return @intCast((khz_time_ticks + divisor / 2) / divisor);
     }
     return null;
+}
+
+/// This drops the third decimal, like 45125 to 4512.
+/// Rounding would be no closer, since every reading is a multiple of 125.
+fn temperatureCelsius(temperature_millicelsius: ?u32) ?u32 {
+    const millicelsius = temperature_millicelsius orelse return null;
+    comptime assert(temperature_celsius_scale <= 3);
+    return millicelsius / comptime std.math.pow(u32, 10, 3 - temperature_celsius_scale);
+}
+
+test "temperatureCelsius" {
+    const cases = [_]struct { millicelsius: ?u32, celsius: ?u32 }{
+        .{ .millicelsius = 45_125, .celsius = 4512 },
+        .{ .millicelsius = 0, .celsius = 0 },
+        .{ .millicelsius = std.math.maxInt(u32), .celsius = 429_496_729 },
+        .{ .millicelsius = null, .celsius = null },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.celsius, temperatureCelsius(case.millicelsius));
+    }
 }
 
 /// These are a node's `/proc/stat` lines, with the `intr` line cut short.
@@ -708,7 +733,7 @@ test "Cpu.fromSamples" {
     try std.testing.expectEqual(16, cpu.count);
     try std.testing.expectEqual(840, cpu.busy_count);
     try std.testing.expectEqual(450, cpu.frequency_ghz);
-    try std.testing.expectEqual(51000, cpu.temperature_millicelsius);
+    try std.testing.expectEqual(5100, cpu.temperature_celsius);
     try std.testing.expectEqual(453, cpu.thread_count);
 }
 
