@@ -5,6 +5,7 @@ comptime {
     _ = @import("metrics.zig");
     _ = @import("network.zig");
     _ = @import("node.zig");
+    _ = @import("service.zig");
     _ = @import("stdx.zig");
     _ = @import("triedb.zig");
 }
