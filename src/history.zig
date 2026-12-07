@@ -20,16 +20,14 @@ const sample_count_max = constants.sample_count_max;
 /// A response arrives up to a tick after the node read its uptime, so 1 s leaves room.
 const uptime_lag_ms_max = 1_000;
 
-/// This is one unit's readings in one tick.
-/// A reading is `null` when montop could not read its file.
+/// This is one unit's readings in one tick, with `null` for an unknown value.
 pub const UnitReading = struct {
     usage_usec: ?u64,
     memory_stat: ?service.MemoryStat,
     thread_count: ?u32,
 };
 
-/// This is everything the Sampler read in one tick.
-/// A reading is `null` when montop could not read it.
+/// This is everything the Sampler read in one tick, with `null` for an unknown value.
 pub const Sample = struct {
     time_ms: u64,
     /// This points at storage filled once at startup.

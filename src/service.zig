@@ -128,7 +128,7 @@ test "parseThreadCount" {
 /// This is one reading of a unit's CPU time.
 pub const ServiceSample = struct { time_ms: u64, usage_usec: ?u64 };
 
-/// This holds one row of the services panel, each value `null` when unknown.
+/// This holds one row of the services panel, with `null` for an unknown value.
 pub const Service = struct {
     unit: Unit,
     /// This is the number of busy CPUs, with `cpu.busy_count_scale` decimals.
@@ -221,7 +221,7 @@ fn memorySizeCache(memory_stat: ?MemoryStat) ?u64 {
     return std.math.add(u64, file, stat.slab_reclaimable) catch null;
 }
 
-/// This holds the machine minus the rows, each value `null` when any part is unknown.
+/// This holds the machine minus the rows, with `null` where any part is unknown.
 pub const Others = struct {
     /// This is the number of busy CPUs, with `cpu.busy_count_scale` decimals.
     cpu_busy_count: ?u32,
@@ -268,7 +268,7 @@ pub const Others = struct {
     }
 };
 
-/// This is `whole - part`, `null` when either is unknown.
+/// This is `whole - part`, or `null` when either is unknown.
 fn minus(comptime T: type, options: struct { whole: ?T, part: ?T }) ?T {
     const whole = options.whole orelse return null;
     const part = options.part orelse return null;

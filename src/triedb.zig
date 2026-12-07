@@ -52,7 +52,7 @@ pub fn parseDiskStat(text: []const u8) ?DiskStat {
 /// This is one reading of the disk's counters.
 pub const DiskStatSample = struct { time_ms: u64, disk_stat: ?DiskStat };
 
-/// This holds what the Triedb panel shows, `null` when unknown.
+/// This holds what the Triedb panel shows, with `null` for an unknown value.
 pub const Triedb = struct {
     disk_size_total: ?u64,
     disk_size_used: ?u64,

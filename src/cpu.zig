@@ -222,7 +222,7 @@ pub const CpuSample = struct {
     frequency_sums: FrequencySums,
 };
 
-/// This holds what the CPU panel shows, each value `null` when unknown.
+/// This holds what the CPU panel shows, with `null` for an unknown value.
 pub const Cpu = struct {
     model: ?[]const u8,
     count: ?u32,

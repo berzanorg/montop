@@ -201,7 +201,7 @@ pub fn parseLinkStats(reply: []const u8, options: struct {
 /// This is one reading of the interface counters.
 pub const NetworkSample = struct { time_ms: u64, link_stats: ?LinkStats };
 
-/// This holds what the network panel shows, `null` when unknown.
+/// This holds what the network panel shows, with `null` for an unknown value.
 pub const Network = struct {
     receive_bytes_per_second: ?u64,
     send_bytes_per_second: ?u64,
