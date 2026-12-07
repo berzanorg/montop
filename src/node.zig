@@ -298,8 +298,7 @@ fn metricsFrom(values: []const MetricValue) Metrics {
     var result: Metrics = .{ .values = .initFill(0), .present = .empty };
     for (values) |metric_value| {
         const value = metric_value.value orelse continue;
-        result.values.set(metric_value.metric, value);
-        result.present.insert(metric_value.metric);
+        result.set(metric_value.metric, value);
     }
     return result;
 }
@@ -346,8 +345,7 @@ fn responseFrom(values: []const MetricValue) metrics.Response {
     };
     // This adds the uptime that every response has, when a test leaves it out.
     if (!response.metrics.present.contains(.monad_total_uptime_us)) {
-        response.metrics.values.set(.monad_total_uptime_us, 1);
-        response.metrics.present.insert(.monad_total_uptime_us);
+        response.metrics.set(.monad_total_uptime_us, 1);
     }
     return response;
 }
@@ -614,8 +612,7 @@ test "Node.fromMetrics when the metrics are random" {
             for (std.enums.values(Metric)) |metric| {
                 if (random.boolean()) continue;
                 const value = if (random.boolean()) random.uintAtMost(u64, 3) else random.int(u64);
-                result.values.set(metric, value);
-                result.present.insert(metric);
+                result.set(metric, value);
             }
         }
         all[0].present.insert(.monad_total_uptime_us);

@@ -245,8 +245,7 @@ fn responseKnown(tick: u32) metrics.Response {
     };
     for (values) |metric_value| {
         const metric, const value = metric_value;
-        response.metrics.values.set(metric, value);
-        response.metrics.present.insert(metric);
+        response.metrics.set(metric, value);
     }
     return response;
 }

@@ -67,6 +67,12 @@ pub const Metrics = struct {
     pub fn get(metrics: *const Metrics, metric: Metric) ?u64 {
         return if (metrics.present.contains(metric)) metrics.values.get(metric) else null;
     }
+
+    /// This stores the value and marks the metric as known.
+    pub fn set(metrics: *Metrics, metric: Metric, value: u64) void {
+        metrics.values.set(metric, value);
+        metrics.present.insert(metric);
+    }
 };
 
 test "Metrics.get" {
@@ -74,6 +80,13 @@ test "Metrics.get" {
     try std.testing.expectEqual(null, metrics.get(.monad_total_uptime_us));
     metrics.present.insert(.monad_total_uptime_us);
     try std.testing.expectEqual(7, metrics.get(.monad_total_uptime_us));
+}
+
+test "Metrics.set" {
+    var metrics: Metrics = .{ .values = .initFill(0), .present = .empty };
+    metrics.set(.monad_total_uptime_us, 7);
+    try std.testing.expectEqual(7, metrics.get(.monad_total_uptime_us));
+    try std.testing.expectEqual(1, metrics.present.count());
 }
 
 /// This is the `network` label, set from `network_name` in `monad-node/src/main.rs`.

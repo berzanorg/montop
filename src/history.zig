@@ -274,19 +274,14 @@ pub const History = struct {
             const value = now.get(metric) orelse continue;
             if (history.metrics_previous.get(metric)) |value_previous| {
                 // A count lower than its last known value was reset to 0 while montop watched.
-                if (value < value_previous) setMetric(&history.metrics_baseline, metric, 0);
+                if (value < value_previous) history.metrics_baseline.set(metric, 0);
             } else {
-                setMetric(&history.metrics_baseline, metric, value);
+                history.metrics_baseline.set(metric, value);
             }
-            setMetric(&history.metrics_previous, metric, value);
+            history.metrics_previous.set(metric, value);
         }
     }
 };
-
-fn setMetric(destination: *Metrics, metric: Metric, value: u64) void {
-    destination.values.set(metric, value);
-    destination.present.insert(metric);
-}
 
 fn shiftColumn(comptime T: type, column: *[sample_count_max]T) void {
     @memmove(column[0 .. sample_count_max - 1], column[1..]);
@@ -380,8 +375,7 @@ fn responseFrom(values: []const MetricValue) metrics.Response {
     };
     for (values) |metric_value| {
         const value = metric_value.value orelse continue;
-        response.metrics.values.set(metric_value.metric, value);
-        response.metrics.present.insert(metric_value.metric);
+        response.metrics.set(metric_value.metric, value);
     }
     return response;
 }
