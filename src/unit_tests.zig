@@ -22,8 +22,10 @@ comptime {
 
 comptime {
     // Zig analyzes only the code that something uses.
-    // So these lines compile the sampler.
+    // So these lines compile the sampler and the simulator.
     std.testing.refAllDecls(SamplerType(@import("io_simulated.zig").IO));
+    std.testing.refAllDecls(@import("simulator.zig"));
+    std.testing.refAllDecls(@import("simulator.zig").Simulator);
     // Only a Linux build analyzes the bodies in `io_linux.zig`.
     if (builtin.os.tag == .linux) std.testing.refAllDecls(SamplerType(@import("io_linux.zig").IO));
 }
