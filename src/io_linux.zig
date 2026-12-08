@@ -1,6 +1,7 @@
 //! This file holds every syscall the program makes.
 //! Each tick's reads go through one io_uring ring.
 //! Plain syscalls run only at startup and on rare events.
+//! This file also runs the `cpuid` instruction.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -12,6 +13,7 @@ const completion_entry_count = constants.completion_entry_count;
 const Operation = @import("io.zig").Operation;
 const UserData = @import("io.zig").UserData;
 const Completion = @import("io.zig").Completion;
+const CpuidRegisters = @import("io.zig").CpuidRegisters;
 
 /// This says why the ring could not be made.
 pub const InitError = error{
@@ -230,6 +232,28 @@ pub const IO = struct {
         }
         assert(result <= buffer.len);
         return result;
+    }
+
+    /// This runs the `cpuid` instruction for one leaf, with subleaf 0.
+    /// It gives 0 in every register on a CPU that is not x86_64.
+    pub fn cpuid(io: *IO, leaf: u32) CpuidRegisters {
+        _ = io;
+        // This return keeps the x86_64 assembly out of other builds.
+        if (builtin.cpu.arch != .x86_64) return .{ .eax = 0, .ebx = 0, .ecx = 0, .edx = 0 };
+        var eax: u32 = undefined;
+        var ebx: u32 = undefined;
+        var ecx: u32 = undefined;
+        var edx: u32 = undefined;
+        // This is the assembly of the private `cpuid` in Zig's `std/zig/system/x86.zig`.
+        asm volatile ("cpuid"
+            : [_] "={eax}" (eax),
+              [_] "={ebx}" (ebx),
+              [_] "={ecx}" (ecx),
+              [_] "={edx}" (edx),
+            : [_] "{eax}" (leaf),
+              [_] "{ecx}" (@as(u32, 0)),
+        );
+        return .{ .eax = eax, .ebx = ebx, .ecx = ecx, .edx = edx };
     }
 
     /// This returns the time on `CLOCK_MONOTONIC` in whole ms, rounded down.
@@ -499,6 +523,43 @@ test "IO.read when the buffer is full" {
     var buffer: [1]u8 = undefined;
     try testing.expectEqual(1, io.read(fd, &buffer).?);
     try testing.expect(std.ascii.isDigit(buffer[0]));
+}
+
+test "IO.cpuid" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    if (builtin.cpu.arch == .x86_64) {
+        // A 64-bit kernel needs long mode in leaf 0x80000001 (`arch/x86/kernel/verify_cpu.S`).
+        const leaf_max = io.cpuid(0x80000000).eax;
+        try testing.expect(leaf_max >= 0x80000001);
+        // Long mode is bit 29 of `edx` (`std/zig/system/x86.zig`).
+        try testing.expect(io.cpuid(0x80000001).edx & (1 << 29) != 0);
+        // A virtual machine may lack the brand leaves.
+        if (leaf_max < 0x80000004) return;
+        // The first brand leaf holds the first 16 bytes, like `AMD Ryzen 9 9955`.
+        // Each register holds 4 bytes of the brand, the first in its low byte.
+        const registers = io.cpuid(0x80000002);
+        var text: [16]u8 = undefined;
+        const words = [_]u32{ registers.eax, registers.ebx, registers.ecx, registers.edx };
+        for (words, 0..) |word, index| {
+            std.mem.writeInt(u32, text[index * 4 ..][0..4], word, .little);
+        }
+        // A short brand ends with zeros.
+        // Some Intel brands start with spaces.
+        // These 16 bytes may be only spaces.
+        for (std.mem.sliceTo(&text, 0)) |character| {
+            try testing.expect(std.ascii.isPrint(character));
+        }
+    } else {
+        // These are the leaves that this test and the sampler read.
+        for ([_]u32{ 0x80000000, 0x80000001, 0x80000002, 0x80000003, 0x80000004 }) |leaf| {
+            try testing.expectEqual(
+                CpuidRegisters{ .eax = 0, .ebx = 0, .ecx = 0, .edx = 0 },
+                io.cpuid(leaf),
+            );
+        }
+    }
 }
 
 test "IO.clockMs" {

@@ -6,6 +6,7 @@ const cpu = @import("cpu.zig");
 const io_simulated = @import("io_simulated.zig");
 const IO = io_simulated.IO;
 const FakeFile = io_simulated.FakeFile;
+const FakeCpuidLeaf = io_simulated.FakeCpuidLeaf;
 const proc_stat_size_max = @import("sampler.zig").proc_stat_size_max;
 const loadavg_size_max = @import("sampler.zig").loadavg_size_max;
 const file_index_proc_stat = @import("sampler.zig").file_index_proc_stat;
@@ -191,6 +192,80 @@ test "Sampler.sample when the file is gone" {
     files[0].contents = proc_stat_text;
     files[0].replace_count = 1;
     try testing.expectEqual(null, tick(&io, &sampler).proc_stat);
+}
+
+/// This makes a CPUID table.
+/// Its first row gives the highest extended leaf.
+/// The other rows hold the brand.
+/// Zeros fill the rest of the brand.
+fn testCpuidLeaves(leaf_max: u32, brand: []const u8) [4]FakeCpuidLeaf {
+    assert(brand.len <= cpu.brand_size_max);
+    var text: [cpu.brand_size_max]u8 = @splat(0);
+    @memcpy(text[0..brand.len], brand);
+    var leaves: [4]FakeCpuidLeaf = undefined;
+    leaves[0] = .{
+        .leaf = 0x80000000,
+        .registers = .{ .eax = leaf_max, .ebx = 0, .ecx = 0, .edx = 0 },
+    };
+    for (leaves[1..], 0..) |*leaf, index| {
+        // Each register holds 4 bytes of the brand, the first in its low byte.
+        const bytes = text[index * 16 ..][0..16];
+        leaf.* = .{
+            .leaf = 0x80000002 + @as(u32, @intCast(index)),
+            .registers = .{
+                .eax = std.mem.readInt(u32, bytes[0..4], .little),
+                .ebx = std.mem.readInt(u32, bytes[4..8], .little),
+                .ecx = std.mem.readInt(u32, bytes[8..12], .little),
+                .edx = std.mem.readInt(u32, bytes[12..16], .little),
+            },
+        };
+    }
+    return leaves;
+}
+
+test "Sampler.init" {
+    const brand = "AMD Ryzen 9 9955HX 16-Core Processor";
+    const spaces: [cpu.brand_size_max]u8 = @splat(' ');
+    // This brand fills all 48 bytes.
+    // Its model is only its last byte.
+    // The case fails if the sampler loses that byte.
+    const brand_last: [cpu.brand_size_max]u8 = spaces[1..].* ++ "X".*;
+    // This checks the byte order.
+    // The low byte of `eax` holds the `A` of `AMD `.
+    try testing.expectEqual(0x20444d41, testCpuidLeaves(0x80000004, brand)[1].registers.eax);
+    const cases = [_]struct { leaf_max: u32, brand: []const u8, cpu_model: ?[]const u8 }{
+        .{ .leaf_max = 0x80000004, .brand = brand, .cpu_model = "Ryzen 9 9955HX" },
+        .{ .leaf_max = 0x80000003, .brand = brand, .cpu_model = null },
+        .{ .leaf_max = 0x80000008, .brand = brand, .cpu_model = "Ryzen 9 9955HX" },
+        .{ .leaf_max = 0x80000004, .brand = &brand_last, .cpu_model = "X" },
+        // Intel pads its brand with leading spaces.
+        .{
+            .leaf_max = 0x80000004,
+            .brand = "      Intel(R) Xeon(R) CPU E5520  @ 2.27GHz",
+            .cpu_model = "Xeon E5520",
+        },
+        .{ .leaf_max = 0x80000004, .brand = "", .cpu_model = null },
+        .{ .leaf_max = 0x80000004, .brand = &spaces, .cpu_model = null },
+        // This gives 0 in every register.
+        // The real IO gives the same on a CPU that is not x86_64.
+        .{ .leaf_max = 0, .brand = "", .cpu_model = null },
+    };
+    for (cases) |case| {
+        const leaves = testCpuidLeaves(case.leaf_max, case.brand);
+        var io = IO.init(&.{}, .{ .seed = 1 });
+        defer io.deinit();
+        io.cpuid_leaves = &leaves;
+        var sampler: Sampler = undefined;
+        sampler.init(&io);
+        defer sampler.deinit(&io);
+
+        if (case.cpu_model) |cpu_model| {
+            try testing.expectEqualStrings(cpu_model, sampler.cpu_model.?);
+        } else {
+            try testing.expectEqual(null, sampler.cpu_model);
+        }
+        try testing.expectEqual(sampler.cpu_model, tick(&io, &sampler).cpu_model);
+    }
 }
 
 test "Sampler.init when the file is missing" {

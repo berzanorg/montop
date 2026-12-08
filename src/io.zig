@@ -22,6 +22,9 @@ pub const UserData = packed struct(u64) {
 /// Its `result` is a negative errno on failure.
 pub const Completion = struct { user_data: UserData, result: i32 };
 
+/// This is what the `cpuid` instruction gives for one leaf.
+pub const CpuidRegisters = struct { eax: u32, ebx: u32, ecx: u32, edx: u32 };
+
 /// This returns the name of a public function that differs between two IOs, or `null`.
 /// Each public function must have a function of the same name in the other IO.
 /// Two functions match when their return types and their parameters after the first are the same.

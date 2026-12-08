@@ -1,4 +1,5 @@
 //! This reads the machine's files every tick and makes a `Sample` from them.
+//! At startup it also reads the CPU model.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -42,6 +43,13 @@ comptime {
     assert(line.len <= loadavg_size_max);
     // This shows that no smaller power of two holds the bound.
     assert(line.len > loadavg_size_max / 2);
+}
+
+/// These are the CPUID leaves of the brand, 16 bytes each (`arch/x86/kernel/cpu/common.c`).
+const brand_leaves = [_]u32{ 0x80000002, 0x80000003, 0x80000004 };
+
+comptime {
+    assert(brand_leaves.len * 16 == cpu.brand_size_max);
 }
 
 /// This is the slot of `/proc/stat` in `Sampler.files`.
@@ -134,22 +142,28 @@ pub fn SamplerType(comptime IO: type) type {
         files: [file_count_max]File,
         proc_stat_buffer: [proc_stat_size_max]u8,
         loadavg_buffer: [loadavg_size_max]u8,
+        /// This points into `cpu_model_buffer`.
+        cpu_model: ?[]const u8,
+        cpu_model_buffer: [cpu.brand_size_max]u8,
         /// This counts the samples taken.
         /// It is the `generation` of this tick's reads, and it wraps.
         tick: u32,
 
         comptime {
-            assert(@sizeOf(Sampler) == 32968);
+            assert(@sizeOf(Sampler) == 33032);
         }
 
-        /// This fills the sampler in place, as each file's buffer points into it.
+        /// This fills the sampler in place, as each file's buffer and the CPU model point into it.
         pub fn init(sampler: *Sampler, io: *IO) void {
             sampler.* = .{
                 .files = undefined,
                 .proc_stat_buffer = undefined,
                 .loadavg_buffer = undefined,
+                .cpu_model = undefined,
+                .cpu_model_buffer = undefined,
                 .tick = 0,
             };
+            sampler.cpu_model = readCpuModel(io, &sampler.cpu_model_buffer);
             sampler.files[file_index_proc_stat] = .{
                 .state = .closed,
                 .buffer = &sampler.proc_stat_buffer,
@@ -160,6 +174,26 @@ pub fn SamplerType(comptime IO: type) type {
             };
             sampler.files[file_index_proc_stat].open(io, "/proc/stat");
             sampler.files[file_index_loadavg].open(io, "/proc/loadavg");
+        }
+
+        /// This reads the CPU model from the CPUID brand.
+        /// Linux reads the brand the same way (`get_model_name` in `arch/x86/kernel/cpu/common.c`).
+        /// It is `null` without the brand leaves, like on a CPU that is not x86_64.
+        /// It is also `null` when the brand has no model.
+        fn readCpuModel(io: *IO, cpu_model_buffer: *[cpu.brand_size_max]u8) ?[]const u8 {
+            // Leaf 0x80000000 gives the highest extended leaf in `eax`.
+            if (io.cpuid(0x80000000).eax < brand_leaves[brand_leaves.len - 1]) return null;
+            var brand: [cpu.brand_size_max]u8 = undefined;
+            for (brand_leaves, 0..) |leaf, leaf_index| {
+                const registers = io.cpuid(leaf);
+                // Each register holds 4 bytes of the brand, the first in its low byte.
+                const words = [_]u32{ registers.eax, registers.ebx, registers.ecx, registers.edx };
+                for (words, 0..) |word, word_index| {
+                    const offset = leaf_index * 16 + word_index * 4;
+                    std.mem.writeInt(u32, brand[offset..][0..4], word, .little);
+                }
+            }
+            return cpu.parseModel(&brand, cpu_model_buffer);
         }
 
         /// This closes every open file.
@@ -212,7 +246,7 @@ pub fn SamplerType(comptime IO: type) type {
             sampler.tick +%= 1;
             return .{
                 .time_ms = time_ms,
-                .cpu_model = null,
+                .cpu_model = sampler.cpu_model,
                 .frequency_placeholders = &frequency_placeholders,
                 .proc_stat = if (proc_stat_text) |text| cpu.parseProcStat(text) else null,
                 .thread_count = if (loadavg_text) |text| cpu.parseThreadCount(text) else null,

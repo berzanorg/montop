@@ -1,5 +1,6 @@
 //! This file is a fake kernel for tests, with the same functions as `io_linux.zig`.
 //! It reads files from a table that the test owns and changes between calls.
+//! Its `cpuid` reads leaves from another table that the test owns.
 //! Its faults and clock come from one seed, so a run repeats exactly.
 
 const std = @import("std");
@@ -8,6 +9,7 @@ const constants = @import("constants.zig");
 const submission_entry_count = constants.submission_entry_count;
 const UserData = @import("io.zig").UserData;
 const Completion = @import("io.zig").Completion;
+const CpuidRegisters = @import("io.zig").CpuidRegisters;
 const differentFunction = @import("io.zig").differentFunction;
 const io_linux = @import("io_linux.zig");
 
@@ -21,6 +23,10 @@ comptime {
 /// The program reads at most 177 files.
 /// A replaced file keeps its row.
 const file_count_max = 256;
+
+/// This is the most rows a CPUID table holds.
+/// The program reads leaf 0x80000000 and the 3 brand leaves.
+const cpuid_leaf_count_max = 4;
 
 /// This is the most files open at once.
 /// The program opens at most 186 files at once.
@@ -59,6 +65,9 @@ pub const FakeFile = struct {
     /// This counts the changes, a replacement included.
     change_count: u32 = 0,
 };
+
+/// This is one leaf of the fake CPU.
+pub const FakeCpuidLeaf = struct { leaf: u32, registers: CpuidRegisters };
 
 /// This is the version of a file that a ring read copied.
 /// It tells a check which contents a read saw.
@@ -127,6 +136,9 @@ const Read = struct {
 /// This is the fake kernel.
 pub const IO = struct {
     files: []const FakeFile,
+    /// This is empty after `init`, like a CPU that is not x86_64.
+    /// A test may set it to a table that it owns.
+    cpuid_leaves: []const FakeCpuidLeaf,
     options: Options,
     generator: std.Random.DefaultPrng,
     clock_ms: u64,
@@ -154,6 +166,7 @@ pub const IO = struct {
         const clock_ms = generator.random().intRangeAtMost(u64, 1, clock_start_ms_max);
         return .{
             .files = files,
+            .cpuid_leaves = &.{},
             .options = options,
             .generator = generator,
             .clock_ms = clock_ms,
@@ -336,6 +349,17 @@ pub const IO = struct {
         assert(buffer.len > 0);
         // `openFileIndex` asserts that the number is open.
         return io.copy(io.open_files[io.openFileIndex(fd)].?, buffer);
+    }
+
+    /// This returns the leaf's registers from the table.
+    /// A leaf not in the table gives 0 in every register.
+    /// The real IO gives the same on a CPU that is not x86_64.
+    pub fn cpuid(io: *IO, leaf: u32) CpuidRegisters {
+        assert(io.cpuid_leaves.len <= cpuid_leaf_count_max);
+        for (io.cpuid_leaves) |row| {
+            if (row.leaf == leaf) return row.registers;
+        }
+        return .{ .eax = 0, .ebx = 0, .ecx = 0, .edx = 0 };
     }
 
     /// This returns the fake clock in ms.
@@ -975,6 +999,26 @@ test "IO.read when the file changes" {
         var buffer: [8]u8 = undefined;
         try testing.expectEqual(case.size, io.read(fd, &buffer));
     }
+}
+
+test "IO.cpuid" {
+    const zeros: CpuidRegisters = .{ .eax = 0, .ebx = 0, .ecx = 0, .edx = 0 };
+    var io = IO.init(&.{}, .{ .seed = 1 });
+    defer io.deinit();
+    try testing.expectEqual(zeros, io.cpuid(0x80000000));
+    // This is the most rows the table allows.
+    var leaves: [cpuid_leaf_count_max]FakeCpuidLeaf = undefined;
+    for (&leaves, 0..) |*leaf, index| {
+        const value: u32 = @intCast(index + 1);
+        leaf.* = .{
+            .leaf = @intCast(index),
+            .registers = .{ .eax = value, .ebx = value, .ecx = value, .edx = value },
+        };
+    }
+    io.cpuid_leaves = &leaves;
+    try testing.expectEqual(leaves[0].registers, io.cpuid(0));
+    try testing.expectEqual(leaves[leaves.len - 1].registers, io.cpuid(leaves.len - 1));
+    try testing.expectEqual(zeros, io.cpuid(leaves.len));
 }
 
 test "IO.clockMs" {
