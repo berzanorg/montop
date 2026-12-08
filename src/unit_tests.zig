@@ -4,6 +4,7 @@ comptime {
     _ = @import("history.zig");
     _ = @import("io.zig");
     _ = @import("io_linux.zig");
+    _ = @import("io_simulated.zig");
     _ = @import("json.zig");
     _ = @import("memory.zig");
     _ = @import("metrics.zig");
