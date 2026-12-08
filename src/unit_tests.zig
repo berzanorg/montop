@@ -1,3 +1,7 @@
+const builtin = @import("builtin");
+const std = @import("std");
+const SamplerType = @import("sampler.zig").SamplerType;
+
 comptime {
     _ = @import("cli.zig");
     _ = @import("cpu.zig");
@@ -14,4 +18,12 @@ comptime {
     _ = @import("service.zig");
     _ = @import("stdx.zig");
     _ = @import("triedb.zig");
+}
+
+comptime {
+    // Zig analyzes only the code that something uses.
+    // So these lines compile the sampler.
+    std.testing.refAllDecls(SamplerType(@import("io_simulated.zig").IO));
+    // Only a Linux build analyzes the bodies in `io_linux.zig`.
+    if (builtin.os.tag == .linux) std.testing.refAllDecls(SamplerType(@import("io_linux.zig").IO));
 }

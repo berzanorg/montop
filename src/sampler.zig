@@ -1,0 +1,202 @@
+//! This reads the machine's files every tick and makes a `Sample` from them.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const cpu = @import("cpu.zig");
+const stdx = @import("stdx.zig");
+const Sample = @import("history.zig").Sample;
+const UserData = @import("io.zig").UserData;
+const Completion = @import("io.zig").Completion;
+
+/// This is the longest `cpu` or `cpuN` line of `/proc/stat` (`fs/proc/stat.c`).
+/// It starts with `cpu127`.
+/// Each of its 10 numbers has up to 20 digits.
+pub const proc_stat_line_size_max = "cpu127".len + 10 * (" ".len + 20) + "\n".len;
+
+/// This is the most bytes of `/proc/stat` that one read copies.
+/// It holds the `cpu` line, 128 `cpuN` lines and the start of the `intr` line.
+/// The next smaller power of two is too small.
+pub const proc_stat_size_max = 32 * stdx.KiB;
+
+comptime {
+    const size_max = (cpu.cpu_count_max + 1) * proc_stat_line_size_max + "intr ".len;
+    assert(size_max <= proc_stat_size_max);
+    // This shows that no smaller power of two holds them.
+    assert(size_max > proc_stat_size_max / 2);
+}
+
+/// This is the slot of `/proc/stat` in `Sampler.files`.
+pub const file_index_proc_stat = 0;
+
+/// This is the number of files read every tick.
+/// The sampler reads only `/proc/stat`.
+const file_count_max = 1;
+
+/// These are each CPU's frequency placeholders.
+/// Each is `null`, as the sampler does not read the CPU frequency.
+const frequency_placeholders: [cpu.cpu_count_max]?cpu.FrequencyPlaceholders = @splat(null);
+
+comptime {
+    // A slot is a `u16` in `UserData`.
+    assert(file_count_max <= std.math.maxInt(u16));
+}
+
+/// This makes the sampler for one IO, like `io_linux.IO` or `io_simulated.IO`.
+pub fn SamplerType(comptime IO: type) type {
+    return struct {
+        const Sampler = @This();
+
+        /// This is one file, kept open and read from offset 0 every tick.
+        pub const File = struct {
+            /// This holds the file number while the file is open.
+            /// An idle file holds the size of its last read until `sample` takes it.
+            /// The size is `null` when the read gave no value.
+            state: union(enum) {
+                closed,
+                idle: struct { fd: i32, size: ?u32 },
+                reading: i32,
+            },
+            buffer: []u8,
+
+            comptime {
+                assert(@sizeOf(File) == 32);
+            }
+
+            /// This opens the file, or leaves it closed for the run when it is missing.
+            fn open(file: *File, io: *IO, path: [:0]const u8) void {
+                assert(file.state == .closed);
+                const fd = io.open(path) orelse return;
+                assert(fd >= 0);
+                file.state = .{ .idle = .{ .fd = fd, .size = null } };
+            }
+
+            /// This queues a read of an idle file.
+            /// A closed file, or one whose read is still pending, gives no value this tick.
+            fn queue(file: *File, io: *IO, user_data: UserData) void {
+                switch (file.state) {
+                    .closed, .reading => {},
+                    .idle => |idle| {
+                        // The last `sample` took the bytes, or the read gave none.
+                        assert(idle.size == null);
+                        io.queueRead(user_data, idle.fd, file.buffer);
+                        file.state = .{ .reading = idle.fd };
+                    },
+                }
+            }
+
+            /// This takes the result of the file's read.
+            /// An error gives no value.
+            /// A read queued in an earlier tick gives no value.
+            fn complete(file: *File, options: struct { result: i32, is_current: bool }) void {
+                assert(file.state == .reading);
+                const fd = file.state.reading;
+                // A negative result is an errno, so `cast` gives `null`.
+                const size = if (options.is_current) std.math.cast(u32, options.result) else null;
+                if (size) |value| assert(value <= file.buffer.len);
+                file.state = .{ .idle = .{ .fd = fd, .size = size } };
+            }
+
+            /// This returns the bytes of the last read once.
+            /// A full buffer may hold a cut file, and the parser judges it.
+            fn takeText(file: *File) ?[]const u8 {
+                switch (file.state) {
+                    .closed, .reading => return null,
+                    .idle => |*idle| {
+                        const size = idle.size orelse return null;
+                        idle.size = null;
+                        return file.buffer[0..size];
+                    },
+                }
+            }
+        };
+
+        files: [file_count_max]File,
+        proc_stat_buffer: [proc_stat_size_max]u8,
+        /// This counts the samples taken.
+        /// It is the `generation` of this tick's reads, and it wraps.
+        tick: u32,
+
+        comptime {
+            assert(@sizeOf(Sampler) == 32808);
+        }
+
+        /// This fills the sampler in place, as each file's buffer points into it.
+        pub fn init(sampler: *Sampler, io: *IO) void {
+            sampler.* = .{
+                .files = undefined,
+                .proc_stat_buffer = undefined,
+                .tick = 0,
+            };
+            sampler.files[file_index_proc_stat] = .{
+                .state = .closed,
+                .buffer = &sampler.proc_stat_buffer,
+            };
+            sampler.files[file_index_proc_stat].open(io, "/proc/stat");
+        }
+
+        /// This closes every open file.
+        /// The caller must take every completion first.
+        /// A pending read can still write its buffer.
+        /// This is only for the tests.
+        /// The program exits without it.
+        pub fn deinit(sampler: *Sampler, io: *IO) void {
+            for (&sampler.files) |*file| {
+                switch (file.state) {
+                    .closed => {},
+                    .idle => |idle| {
+                        io.close(idle.fd);
+                        file.state = .closed;
+                    },
+                    // The caller took every completion.
+                    .reading => unreachable,
+                }
+            }
+        }
+
+        /// This queues this tick's reads.
+        pub fn queue(sampler: *Sampler, io: *IO) void {
+            for (&sampler.files, 0..) |*file, index| {
+                file.queue(io, .{
+                    .operation = .file_read,
+                    // The index is below `file_count_max`, so it fits a `u16`.
+                    .slot = @intCast(index),
+                    .generation = sampler.tick,
+                });
+            }
+        }
+
+        /// This takes the completion of a read.
+        pub fn complete(sampler: *Sampler, completion: Completion) void {
+            assert(completion.user_data.operation == .file_read);
+            assert(completion.user_data.slot < file_count_max);
+            sampler.files[completion.user_data.slot].complete(.{
+                .result = completion.result,
+                .is_current = completion.user_data.generation == sampler.tick,
+            });
+        }
+
+        /// This parses this tick's reads and ends the tick.
+        /// Each read gives its bytes to one sample only.
+        /// A read that completes later gives no value.
+        pub fn sample(sampler: *Sampler, time_ms: u64) Sample {
+            const proc_stat_text = sampler.files[file_index_proc_stat].takeText();
+            sampler.tick +%= 1;
+            return .{
+                .time_ms = time_ms,
+                .cpu_model = null,
+                .frequency_placeholders = &frequency_placeholders,
+                .proc_stat = if (proc_stat_text) |text| cpu.parseProcStat(text) else null,
+                .thread_count = null,
+                .cpu_frequencies_khz = @splat(null),
+                .cpu_temperature_millicelsius = null,
+                .meminfo = null,
+                .hugepage_count_free_2mib = null,
+                .hugepage_count_free_1gib = null,
+                .interface_index = null,
+                .link_stats = null,
+                .disk_stat = null,
+                .services = .initFill(null),
+            };
+        }
+    };
+}
