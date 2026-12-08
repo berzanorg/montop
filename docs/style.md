@@ -84,7 +84,7 @@ Start with the first verb below that fits.
 - Limit each function to 70 lines and each file to 1,000 lines, counting its tests.
 - Declare each variable in the smallest scope.
 - Use `u32` for counts, like `file_count`, and `u64` for totals that keep growing.
-- List every tag in a `switch` on an enum, with no `else`.
+- Use no `else` in a `switch` on an enum, except a Linux enum like `E`.
 - Put parameters that are easy to mix up or can be `null` into one `options` struct.
 - Use `null` for an unknown value and for every result computed from it.
 - Return an error or `null` for bad input and failed IO, like `error.FileTooBig`.
