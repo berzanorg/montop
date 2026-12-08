@@ -7,6 +7,7 @@ const io_simulated = @import("io_simulated.zig");
 const IO = io_simulated.IO;
 const FakeFile = io_simulated.FakeFile;
 const proc_stat_size_max = @import("sampler.zig").proc_stat_size_max;
+const loadavg_size_max = @import("sampler.zig").loadavg_size_max;
 const file_index_proc_stat = @import("sampler.zig").file_index_proc_stat;
 const Sampler = @import("sampler.zig").SamplerType(IO);
 const Simulator = @import("simulator.zig").Simulator;
@@ -64,7 +65,10 @@ const proc_stat = cpu.parseProcStat(proc_stat_text).?;
 const proc_stat_later = cpu.parseProcStat(proc_stat_text_later).?;
 
 test "Sampler.sample" {
-    var files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
+    var files = [_]FakeFile{
+        .{ .path = "/proc/stat", .contents = proc_stat_text },
+        .{ .path = "/proc/loadavg", .contents = "6.19 6.26 6.26 7/453 281372\n" },
+    };
     var io = IO.init(&files, .{ .seed = 1 });
     defer io.deinit();
     var sampler: Sampler = undefined;
@@ -74,12 +78,14 @@ test "Sampler.sample" {
     const first = tick(&io, &sampler);
     try testing.expectEqual(io.clockMs(), first.time_ms);
     try testing.expectEqual(proc_stat, first.proc_stat);
-    try testing.expectEqual(null, first.thread_count);
+    try testing.expectEqual(453, first.thread_count);
     for (first.frequency_placeholders) |placeholders| try testing.expectEqual(null, placeholders);
-    // The next tick reads the file again.
+    // The next tick reads each file again.
     files[0].contents = proc_stat_text_later;
+    files[1].contents = "6.20 6.26 6.26 3/455 281380\n";
     const second = tick(&io, &sampler);
     try testing.expectEqual(proc_stat_later, second.proc_stat);
+    try testing.expectEqual(455, second.thread_count);
 }
 
 test "Sampler.sample when no read comes between two samples" {
@@ -142,6 +148,33 @@ test "Sampler.sample when the file fills the buffer" {
     }
 }
 
+test "Sampler.sample when the loadavg file fills the buffer" {
+    comptime assert(loadavg_size_max == 128);
+    // The first text ends at the buffer's end.
+    // The second is 1 byte longer, so the read cuts the newline.
+    // Zeros pad the last field, which the parser skips.
+    const head = "6.19 6.26 6.26 7/453 ";
+    const cases = [_]struct { size: usize, thread_count: ?u32 }{
+        .{ .size = loadavg_size_max, .thread_count = 453 },
+        .{ .size = loadavg_size_max + 1, .thread_count = null },
+    };
+    var text_buffer: [loadavg_size_max + 1]u8 = undefined;
+    for (cases) |case| {
+        const text = text_buffer[0..case.size];
+        @memcpy(text[0..head.len], head);
+        @memset(text[head.len .. text.len - 1], '0');
+        text[text.len - 1] = '\n';
+        const files = [_]FakeFile{.{ .path = "/proc/loadavg", .contents = text }};
+        var io = IO.init(&files, .{ .seed = 1 });
+        defer io.deinit();
+        var sampler: Sampler = undefined;
+        sampler.init(&io);
+        defer sampler.deinit(&io);
+
+        try testing.expectEqual(case.thread_count, tick(&io, &sampler).thread_count);
+    }
+}
+
 test "Sampler.sample when the file is gone" {
     var files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
     var io = IO.init(&files, .{ .seed = 1 });
@@ -172,6 +205,25 @@ test "Sampler.init when the file is missing" {
     // The sampler opens files only at startup.
     files[0].contents = proc_stat_text;
     try testing.expectEqual(null, tick(&io, &sampler).proc_stat);
+}
+
+test "Sampler.init when the loadavg file is missing" {
+    var files = [_]FakeFile{
+        .{ .path = "/proc/stat", .contents = proc_stat_text },
+        .{ .path = "/proc/loadavg", .contents = null },
+    };
+    var io = IO.init(&files, .{ .seed = 1 });
+    defer io.deinit();
+    var sampler: Sampler = undefined;
+    sampler.init(&io);
+    defer sampler.deinit(&io);
+
+    const first = tick(&io, &sampler);
+    try testing.expectEqual(proc_stat, first.proc_stat);
+    try testing.expectEqual(null, first.thread_count);
+    // The sampler opens files only at startup.
+    files[1].contents = "6.19 6.26 6.26 7/453 281372\n";
+    try testing.expectEqual(null, tick(&io, &sampler).thread_count);
 }
 
 test "Sampler.queue when a read is still running" {

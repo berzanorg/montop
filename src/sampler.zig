@@ -25,12 +25,33 @@ comptime {
     assert(size_max > proc_stat_size_max / 2);
 }
 
+/// This is the most bytes of `/proc/loadavg` that one read copies.
+/// It is the smallest power of two that holds the widest line the field types allow.
+pub const loadavg_size_max = 128;
+
+comptime {
+    // The kernel writes 3 loads as `%lu.%02lu`, then `%u/%d %d` (`fs/proc/loadavg.c`).
+    // Linux stores each load in a 64-bit `unsigned long` on x86_64.
+    // The `LOAD_INT` macro shifts it right by 11 bits.
+    // The `LOAD_FRAC` macro gives a value from 0 to 99 (`include/linux/sched/loadavg.h`).
+    const load = std.fmt.comptimePrint("{d}.99", .{std.math.maxInt(u64) >> 11});
+    const unsigned = std.fmt.comptimePrint("{d}", .{std.math.maxInt(u32)});
+    const signed = std.fmt.comptimePrint("{d}", .{std.math.minInt(i32)});
+    const line = load ++ " " ++ load ++ " " ++ load ++ " " ++ unsigned ++ "/" ++ signed ++ " " ++
+        signed ++ "\n";
+    assert(line.len <= loadavg_size_max);
+    // This shows that no smaller power of two holds the bound.
+    assert(line.len > loadavg_size_max / 2);
+}
+
 /// This is the slot of `/proc/stat` in `Sampler.files`.
 pub const file_index_proc_stat = 0;
 
+/// This is the slot of `/proc/loadavg` in `Sampler.files`.
+const file_index_loadavg = 1;
+
 /// This is the number of files read every tick.
-/// The sampler reads only `/proc/stat`.
-const file_count_max = 1;
+const file_count_max = 2;
 
 /// These are each CPU's frequency placeholders.
 /// Each is `null`, as the sampler does not read the CPU frequency.
@@ -112,12 +133,13 @@ pub fn SamplerType(comptime IO: type) type {
 
         files: [file_count_max]File,
         proc_stat_buffer: [proc_stat_size_max]u8,
+        loadavg_buffer: [loadavg_size_max]u8,
         /// This counts the samples taken.
         /// It is the `generation` of this tick's reads, and it wraps.
         tick: u32,
 
         comptime {
-            assert(@sizeOf(Sampler) == 32808);
+            assert(@sizeOf(Sampler) == 32968);
         }
 
         /// This fills the sampler in place, as each file's buffer points into it.
@@ -125,13 +147,19 @@ pub fn SamplerType(comptime IO: type) type {
             sampler.* = .{
                 .files = undefined,
                 .proc_stat_buffer = undefined,
+                .loadavg_buffer = undefined,
                 .tick = 0,
             };
             sampler.files[file_index_proc_stat] = .{
                 .state = .closed,
                 .buffer = &sampler.proc_stat_buffer,
             };
+            sampler.files[file_index_loadavg] = .{
+                .state = .closed,
+                .buffer = &sampler.loadavg_buffer,
+            };
             sampler.files[file_index_proc_stat].open(io, "/proc/stat");
+            sampler.files[file_index_loadavg].open(io, "/proc/loadavg");
         }
 
         /// This closes every open file.
@@ -180,13 +208,14 @@ pub fn SamplerType(comptime IO: type) type {
         /// A read that completes later gives no value.
         pub fn sample(sampler: *Sampler, time_ms: u64) Sample {
             const proc_stat_text = sampler.files[file_index_proc_stat].takeText();
+            const loadavg_text = sampler.files[file_index_loadavg].takeText();
             sampler.tick +%= 1;
             return .{
                 .time_ms = time_ms,
                 .cpu_model = null,
                 .frequency_placeholders = &frequency_placeholders,
                 .proc_stat = if (proc_stat_text) |text| cpu.parseProcStat(text) else null,
-                .thread_count = null,
+                .thread_count = if (loadavg_text) |text| cpu.parseThreadCount(text) else null,
                 .cpu_frequencies_khz = @splat(null),
                 .cpu_temperature_millicelsius = null,
                 .meminfo = null,
