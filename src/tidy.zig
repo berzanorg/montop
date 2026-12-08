@@ -13,7 +13,7 @@ const file_count_max = 32;
 /// This is the most bytes in a path, above the 25 of `src/integration_tests.zig`.
 const path_size_max = 32;
 
-/// This is the most bytes in a file, above 1,000 lines of 100 ASCII columns (about 99 KiB).
+/// This is the most bytes in a file.
 const file_size_max = 128 * stdx.KiB;
 
 const Errors = struct {

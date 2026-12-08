@@ -81,7 +81,7 @@ Start with the first verb below that fits.
 - Use no memory allocation after startup, no recursion, and no function pointers.
 - Put a limit on every buffer, input, and loop except the main loop, like `file_count_max`.
 - Put a limit used by several files in `constants.zig`, like `sample_count_max`.
-- Limit each function to 70 lines and each file to 1,000 lines, counting its tests.
+- Limit each function to 70 lines.
 - Declare each variable in the smallest scope.
 - Use `u32` for counts, like `file_count`, and `u64` for totals that keep growing.
 - Use no `else` in a `switch` on an enum, except a Linux enum like `E`.
