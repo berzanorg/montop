@@ -7,33 +7,11 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 const linux = std.os.linux;
 const constants = @import("constants.zig");
-
-/// This is the size of the submission queue.
-/// It is the smallest power of two above 188, the most operations in use at once.
-pub const submission_entry_count = 256;
-
-/// This is the size of the completion queue.
-/// The kernel makes it twice the submission queue by default (`io_uring/io_uring.c`).
-pub const completion_entry_count = 2 * submission_entry_count;
-
-/// This is what an operation is for.
-/// It tells which part of the program gets the completion.
-pub const Operation = enum(u8) {
-    file_read,
-};
-
-/// This is the `user_data` of an operation.
-/// It holds no pointer.
-pub const UserData = packed struct(u64) {
-    operation: Operation,
-    slot: u16 = 0,
-    generation: u32 = 0,
-    padding: u8 = 0,
-};
-
-/// This is one finished operation.
-/// Its `result` is a negative errno on failure.
-pub const Completion = struct { user_data: UserData, result: i32 };
+const submission_entry_count = constants.submission_entry_count;
+const completion_entry_count = constants.completion_entry_count;
+const Operation = @import("io.zig").Operation;
+const UserData = @import("io.zig").UserData;
+const Completion = @import("io.zig").Completion;
 
 /// This says why the ring could not be made.
 pub const InitError = error{

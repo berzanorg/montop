@@ -19,3 +19,11 @@ comptime {
     // A rate needs time between two samples.
     assert(sample_count_max >= 2);
 }
+
+/// This is the size of the submission queue.
+/// It is the smallest power of two above 188, the most operations in use at once.
+pub const submission_entry_count = 256;
+
+/// This is the size of the completion queue.
+/// The kernel makes it twice the submission queue by default (`io_uring/io_uring.c`).
+pub const completion_entry_count = 2 * submission_entry_count;
