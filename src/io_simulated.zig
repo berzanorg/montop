@@ -25,8 +25,8 @@ comptime {
 const file_count_max = 256;
 
 /// This is the most rows a CPUID table holds.
-/// The program reads leaf 0x80000000 and the 3 brand leaves.
-const cpuid_leaf_count_max = 4;
+/// The program reads leaf 1, leaf 0x80000000 and the 3 brand leaves.
+const cpuid_leaf_count_max = 5;
 
 /// This is the most files open at once.
 /// The program opens at most 186 files at once.

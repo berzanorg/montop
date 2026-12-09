@@ -1,5 +1,6 @@
 //! This reads the machine's files every tick and makes a `Sample` from them.
 //! At startup it also reads the CPU model.
+//! At startup it also finds the CPU temperature file.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -45,6 +46,56 @@ comptime {
     assert(line.len > loadavg_size_max / 2);
 }
 
+/// This is the most bytes of the CPU temperature file that one read copies.
+/// It is the smallest power of two that holds the widest number line.
+const cpu_temperature_size_max = 32;
+
+comptime {
+    // Linux writes a temperature with `%ld` (`drivers/hwmon/hwmon.c`).
+    const line = std.fmt.comptimePrint("{d}\n", .{std.math.minInt(i64)});
+    assert(line.len <= cpu_temperature_size_max);
+    // This shows that no smaller power of two holds the bound.
+    assert(line.len > cpu_temperature_size_max / 2);
+}
+
+/// This is the lowest CPU family whose temperature the sampler reads.
+/// Family 19h holds the Zen 3 CPUs (`drivers/hwmon/k10temp.c`).
+/// Some older CPUs show Tctl with an offset (`tctl_offset_table` in the same file).
+/// The k10temp driver also serves older AMD and Hygon CPUs (`k10temp_id_table`).
+/// So the sampler shows `null` for every older family.
+const cpu_family_min = 0x19;
+
+/// This is the path of the Tctl of AMD node 0, PCI device `0000:00:18.3`.
+/// It has the hwmon number to fill in.
+/// AMD puts node N at PCI slot 0x18 + N on bus 0 (`arch/x86/kernel/amd_node.c`).
+/// The path exists only while k10temp is bound to the device (`drivers/base/dd.c`).
+/// Linux puts a hwmon device in a `hwmon` folder under its PCI device (`drivers/base/core.c`).
+const cpu_temperature_path_format =
+    "/sys/bus/pci/drivers/k10temp/0000:00:18.3/hwmon/hwmon{d}/temp1_input";
+
+/// This is the folder of the k10temp device of AMD node 1, PCI device `0000:00:19.3`.
+/// With it, the Tctl of AMD node 0 covers only part of the machine.
+/// So the sampler shows `null`.
+const k10temp_node_1_path = "/sys/bus/pci/drivers/k10temp/0000:00:19.3";
+
+/// This is the number of hwmon devices the sampler tries, from `hwmon0` to `hwmon127`.
+/// A device at `hwmon128` or above is not seen.
+/// Linux gives each device the lowest free number (`drivers/hwmon/hwmon.c`).
+/// So it gives `hwmon128` only while 128 devices hold the lower numbers.
+/// The search costs at most 128 `open` calls at startup.
+pub const hwmon_count_max = 128;
+
+/// This is the most bytes of a path that the sampler makes, with its final zero.
+/// It is the smallest power of two that holds the longest path.
+const sysfs_path_size_max = 128;
+
+comptime {
+    const path = std.fmt.comptimePrint(cpu_temperature_path_format, .{hwmon_count_max - 1});
+    assert(path.len < sysfs_path_size_max);
+    // This shows that no smaller power of two holds the path and its zero.
+    assert(path.len >= sysfs_path_size_max / 2);
+}
+
 /// These are the CPUID leaves of the brand, 16 bytes each (`arch/x86/kernel/cpu/common.c`).
 const brand_leaves = [_]u32{ 0x80000002, 0x80000003, 0x80000004 };
 
@@ -58,8 +109,11 @@ pub const file_index_proc_stat = 0;
 /// This is the slot of `/proc/loadavg` in `Sampler.files`.
 const file_index_loadavg = 1;
 
+/// This is the slot of the CPU temperature in `Sampler.files`.
+const file_index_cpu_temperature = 2;
+
 /// This is the number of files read every tick.
-const file_count_max = 2;
+const file_count_max = 3;
 
 /// These are each CPU's frequency placeholders.
 /// Each is `null`, as the sampler does not read the CPU frequency.
@@ -142,6 +196,7 @@ pub fn SamplerType(comptime IO: type) type {
         files: [file_count_max]File,
         proc_stat_buffer: [proc_stat_size_max]u8,
         loadavg_buffer: [loadavg_size_max]u8,
+        cpu_temperature_buffer: [cpu_temperature_size_max]u8,
         /// This points into `cpu_model_buffer`.
         cpu_model: ?[]const u8,
         cpu_model_buffer: [cpu.brand_size_max]u8,
@@ -150,7 +205,7 @@ pub fn SamplerType(comptime IO: type) type {
         tick: u32,
 
         comptime {
-            assert(@sizeOf(Sampler) == 33032);
+            assert(@sizeOf(Sampler) == 33096);
         }
 
         /// This fills the sampler in place, as each file's buffer and the CPU model point into it.
@@ -159,6 +214,7 @@ pub fn SamplerType(comptime IO: type) type {
                 .files = undefined,
                 .proc_stat_buffer = undefined,
                 .loadavg_buffer = undefined,
+                .cpu_temperature_buffer = undefined,
                 .cpu_model = undefined,
                 .cpu_model_buffer = undefined,
                 .tick = 0,
@@ -172,8 +228,13 @@ pub fn SamplerType(comptime IO: type) type {
                 .state = .closed,
                 .buffer = &sampler.loadavg_buffer,
             };
+            sampler.files[file_index_cpu_temperature] = .{
+                .state = .closed,
+                .buffer = &sampler.cpu_temperature_buffer,
+            };
             sampler.files[file_index_proc_stat].open(io, "/proc/stat");
             sampler.files[file_index_loadavg].open(io, "/proc/loadavg");
+            openCpuTemperature(io, &sampler.files[file_index_cpu_temperature]);
         }
 
         /// This reads the CPU model from the CPUID brand.
@@ -194,6 +255,38 @@ pub fn SamplerType(comptime IO: type) type {
                 }
             }
             return cpu.parseModel(&brand, cpu_model_buffer);
+        }
+
+        /// This reads the CPU family from `eax` of CPUID leaf 1 (`arch/x86/kernel/cpu/common.c`).
+        /// Linux computes it the same way (`x86_family` in `arch/x86/lib/cpu.c`).
+        /// It is 0 on a CPU that is not x86_64.
+        fn readCpuFamily(io: *IO) u32 {
+            const signature = io.cpuid(1).eax;
+            const family = (signature >> 8) & 0xf;
+            if (family != 0xf) return family;
+            return family + ((signature >> 20) & 0xff);
+        }
+
+        /// This opens the Tctl file of AMD node 0, or leaves it closed for the run.
+        fn openCpuTemperature(io: *IO, file: *File) void {
+            assert(file.state == .closed);
+            if (readCpuFamily(io) < cpu_family_min) return;
+            if (io.open(k10temp_node_1_path)) |fd| {
+                io.close(fd);
+                return;
+            }
+            for (0..hwmon_count_max) |hwmon| {
+                var path_buffer: [sysfs_path_size_max]u8 = undefined;
+                // The asserts after `sysfs_path_size_max` show that the path and its zero fit.
+                const path = std.mem.printSentinel(
+                    &path_buffer,
+                    cpu_temperature_path_format,
+                    .{hwmon},
+                    0,
+                ) catch unreachable;
+                file.open(io, path);
+                if (file.state == .idle) return;
+            }
         }
 
         /// This closes every open file.
@@ -243,6 +336,7 @@ pub fn SamplerType(comptime IO: type) type {
         pub fn sample(sampler: *Sampler, time_ms: u64) Sample {
             const proc_stat_text = sampler.files[file_index_proc_stat].takeText();
             const loadavg_text = sampler.files[file_index_loadavg].takeText();
+            const cpu_temperature_text = sampler.files[file_index_cpu_temperature].takeText();
             sampler.tick +%= 1;
             return .{
                 .time_ms = time_ms,
@@ -251,7 +345,10 @@ pub fn SamplerType(comptime IO: type) type {
                 .proc_stat = if (proc_stat_text) |text| cpu.parseProcStat(text) else null,
                 .thread_count = if (loadavg_text) |text| cpu.parseThreadCount(text) else null,
                 .cpu_frequencies_khz = @splat(null),
-                .cpu_temperature_millicelsius = null,
+                .cpu_temperature_millicelsius = if (cpu_temperature_text) |text|
+                    cpu.parseTemperature(text)
+                else
+                    null,
                 .meminfo = null,
                 .hugepage_count_free_2mib = null,
                 .hugepage_count_free_1gib = null,

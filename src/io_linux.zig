@@ -199,7 +199,8 @@ pub const IO = struct {
         const result = linux.open(path, flags, 0);
         switch (linux.errno(result)) {
             .SUCCESS => {},
-            // The path comes from the program, and `open` takes no directory, so these are bugs.
+            // The path comes from the program, so `EFAULT` is a bug.
+            // The call takes no directory file number, so `EBADF` is a bug.
             // A file system can give `EINVAL` (`fs/kernfs/file.c`), so that one is `null`.
             .FAULT, .BADF => unreachable,
             else => return null,
@@ -488,6 +489,16 @@ test "IO.open" {
     io.close(fd);
 }
 
+test "IO.open when the path is a folder" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    // This path is a link to a folder, like the k10temp device folder that the sampler opens.
+    const fd = io.open("/sys/bus/cpu/devices/cpu0").?;
+    try testing.expect(fd >= 0);
+    io.close(fd);
+}
+
 test "IO.open when the file is missing" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var io = try testInit();
@@ -553,7 +564,7 @@ test "IO.cpuid" {
         }
     } else {
         // These are the leaves that this test and the sampler read.
-        for ([_]u32{ 0x80000000, 0x80000001, 0x80000002, 0x80000003, 0x80000004 }) |leaf| {
+        for ([_]u32{ 1, 0x80000000, 0x80000001, 0x80000002, 0x80000003, 0x80000004 }) |leaf| {
             try testing.expectEqual(
                 CpuidRegisters{ .eax = 0, .ebx = 0, .ecx = 0, .edx = 0 },
                 io.cpuid(leaf),

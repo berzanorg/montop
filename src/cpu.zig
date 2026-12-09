@@ -111,6 +111,18 @@ pub fn parseThreadCount(text: []const u8) ?u32 {
     return std.math.cast(u32, stdx.parseDecimal(total_text) orelse return null);
 }
 
+/// This returns the Tctl reading in millidegrees Celsius, like 45125 in `45125\n`.
+/// The kernel writes it with `%ld` (`drivers/hwmon/hwmon.c`).
+/// A negative text gives `null`.
+/// A 0 reading gives `null`.
+/// Linux shows 0 for a Tctl below 0 (`k10temp_read_temp` in `drivers/hwmon/k10temp.c`).
+/// Linux 6.12 and newer also show 0 when the sensor read fails (`read_tempreg_nb_zen`).
+pub fn parseTemperature(text: []const u8) ?u32 {
+    const temperature = stdx.parseDecimalLine(text) orelse return null;
+    if (temperature == 0) return null;
+    return std.math.cast(u32, temperature);
+}
+
 /// This shortens the CPUID brand, like `AMD Ryzen 9 9955HX 16-Core Processor` to `Ryzen 9 9955HX`.
 /// The result points into `model_buffer`.
 /// It is `null` when a byte is not printable or no word is left.
@@ -251,11 +263,12 @@ pub const Cpu = struct {
         count: ?u32,
         thread_count: ?u32,
         /// This is Tctl, the `temp1_input` of the k10temp device (`drivers/hwmon/k10temp.c`).
-        /// It is `null` unless the machine has exactly one k10temp device.
-        /// The kernel makes one device per data fabric, so one per socket from Zen 2 on.
-        /// A Zen 2 Threadripper 3970X shows one (https://lkml.org/lkml/2020/1/23/896).
-        /// A Zen 1 Threadripper or EPYC shows one per die (https://bugs.kde.org/484019).
-        /// An Intel CPU shows none.
+        /// That device belongs to AMD node 0, PCI device `0000:00:18.3`.
+        /// The kernel makes one k10temp device per AMD node (`k10temp_probe` in the same file).
+        /// It is `null` when k10temp also serves AMD node 1, PCI device `0000:00:19.3`.
+        /// With k10temp on AMD node 0 only, it shows node 0 even on two sockets.
+        /// It is `null` below CPU family 19h.
+        /// An Intel CPU has no k10temp device (`k10temp_id_table`), so it shows `null`.
         temperature_millicelsius: ?u32,
     }) Cpu {
         return .{
@@ -517,6 +530,21 @@ test "parseThreadCount" {
         "",
     }) |text| {
         try std.testing.expectEqual(null, parseThreadCount(text));
+    }
+}
+
+test "parseTemperature" {
+    const cases = [_]struct { text: []const u8, temperature_millicelsius: u32 }{
+        .{ .text = "45125\n", .temperature_millicelsius = 45125 },
+        .{ .text = "1\n", .temperature_millicelsius = 1 },
+        .{ .text = "4294967295\n", .temperature_millicelsius = 4294967295 },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.temperature_millicelsius, parseTemperature(case.text));
+    }
+
+    for ([_][]const u8{ "0\n", "4294967296\n", "-1000\n", "45125" }) |text| {
+        try std.testing.expectEqual(null, parseTemperature(text));
     }
 }
 

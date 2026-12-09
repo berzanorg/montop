@@ -10,6 +10,7 @@ const FakeCpuidLeaf = io_simulated.FakeCpuidLeaf;
 const proc_stat_size_max = @import("sampler.zig").proc_stat_size_max;
 const loadavg_size_max = @import("sampler.zig").loadavg_size_max;
 const file_index_proc_stat = @import("sampler.zig").file_index_proc_stat;
+const hwmon_count_max = @import("sampler.zig").hwmon_count_max;
 const Sampler = @import("sampler.zig").SamplerType(IO);
 const Simulator = @import("simulator.zig").Simulator;
 const tick = @import("simulator.zig").tick;
@@ -69,9 +70,13 @@ test "Sampler.sample" {
     var files = [_]FakeFile{
         .{ .path = "/proc/stat", .contents = proc_stat_text },
         .{ .path = "/proc/loadavg", .contents = "6.19 6.26 6.26 7/453 281372\n" },
+        testCpuTemperature(.{ .hwmon = 2, .contents = "45125\n" }),
     };
     var io = IO.init(&files, .{ .seed = 1 });
     defer io.deinit();
+    // This is family 1Ah, like a Ryzen 9 9955HX.
+    const leaves = testSignatureLeaves(0x00b40f40);
+    io.cpuid_leaves = &leaves;
     var sampler: Sampler = undefined;
     sampler.init(&io);
     defer sampler.deinit(&io);
@@ -80,13 +85,16 @@ test "Sampler.sample" {
     try testing.expectEqual(io.clockMs(), first.time_ms);
     try testing.expectEqual(proc_stat, first.proc_stat);
     try testing.expectEqual(453, first.thread_count);
+    try testing.expectEqual(45125, first.cpu_temperature_millicelsius);
     for (first.frequency_placeholders) |placeholders| try testing.expectEqual(null, placeholders);
     // The next tick reads each file again.
     files[0].contents = proc_stat_text_later;
     files[1].contents = "6.20 6.26 6.26 3/455 281380\n";
+    files[2].contents = "46250\n";
     const second = tick(&io, &sampler);
     try testing.expectEqual(proc_stat_later, second.proc_stat);
     try testing.expectEqual(455, second.thread_count);
+    try testing.expectEqual(46250, second.cpu_temperature_millicelsius);
 }
 
 test "Sampler.sample when no read comes between two samples" {
@@ -268,6 +276,110 @@ test "Sampler.init" {
     }
 }
 
+/// This makes a CPUID table whose leaf 1 gives the CPU signature in `eax`.
+fn testSignatureLeaves(signature: u32) [1]FakeCpuidLeaf {
+    return .{.{ .leaf = 1, .registers = .{ .eax = signature, .ebx = 0, .ecx = 0, .edx = 0 } }};
+}
+
+/// This is the CPU signature of family 19h, base family 0xf plus extended family 0xa.
+const signature_family_19h = 0x00a00f00;
+
+/// This makes the temperature file of one hwmon device of k10temp at `0000:00:18.3`.
+fn testCpuTemperature(comptime options: struct { hwmon: usize, contents: ?[]const u8 }) FakeFile {
+    return .{
+        .path = std.fmt.comptimePrint(
+            "/sys/bus/pci/drivers/k10temp/0000:00:18.3/hwmon/hwmon{d}/temp1_input",
+            .{options.hwmon},
+        ),
+        .contents = options.contents,
+    };
+}
+
+test "Sampler.init when the CPU family varies" {
+    const files = [_]FakeFile{testCpuTemperature(.{ .hwmon = 0, .contents = "45125\n" })};
+    const cases = [_]struct { signature: u32, temperature_millicelsius: ?u32 }{
+        // This is family 18h, base family 0xf plus extended family 9.
+        .{ .signature = 0x00900f00, .temperature_millicelsius = null },
+        .{ .signature = signature_family_19h, .temperature_millicelsius = 45125 },
+        // This is family 8Fh, base family 0xf plus extended family 0x80.
+        // It sets bit 27, the highest bit of the extended family.
+        .{ .signature = 0x08000f00, .temperature_millicelsius = 45125 },
+    };
+    for (cases) |case| {
+        var io = IO.init(&files, .{ .seed = 1 });
+        defer io.deinit();
+        const leaves = testSignatureLeaves(case.signature);
+        io.cpuid_leaves = &leaves;
+        var sampler: Sampler = undefined;
+        sampler.init(&io);
+        defer sampler.deinit(&io);
+
+        const sample = tick(&io, &sampler);
+        try testing.expectEqual(case.temperature_millicelsius, sample.cpu_temperature_millicelsius);
+    }
+}
+
+test "Sampler.init when the k10temp files vary" {
+    comptime assert(hwmon_count_max == 128);
+    // Only the file that the sampler must read holds 45125.
+    // So a case fails when the sampler reads another file.
+    const temperature = "45125\n";
+    // The fake kernel opens a folder like a file.
+    const k10temp_node_1: FakeFile = .{
+        .path = "/sys/bus/pci/drivers/k10temp/0000:00:19.3",
+        .contents = "",
+    };
+    const cases = comptime [_]struct { files: []const FakeFile, temperature_millicelsius: ?u32 }{
+        .{
+            .files = &.{
+                testCpuTemperature(.{ .hwmon = 0, .contents = temperature }),
+            },
+            .temperature_millicelsius = 45125,
+        },
+        .{ .files = &.{}, .temperature_millicelsius = null },
+        .{
+            .files = &.{
+                testCpuTemperature(.{ .hwmon = 127, .contents = temperature }),
+            },
+            .temperature_millicelsius = 45125,
+        },
+        // The sampler tries no number past 127.
+        .{
+            .files = &.{
+                testCpuTemperature(.{ .hwmon = 128, .contents = "50000\n" }),
+            },
+            .temperature_millicelsius = null,
+        },
+        // The sampler skips the missing `hwmon0` to `hwmon4`.
+        .{
+            .files = &.{
+                testCpuTemperature(.{ .hwmon = 5, .contents = temperature }),
+            },
+            .temperature_millicelsius = 45125,
+        },
+        // A second AMD node gives `null`.
+        .{
+            .files = &.{
+                k10temp_node_1,
+                testCpuTemperature(.{ .hwmon = 0, .contents = "50000\n" }),
+            },
+            .temperature_millicelsius = null,
+        },
+    };
+    for (cases) |case| {
+        var io = IO.init(case.files, .{ .seed = 1 });
+        defer io.deinit();
+        const leaves = testSignatureLeaves(signature_family_19h);
+        io.cpuid_leaves = &leaves;
+        var sampler: Sampler = undefined;
+        sampler.init(&io);
+        defer sampler.deinit(&io);
+
+        const sample = tick(&io, &sampler);
+        try testing.expectEqual(case.temperature_millicelsius, sample.cpu_temperature_millicelsius);
+    }
+}
+
 test "Sampler.init when the file is missing" {
     var files = [_]FakeFile{.{ .path = "/proc/stat", .contents = null }};
     var io = IO.init(&files, .{ .seed = 1 });
@@ -299,6 +411,22 @@ test "Sampler.init when the loadavg file is missing" {
     // The sampler opens files only at startup.
     files[1].contents = "6.19 6.26 6.26 7/453 281372\n";
     try testing.expectEqual(null, tick(&io, &sampler).thread_count);
+}
+
+test "Sampler.init when the temperature file is missing" {
+    var files = [_]FakeFile{testCpuTemperature(.{ .hwmon = 0, .contents = null })};
+    var io = IO.init(&files, .{ .seed = 1 });
+    defer io.deinit();
+    const leaves = testSignatureLeaves(signature_family_19h);
+    io.cpuid_leaves = &leaves;
+    var sampler: Sampler = undefined;
+    sampler.init(&io);
+    defer sampler.deinit(&io);
+
+    try testing.expectEqual(null, tick(&io, &sampler).cpu_temperature_millicelsius);
+    // The sampler opens files only at startup.
+    files[0].contents = "45125\n";
+    try testing.expectEqual(null, tick(&io, &sampler).cpu_temperature_millicelsius);
 }
 
 test "Sampler.queue when a read is still running" {
