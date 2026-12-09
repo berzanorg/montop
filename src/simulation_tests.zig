@@ -9,6 +9,7 @@ const FakeFile = io_simulated.FakeFile;
 const FakeCpuidLeaf = io_simulated.FakeCpuidLeaf;
 const proc_stat_size_max = @import("sampler.zig").proc_stat_size_max;
 const loadavg_size_max = @import("sampler.zig").loadavg_size_max;
+const meminfo_size_max = @import("sampler.zig").meminfo_size_max;
 const hwmon_count_max = @import("sampler.zig").hwmon_count_max;
 const Sampler = @import("sampler.zig").SamplerType(IO);
 const Simulator = @import("simulator.zig").Simulator;
@@ -184,11 +185,30 @@ const proc_stat_text_later =
 const proc_stat = cpu.parseProcStat(proc_stat_text).?;
 const proc_stat_later = cpu.parseProcStat(proc_stat_text_later).?;
 
+/// This makes a `/proc/meminfo` text with only the lines that the parser needs.
+fn testMeminfoText(comptime mem_free_kib: u64) []const u8 {
+    return std.fmt.comptimePrint(
+        \\MemTotal:       31491200 kB
+        \\MemFree:        {d:>8} kB
+        \\Buffers:        14252880 kB
+        \\Cached:          2924984 kB
+        \\SwapTotal:      32161788 kB
+        \\SwapFree:       28420740 kB
+        \\Shmem:            253940 kB
+        \\SReclaimable:    2838548 kB
+        \\Hugetlb:         8388608 kB
+        \\
+    , .{mem_free_kib});
+}
+
+const meminfo_text = testMeminfoText(261896);
+
 test "Sampler.sample" {
     var files = [_]FakeFile{
         .{ .path = "/proc/stat", .contents = proc_stat_text },
         .{ .path = "/proc/loadavg", .contents = "6.19 6.26 6.26 7/453 281372\n" },
         testCpuTemperature(.{ .hwmon = 2, .contents = "45125\n" }),
+        .{ .path = "/proc/meminfo", .contents = meminfo_text },
         cpufreq_driver_file,
     } ++ testCpufreqFiles(.{
         .cpu = 0,
@@ -210,6 +230,7 @@ test "Sampler.sample" {
     try testing.expectEqual(proc_stat, first.proc_stat);
     try testing.expectEqual(453, first.thread_count);
     try testing.expectEqual(45125, first.cpu_temperature_millicelsius);
+    try testing.expectEqual(261896, first.meminfo.?.MemFree);
     try testing.expectEqual(
         cpu.FrequencyPlaceholders{ .scaling_min_freq = 1400000, .cpuinfo_min_freq = 600000 },
         first.frequency_placeholders[0],
@@ -224,13 +245,15 @@ test "Sampler.sample" {
     files[0].contents = proc_stat_text_later;
     files[1].contents = "6.20 6.26 6.26 3/455 281380\n";
     files[2].contents = "46250\n";
+    files[3].contents = testMeminfoText(259104);
     // The sampler reads the minimums only at startup.
-    files[4].contents = "1500000\n";
-    files[6].contents = "4500000\n";
+    files[5].contents = "1500000\n";
+    files[7].contents = "4500000\n";
     const second = tick(&io, &sampler);
     try testing.expectEqual(proc_stat_later, second.proc_stat);
     try testing.expectEqual(455, second.thread_count);
     try testing.expectEqual(46250, second.cpu_temperature_millicelsius);
+    try testing.expectEqual(259104, second.meminfo.?.MemFree);
     try testing.expectEqual(4500000, second.cpu_frequencies_khz[0]);
     try testing.expectEqual(
         cpu.FrequencyPlaceholders{ .scaling_min_freq = 1400000, .cpuinfo_min_freq = 600000 },
@@ -322,6 +345,31 @@ test "Sampler.sample when the loadavg file fills the buffer" {
         defer sampler.deinit(&io);
 
         try testing.expectEqual(case.thread_count, tick(&io, &sampler).thread_count);
+    }
+}
+
+test "Sampler.sample when the meminfo file fills the buffer" {
+    comptime assert(meminfo_size_max == 4096);
+    // Blank lines pad the front, which the parser skips.
+    // The read cuts the newline of `Hugetlb` from the longer text.
+    const cases = [_]struct { size: usize, mem_free_kib: ?u64 }{
+        .{ .size = meminfo_size_max, .mem_free_kib = 261896 },
+        .{ .size = meminfo_size_max + 1, .mem_free_kib = null },
+    };
+    var text_buffer: [meminfo_size_max + 1]u8 = undefined;
+    for (cases) |case| {
+        const text = text_buffer[0..case.size];
+        @memset(text[0 .. text.len - meminfo_text.len], '\n');
+        @memcpy(text[text.len - meminfo_text.len ..], meminfo_text);
+        const files = [_]FakeFile{.{ .path = "/proc/meminfo", .contents = text }};
+        var io = IO.init(&files, .{ .seed = 1 });
+        defer io.deinit();
+        var sampler: Sampler = undefined;
+        sampler.init(&io);
+        defer sampler.deinit(&io);
+
+        const meminfo = tick(&io, &sampler).meminfo;
+        try testing.expectEqual(case.mem_free_kib, if (meminfo) |value| value.MemFree else null);
     }
 }
 
@@ -733,6 +781,25 @@ test "Sampler.init when the temperature file is missing" {
     // The sampler opens files only at startup.
     files[0].contents = "45125\n";
     try testing.expectEqual(null, tick(&io, &sampler).cpu_temperature_millicelsius);
+}
+
+test "Sampler.init when the meminfo file is missing" {
+    var files = [_]FakeFile{
+        .{ .path = "/proc/stat", .contents = proc_stat_text },
+        .{ .path = "/proc/meminfo", .contents = null },
+    };
+    var io = IO.init(&files, .{ .seed = 1 });
+    defer io.deinit();
+    var sampler: Sampler = undefined;
+    sampler.init(&io);
+    defer sampler.deinit(&io);
+
+    const first = tick(&io, &sampler);
+    try testing.expectEqual(proc_stat, first.proc_stat);
+    try testing.expectEqual(null, first.meminfo);
+    // The sampler opens files only at startup.
+    files[1].contents = meminfo_text;
+    try testing.expectEqual(null, tick(&io, &sampler).meminfo);
 }
 
 test "Sampler.init when the frequency file is missing" {

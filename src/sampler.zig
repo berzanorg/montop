@@ -7,6 +7,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const constants = @import("constants.zig");
 const cpu = @import("cpu.zig");
+const memory = @import("memory.zig");
 const stdx = @import("stdx.zig");
 const Sample = @import("history.zig").Sample;
 const UserData = @import("io.zig").UserData;
@@ -46,6 +47,24 @@ comptime {
     assert(line.len <= loadavg_size_max);
     // This shows that no smaller power of two holds the bound.
     assert(line.len > loadavg_size_max / 2);
+}
+
+/// This is the most bytes of `/proc/meminfo` that one read copies.
+/// It is the smallest power of two that holds the widest text the line limits allow.
+pub const meminfo_size_max = 4 * stdx.KiB;
+
+comptime {
+    // On x86_64, Linux 6.17 writes at most 49 lines in `fs/proc/meminfo.c`.
+    // It writes at most 1 in `mm/memtest.c` and 6 in `mm/hugetlb.c`.
+    // It writes at most 3 in `arch/x86/mm/pat/set_memory.c`.
+    const line_count_max = 49 + 1 + 6 + 3;
+    // No text before a number is longer than `HardwareCorrupted: `.
+    // Each number is a 64-bit `unsigned long` on x86_64.
+    const digit_count_max = std.fmt.count("{d}", .{std.math.maxInt(u64)});
+    const size_max = line_count_max * ("HardwareCorrupted: ".len + digit_count_max + " kB\n".len);
+    assert(size_max <= meminfo_size_max);
+    // This shows that no smaller power of two holds the bound.
+    assert(size_max > meminfo_size_max / 2);
 }
 
 /// This is the most bytes of the CPU temperature file that one read copies.
@@ -131,12 +150,13 @@ const FileKind = enum {
     proc_stat,
     loadavg,
     cpu_temperature,
+    meminfo,
     /// CPU n's `scaling_cur_freq` is file n of this kind.
     cpu_frequency,
 
     fn count(kind: FileKind) u32 {
         return switch (kind) {
-            .proc_stat, .loadavg, .cpu_temperature => 1,
+            .proc_stat, .loadavg, .cpu_temperature, .meminfo => 1,
             .cpu_frequency => cpu.cpu_count_max,
         };
     }
@@ -253,6 +273,7 @@ pub fn SamplerType(comptime IO: type) type {
         proc_stat_buffer: [proc_stat_size_max]u8,
         loadavg_buffer: [loadavg_size_max]u8,
         cpu_temperature_buffer: [cpu_temperature_size_max]u8,
+        meminfo_buffer: [meminfo_size_max]u8,
         cpu_frequency_buffers: [cpu.cpu_count_max][cpu_frequency_size_max]u8,
         /// This points into `cpu_model_buffer`.
         cpu_model: ?[]const u8,
@@ -263,7 +284,7 @@ pub fn SamplerType(comptime IO: type) type {
         tick: u32,
 
         comptime {
-            assert(@sizeOf(Sampler) == 40776);
+            assert(@sizeOf(Sampler) == 44904);
         }
 
         /// This fills the sampler in place, as each file's buffer and the CPU model point into it.
@@ -274,6 +295,7 @@ pub fn SamplerType(comptime IO: type) type {
                 .proc_stat_buffer = undefined,
                 .loadavg_buffer = undefined,
                 .cpu_temperature_buffer = undefined,
+                .meminfo_buffer = undefined,
                 .cpu_frequency_buffers = undefined,
                 .cpu_model = undefined,
                 .cpu_model_buffer = undefined,
@@ -291,6 +313,7 @@ pub fn SamplerType(comptime IO: type) type {
                         .proc_stat => &sampler.proc_stat_buffer,
                         .loadavg => &sampler.loadavg_buffer,
                         .cpu_temperature => &sampler.cpu_temperature_buffer,
+                        .meminfo => &sampler.meminfo_buffer,
                         .cpu_frequency => &sampler.cpu_frequency_buffers[index],
                     };
                     file.* = .{ .state = .closed, .buffer = buffer };
@@ -299,6 +322,7 @@ pub fn SamplerType(comptime IO: type) type {
             sampler.getFile(.proc_stat).open(io, "/proc/stat");
             sampler.getFile(.loadavg).open(io, "/proc/loadavg");
             openCpuTemperature(io, sampler.getFile(.cpu_temperature));
+            sampler.getFile(.meminfo).open(io, "/proc/meminfo");
             sampler.openCpuFrequencies(io);
         }
 
@@ -468,6 +492,7 @@ pub fn SamplerType(comptime IO: type) type {
             const proc_stat_text = sampler.getFile(.proc_stat).takeText();
             const loadavg_text = sampler.getFile(.loadavg).takeText();
             const cpu_temperature_text = sampler.getFile(.cpu_temperature).takeText();
+            const meminfo_text = sampler.getFile(.meminfo).takeText();
             var cpu_frequencies_khz: [cpu.cpu_count_max]?u32 = undefined;
             for (&cpu_frequencies_khz, sampler.getFiles(.cpu_frequency)) |*frequency_khz, *file| {
                 frequency_khz.* = if (file.takeText()) |text| cpu.parseFrequency(text) else null;
@@ -484,7 +509,7 @@ pub fn SamplerType(comptime IO: type) type {
                     cpu.parseTemperature(text)
                 else
                     null,
-                .meminfo = null,
+                .meminfo = if (meminfo_text) |text| memory.parseMeminfo(text) else null,
                 .hugepage_count_free_2mib = null,
                 .hugepage_count_free_1gib = null,
                 .interface_index = null,
