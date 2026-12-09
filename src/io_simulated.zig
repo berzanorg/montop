@@ -1,10 +1,12 @@
 //! This file is a fake kernel for tests, with the same functions as `io_linux.zig`.
 //! It reads files from a table that the test owns and changes between calls.
 //! Its `cpuid` reads leaves from another table that the test owns.
+//! Its inotify reports the folders made in the table.
 //! Its faults and clock come from one seed, so a run repeats exactly.
 
 const std = @import("std");
 const assert = std.debug.assert;
+const linux = std.os.linux;
 const constants = @import("constants.zig");
 const submission_entry_count = constants.submission_entry_count;
 const UserData = @import("io.zig").UserData;
@@ -45,7 +47,15 @@ const clock_start_ms_max = 365 * std.time.ms_per_day;
 
 /// This is the result of a ring read of a file that is gone or replaced.
 /// A removed sysfs file reads `-ENODEV` (`fs/kernfs/file.c`).
-const result_gone = -@as(i32, @backingInt(std.os.linux.E.NODEV));
+const result_gone = -@as(i32, @backingInt(linux.E.NODEV));
+
+/// This is the result of an inotify read whose buffer cannot hold the oldest event
+/// (`get_one_event` in `fs/notify/inotify/inotify_user.c`).
+const result_too_small = -@as(i32, @backingInt(linux.E.INVAL));
+
+/// This is like `fs.inotify.max_queued_events` (`fs/notify/inotify/inotify_user.c`).
+/// A small limit lets a short test fill the queue.
+const inotify_event_count_max = 4;
 
 /// This fills a buffer from its queueing until its read is done.
 /// A value made from bytes the read did not write shows this byte.
@@ -58,6 +68,7 @@ const read_size_max = (1 << 31) - 4096;
 
 /// This is one file of the fake world.
 pub const FakeFile = struct {
+    /// This path's bytes must stay the same for the life of the IO.
     path: []const u8,
     /// This is `null` while the file does not exist.
     contents: ?[]const u8,
@@ -95,6 +106,7 @@ pub const Options = struct {
     seed: u64,
     /// This makes a read done 1 ms to 2 ticks after the kernel takes it, like a read that waits.
     /// It is drawn per read.
+    /// It does not delay an inotify read.
     read_slow: Chance = .never,
     /// This makes the kernel take only the first queued reads, like when it has no memory.
     /// It is drawn per submit.
@@ -118,6 +130,89 @@ const OpenFile = struct {
     row: u32,
     /// This is the file's `replace_count` when it was opened.
     replace_count: u32,
+    /// This marks an inotify instance that watches `row`.
+    is_inotify: bool = false,
+};
+
+/// This is the one inotify instance.
+/// It treats each row directly in the watched folder as a folder.
+const Inotify = struct {
+    /// This is the row of the watched folder.
+    row: u32,
+    /// These are the names of the events not read yet, oldest first.
+    /// Linux copies a name when it queues the event (`fs/notify/inotify/inotify_fsnotify.c`).
+    /// An empty name is the `IN_Q_OVERFLOW` event.
+    /// The extra slot holds it when the queue is full.
+    events: [inotify_event_count_max + 1][]const u8,
+    event_count: u32,
+    /// This is each row's `replace_count` when the instance last saw it.
+    /// It is `null` when the row was missing.
+    replace_counts_seen: [file_count_max]?u32,
+
+    /// This queues the event of a made folder.
+    /// A full queue gets one overflow event (`fs/notify/notification.c`).
+    /// Below the limit, an event equal to the last one merges with it
+    /// (`fs/notify/inotify/inotify_fsnotify.c`).
+    fn insert(inotify: *Inotify, name: []const u8) void {
+        assert(name.len > 0);
+        // This is `NAME_MAX` (`include/uapi/linux/limits.h`).
+        assert(name.len <= 255);
+        const events = inotify.events[0..inotify.event_count];
+        if (events.len >= inotify_event_count_max) {
+            for (events) |event| {
+                if (event.len == 0) return;
+            }
+            assert(events.len == inotify_event_count_max);
+            inotify.events[events.len] = "";
+        } else {
+            if (events.len > 0 and std.mem.eql(u8, events[events.len - 1], name)) return;
+            inotify.events[events.len] = name;
+        }
+        inotify.event_count += 1;
+    }
+
+    /// This drains whole events into the buffer, oldest first.
+    /// It returns the size, or `result_too_small` when the oldest event does not fit.
+    fn read(inotify: *Inotify, buffer: []u8) i32 {
+        const events = inotify.events[0..inotify.event_count];
+        assert(events.len > 0);
+        const header_size = @sizeOf(linux.inotify_event);
+        var size: usize = 0;
+        var event_read_count: u32 = 0;
+        for (events) |name| {
+            // Linux pads a name and its zero to a multiple of the header size
+            // (`round_event_name_len` in `fs/notify/inotify/inotify_user.c`).
+            const name_size = if (name.len == 0)
+                0
+            else
+                std.mem.alignForward(usize, name.len + 1, header_size);
+            if (size + header_size + name_size > buffer.len) break;
+            // The first watch of an instance gets number 1 (`fs/notify/inotify/inotify_user.c`).
+            // The overflow event has no watch (`fs/notify/inotify/inotify_user.c`).
+            const event: linux.inotify_event = .{
+                .wd = if (name.len == 0) -1 else 1,
+                .mask = if (name.len == 0)
+                    linux.IN.Q_OVERFLOW
+                else
+                    linux.IN.CREATE | linux.IN.ISDIR,
+                .cookie = 0,
+                // The padded name is at most 256 bytes.
+                .len = @intCast(name_size),
+            };
+            @memcpy(buffer[size..][0..header_size], std.mem.asBytes(&event));
+            const name_field = buffer[size + header_size ..][0..name_size];
+            @memcpy(name_field[0..name.len], name);
+            @memset(name_field[name.len..], 0);
+            size += header_size + name_size;
+            event_read_count += 1;
+        }
+        if (event_read_count == 0) return result_too_small;
+        @memmove(events[0 .. events.len - event_read_count], events[event_read_count..]);
+        inotify.event_count -= event_read_count;
+        // At most 5 events of at most 272 bytes each fit in an `i32`.
+        assert(size <= std.math.maxInt(i32));
+        return @intCast(size);
+    }
 };
 
 /// This is one read from its queueing until its completion is taken.
@@ -188,8 +283,10 @@ pub const IO = struct {
     /// This counts the reads the kernel has not taken.
     queued_count: u32,
     /// This is what the read that `take` last returned copied.
-    /// It is `null` when that file was gone or replaced, or `take` returned `null`.
+    /// Only a successful file read sets this field.
     taken_copied: ?Copied,
+    /// This is `null` while no inotify instance is open.
+    inotify: ?Inotify,
 
     /// This makes a fake kernel over a file table that the test owns.
     pub fn init(files: []const FakeFile, options: Options) IO {
@@ -214,6 +311,7 @@ pub const IO = struct {
             .running_count = 0,
             .queued_count = 0,
             .taken_copied = null,
+            .inotify = null,
         };
     }
 
@@ -258,29 +356,31 @@ pub const IO = struct {
 
     /// This passes the queued reads to the kernel without waiting.
     /// A read that is not slow is done at once, as a `/proc` read is (`io_uring/rw.c`).
+    /// An inotify read is done once its instance has an event.
     /// The kernel may take none, as `io_linux.zig` allows.
     pub fn submit(io: *IO) void {
-        if (io.queued_count == 0) return;
         const random = io.generator.random();
         var taken_count = io.queued_count;
-        if (io.chance(io.options.submit_partial)) {
+        if (taken_count > 0 and io.chance(io.options.submit_partial)) {
             taken_count = random.uintLessThan(u32, taken_count);
         }
-        // Only `wait` moves the clock, and it finishes the ready reads.
-        // So with no new read there is nothing to finish.
-        if (taken_count == 0) return;
         // The first queued reads become the last running ones without a move.
         for (io.reads[io.completed_count + io.running_count ..][0..taken_count]) |*taken| {
             // A queued read of a number that is closed and not opened again is a bug.
             // `openFileIndex` asserts that the number is open.
             taken.open_file = io.open_files[io.openFileIndex(taken.fd)].?;
             taken.ready_ms = io.clock_ms;
-            if (io.chance(io.options.read_slow)) {
+            if (taken.open_file.is_inotify) {
+                // An inotify read has no clock deadline.
+                taken.ready_ms = std.math.maxInt(u64);
+            } else if (io.chance(io.options.read_slow)) {
                 taken.ready_ms += random.intRangeAtMost(u64, 1, 2 * constants.tick_ms);
             }
         }
         io.queued_count -= taken_count;
         io.running_count += taken_count;
+        // A new folder can finish a running inotify read.
+        io.submitInotifyEvents();
         io.complete();
     }
 
@@ -325,8 +425,15 @@ pub const IO = struct {
         const running_reads = io.reads[io.completed_count..][0..io.running_count];
         var ready_count: u32 = 0;
         for (running_reads, 0..) |*running, index| {
-            if (running.ready_ms > io.clock_ms) continue;
-            if (io.copy(running.open_file, running.buffer)) |size| {
+            if (running.open_file.is_inotify) {
+                // The `close` call asserts that no read of a closed instance runs.
+                const inotify = &io.inotify.?;
+                if (inotify.event_count == 0) continue;
+                running.result = inotify.read(running.buffer);
+                running.copied = null;
+            } else if (running.ready_ms > io.clock_ms) {
+                continue;
+            } else if (io.copy(running.open_file, running.buffer)) |size| {
                 // `copy` copies at most `read_size_max` bytes, so the size fits.
                 running.result = @intCast(size);
                 running.copied = .{
@@ -390,8 +497,21 @@ pub const IO = struct {
     }
 
     /// This closes a file, so its number is free again.
+    /// Closing an inotify instance drops its events.
     pub fn close(io: *IO, fd: i32) void {
-        io.open_files[io.openFileIndex(fd)] = null;
+        const index = io.openFileIndex(fd);
+        if (io.open_files[index].?.is_inotify) {
+            // Linux keeps an instance while a ring read holds it.
+            // The fake does not.
+            // A done read whose completion is not taken is fine.
+            // A running file read can hold an old file of this number.
+            const pending = io.reads[io.completed_count..][0 .. io.running_count + io.queued_count];
+            for (pending[0..io.running_count]) |running| assert(!running.open_file.is_inotify);
+            for (pending[io.running_count..]) |queued| assert(queued.fd != fd);
+            assert(io.inotify != null);
+            io.inotify = null;
+        }
+        io.open_files[index] = null;
     }
 
     /// This reads a file once from offset 0, or returns `null` when it is gone or replaced.
@@ -399,7 +519,36 @@ pub const IO = struct {
     pub fn read(io: *IO, fd: i32, buffer: []u8) ?usize {
         assert(buffer.len > 0);
         // `openFileIndex` asserts that the number is open.
-        return io.copy(io.open_files[io.openFileIndex(fd)].?, buffer);
+        const open_file = io.open_files[io.openFileIndex(fd)].?;
+        // The program reads inotify events only through the ring.
+        assert(!open_file.is_inotify);
+        return io.copy(open_file, buffer);
+    }
+
+    /// This makes the one inotify instance on a row of the table.
+    /// It returns `null` when the row is missing.
+    /// Each submit reports new or replaced direct children in table order.
+    /// A child made and removed between submits gives no event.
+    /// The test changes the table between submits, one change per submit when order matters.
+    /// The watched row must stay, so the fake never gives `IN_IGNORED`.
+    /// It gives the lowest free number, as `open` does.
+    pub fn inotifyOpen(io: *IO, path: [:0]const u8) ?i32 {
+        assert(io.inotify == null);
+        const fd = io.open(path) orelse return null;
+        // The descriptor was just opened.
+        const open_file = &io.open_files[io.openFileIndex(fd)].?;
+        open_file.is_inotify = true;
+        io.inotify = .{
+            .row = open_file.row,
+            .events = undefined,
+            .event_count = 0,
+            .replace_counts_seen = undefined,
+        };
+        // A folder made before the watch gives no event.
+        for (io.files, io.inotify.?.replace_counts_seen[0..io.files.len]) |file, *seen| {
+            seen.* = if (file.contents == null) null else file.replace_count;
+        }
+        return fd;
     }
 
     /// This returns the number of a block device in the file table.
@@ -427,6 +576,26 @@ pub const IO = struct {
     /// This returns the fake clock in ms.
     pub fn clockMs(io: *IO) u64 {
         return io.clock_ms;
+    }
+
+    /// This queues the new or replaced rows in the watched folder, in table order.
+    fn submitInotifyEvents(io: *IO) void {
+        if (io.inotify == null) return;
+        const inotify = &io.inotify.?;
+        const folder = io.files[inotify.row];
+        // The watched folder keeps its row and its replace count.
+        assert(folder.contents != null);
+        assert(folder.replace_count == inotify.replace_counts_seen[inotify.row].?);
+        for (io.files, inotify.replace_counts_seen[0..io.files.len]) |file, *seen| {
+            const parent = std.fs.path.dirname(file.path) orelse continue;
+            if (!std.mem.eql(u8, parent, folder.path)) continue;
+            const seen_before = seen.*;
+            seen.* = if (file.contents == null) null else file.replace_count;
+            const replace_count = seen.* orelse continue;
+            // In these fixtures a changed replace count means the child was removed and made again.
+            if (seen_before == replace_count) continue;
+            inotify.insert(std.fs.path.basename(file.path));
+        }
     }
 
     /// This returns the index of a file number in `open_files`.
@@ -1084,6 +1253,9 @@ test "IO.close when a read is running" {
     io.queueRead(.{ .operation = .file_read }, fd, &buffer);
     io.submit();
     io.close(fd);
+    // An inotify instance can get the number, and its close leaves the file read alone.
+    try testing.expectEqual(fd, io.inotifyOpen("/proc/stat").?);
+    io.close(fd);
     io.submitAndWait(constants.tick_ms);
     io.submitAndWait(constants.tick_ms);
     try testing.expectEqual(1, io.take().?.result);
@@ -1127,6 +1299,181 @@ test "IO.read when the file changes" {
         var buffer: [8]u8 = undefined;
         try testing.expectEqual(case.size, io.read(fd, &buffer));
     }
+}
+
+/// This is the overflow event, a header with no name.
+const test_overflow = std.mem.toBytes(linux.inotify_event{
+    .wd = -1,
+    .mask = linux.IN.Q_OVERFLOW,
+    .cookie = 0,
+    .len = 0,
+});
+
+/// This returns the event of a folder made in the watched folder.
+fn testCreated(comptime name: []const u8) []const u8 {
+    comptime {
+        const name_size = std.mem.alignForward(usize, name.len + 1, 16);
+        const event: linux.inotify_event = .{
+            .wd = 1,
+            .mask = linux.IN.CREATE | linux.IN.ISDIR,
+            .cookie = 0,
+            .len = name_size,
+        };
+        const padding: [name_size - name.len]u8 = @splat(0);
+        const bytes = std.mem.toBytes(event) ++ name[0..name.len].* ++ padding;
+        return &bytes;
+    }
+}
+
+/// This checks that a completed inotify read gave exactly `events`.
+fn testExpectEvents(comptime events: []const u8, completion: Completion, buffer: []const u8) !void {
+    try testing.expectEqual(@as(i32, events.len), completion.result);
+    try testing.expectEqualSlices(u8, events, buffer[0..events.len]);
+}
+
+/// This queues an inotify read, submits it and takes its completion, if it is done.
+fn testInotifyRead(io: *IO, fd: i32, buffer: []u8) ?Completion {
+    io.queueRead(.{ .operation = .inotify_read }, fd, buffer);
+    io.submit();
+    return io.take();
+}
+
+test "IO.inotifyOpen" {
+    var files = [_]FakeFile{
+        .{ .path = "/proc/loadavg", .contents = "1" },
+        .{ .path = "/", .contents = "" },
+        .{ .path = "/a.service", .contents = null },
+        .{ .path = "/b.service", .contents = "" },
+        .{ .path = "/b.service/cpu.stat", .contents = null },
+    };
+    var io = IO.init(&files, .{ .seed = 1 });
+    try testing.expectEqual(null, io.inotifyOpen("/a.service"));
+    try testing.expectEqual(null, io.inotifyOpen("/other"));
+    const fd = io.inotifyOpen("/").?;
+
+    var buffer: [64]u8 = undefined;
+    io.queueRead(.{ .operation = .inotify_read }, fd, &buffer);
+    const start_ms = io.clockMs();
+    io.submitAndWait(constants.tick_ms);
+    try testing.expectEqual(start_ms + constants.tick_ms, io.clockMs());
+    try testing.expectEqual(null, io.take());
+    files[4].contents = "";
+    io.submit();
+    try testing.expectEqual(null, io.take());
+    files[4].contents = null;
+    files[3].contents = null;
+    io.submit();
+    try testing.expectEqual(null, io.take());
+    const loadavg_fd = io.open("/proc/loadavg").?;
+    var loadavg_buffer: [8]u8 = undefined;
+    io.queueRead(.{ .operation = .file_read }, loadavg_fd, &loadavg_buffer);
+    io.submit();
+    try testing.expectEqual(1, io.take().?.result);
+    try testing.expect(io.taken_copied != null);
+    files[2].contents = "";
+    io.submitAndWait(constants.tick_ms);
+    try testing.expectEqual(start_ms + constants.tick_ms, io.clockMs());
+    try testExpectEvents(comptime testCreated("a.service"), io.take().?, &buffer);
+    try testing.expectEqual(null, io.taken_copied);
+    io.close(loadavg_fd);
+    io.close(fd);
+    io.deinit();
+}
+
+test "IO.inotifyOpen when a folder is made again" {
+    var files = [_]FakeFile{
+        .{ .path = "/slice", .contents = "" },
+        .{ .path = "/slice/abcdefghijklmno", .contents = "" },
+        .{ .path = "/slice/abcdefghijklmnop", .contents = null },
+        .{ .path = "/slicex", .contents = "" },
+        .{ .path = "/slicex/a", .contents = null },
+    };
+    var io = IO.init(&files, .{ .seed = 1 });
+    defer io.deinit();
+    const fd = io.inotifyOpen("/slice").?;
+    defer io.close(fd);
+    const first = comptime testCreated("abcdefghijklmno");
+    const second = comptime testCreated("abcdefghijklmnop");
+    comptime assert(first.len == 32);
+    comptime assert(second.len == 48);
+    var buffer: [32 + 48]u8 = undefined;
+
+    // An event equal to the last one merges with it.
+    files[1].replace_count += 1;
+    io.submit();
+    files[1].replace_count += 1;
+    io.submit();
+    files[2].contents = "";
+    files[4].contents = "";
+    io.submit();
+    files[1].replace_count += 1;
+    // The queued event keeps the old name.
+    files[2].path = "/slice/qrstuvwxyzabcdef";
+    const too_small = testInotifyRead(&io, fd, buffer[0..31]).?;
+    try testing.expectEqual(-@as(i32, @backingInt(linux.E.INVAL)), too_small.result);
+    try testExpectEvents(first, testInotifyRead(&io, fd, buffer[0..32]).?, &buffer);
+    try testExpectEvents(second, testInotifyRead(&io, fd, buffer[0 .. 48 + 32 - 1]).?, &buffer);
+    files[2].replace_count += 1;
+    const third = comptime testCreated("qrstuvwxyzabcdef");
+    try testExpectEvents(first ++ third, testInotifyRead(&io, fd, &buffer).?, &buffer);
+}
+
+test "IO.inotifyOpen when the queue overflows" {
+    var files = [_]FakeFile{
+        .{ .path = "/slice", .contents = "" },
+        .{ .path = "/slice/0", .contents = null },
+        .{ .path = "/slice/1", .contents = null },
+        .{ .path = "/slice/2", .contents = null },
+        .{ .path = "/slice/3", .contents = null },
+    };
+    var io = IO.init(&files, .{ .seed = 1 });
+    defer io.deinit();
+    const fd = io.inotifyOpen("/slice").?;
+    defer io.close(fd);
+    const events_four = comptime testCreated("0") ++ testCreated("1") ++ testCreated("2") ++
+        testCreated("3");
+    var buffer: [5 * 32]u8 = undefined;
+
+    // Linux checks the limit before merging equal events (`fs/notify/notification.c`).
+    for (files[1..]) |*file| file.contents = "";
+    io.submit();
+    files[4].replace_count += 1;
+    const events_overflow = events_four ++ test_overflow;
+    try testExpectEvents(events_overflow, testInotifyRead(&io, fd, &buffer).?, &buffer);
+
+    // The unread overflow event still counts toward the limit.
+    for (files[1..]) |*file| file.replace_count += 1;
+    io.submit();
+    files[4].replace_count += 1;
+    io.submit();
+    const events_two = comptime testCreated("0") ++ testCreated("1");
+    try testExpectEvents(events_two, testInotifyRead(&io, fd, buffer[0..64]).?, &buffer);
+    files[1].replace_count += 1;
+    io.submit();
+    files[2].replace_count += 1;
+    const events_after = comptime testCreated("2") ++ testCreated("3") ++ test_overflow ++
+        testCreated("0");
+    try testExpectEvents(events_after, testInotifyRead(&io, fd, &buffer).?, &buffer);
+}
+
+test "IO.inotifyOpen when the instance is closed" {
+    var files = [_]FakeFile{
+        .{ .path = "/slice", .contents = "" },
+        .{ .path = "/slice/a", .contents = null },
+    };
+    var io = IO.init(&files, .{ .seed = 1 });
+    defer io.deinit();
+    var buffer: [32]u8 = undefined;
+    const fd = io.inotifyOpen("/slice").?;
+    io.queueRead(.{ .operation = .inotify_read }, fd, &buffer);
+    files[1].contents = "";
+    io.submit();
+    files[1].replace_count += 1;
+    io.submit();
+    try testing.expectEqual(1, io.inotify.?.event_count);
+    io.close(fd);
+    try testing.expect(io.inotify == null);
+    try testExpectEvents(comptime testCreated("a"), io.take().?, &buffer);
 }
 
 test "IO.deviceNumber" {

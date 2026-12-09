@@ -237,6 +237,35 @@ pub const IO = struct {
         return result;
     }
 
+    /// This watches `path` for `IN_CREATE`, or returns `null` on failure.
+    /// With `IN_NONBLOCK`, a ring read of an empty queue waits by `poll` (`io_uring/poll.c`).
+    /// A read gives whole events only (`inotify_read` in `fs/notify/inotify/inotify_user.c`).
+    pub fn inotifyOpen(io: *IO, path: [:0]const u8) ?i32 {
+        assert(path.len > 0);
+        const result = linux.inotify_init1(linux.IN.NONBLOCK | linux.IN.CLOEXEC);
+        switch (linux.errno(result)) {
+            .SUCCESS => {},
+            // Both flags are valid (`fs/notify/inotify/inotify_user.c`).
+            .INVAL => unreachable,
+            else => return null,
+        }
+        // A file descriptor is below 2^31.
+        const fd: i32 = @intCast(result);
+        const watch_result = linux.inotify_add_watch(fd, path, linux.IN.CREATE);
+        switch (linux.errno(watch_result)) {
+            .SUCCESS => return fd,
+            // The path pointer is valid.
+            // The instance is open.
+            .FAULT, .BADF => unreachable,
+            // Watch setup can fail the security check
+            // (`inotify_find_inode` in `fs/notify/inotify/inotify_user.c`).
+            else => {
+                io.close(fd);
+                return null;
+            },
+        }
+    }
+
     /// This returns the number of a block device, or `null` when the path is not one.
     /// It follows a symbolic link (`vfs_statx` in `fs/stat.c`).
     /// It needs no access to the device itself (`vfs_getattr` in `fs/stat.c`).
@@ -318,6 +347,15 @@ fn expectNoWorker(io: *IO) !void {
     const size = io.read(fd, &buffer).?;
     try testing.expect(size < buffer.len);
     try testing.expect(std.mem.find(u8, buffer[0..size], "\nThreads:\t1\n") != null);
+}
+
+/// This waits up to ten ticks for a late completion.
+fn testTake(io: *IO) !Completion {
+    for (0..10) |_| {
+        io.submitAndWait(constants.tick_ms);
+        if (io.take()) |completion| return completion;
+    }
+    return error.TestUnexpectedResult;
 }
 
 /// This makes a pipe whose read end does not block.
@@ -556,6 +594,76 @@ test "IO.read when the buffer is full" {
     var buffer: [1]u8 = undefined;
     try testing.expectEqual(1, io.read(fd, &buffer).?);
     try testing.expect(std.ascii.isDigit(buffer[0]));
+}
+
+test "IO.inotifyOpen" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    var folder_buffer: [64]u8 = undefined;
+    const format = "/tmp/montop-test-folder-{d}";
+    const folder = try std.mem.printSentinel(&folder_buffer, format, .{linux.getpid()}, 0);
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.mkdir(folder, 0o700)));
+    defer _ = linux.rmdir(folder);
+    var child_buffer: [96]u8 = undefined;
+    const child = try std.mem.printSentinel(&child_buffer, "{s}/unit.service", .{folder}, 0);
+    defer _ = linux.rmdir(child);
+    const fd = io.inotifyOpen(folder).?;
+    defer io.close(fd);
+
+    // A buffer 1 byte short of the event gets `EINVAL` (`fs/notify/inotify/inotify_user.c`).
+    const header_size = @sizeOf(linux.inotify_event);
+    var buffer: [4096]u8 = undefined;
+    io.queueRead(.{ .operation = .inotify_read }, fd, buffer[0 .. header_size + 15]);
+    io.submit();
+    try testing.expectEqual(0, io.queued_count);
+    try testing.expectEqual(1, io.in_flight_count);
+    try testing.expectEqual(null, io.take());
+    try expectNoWorker(&io);
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.mkdir(child, 0o700)));
+    const too_small = try testTake(&io);
+    try testing.expectEqual(.inotify_read, too_small.user_data.operation);
+    try testing.expectEqual(-@as(i32, @backingInt(linux.E.INVAL)), too_small.result);
+
+    io.queueRead(.{ .operation = .inotify_read }, fd, buffer[0 .. header_size + 16]);
+    const created = try testTake(&io);
+    try expectNoWorker(&io);
+    // The name `unit.service` and its zero are padded to 16 bytes.
+    try testing.expectEqual(header_size + 16, created.result);
+    const event = std.mem.bytesToValue(linux.inotify_event, buffer[0..header_size]);
+    // Watch 1 is the first (`inotify_add_to_idr` in `fs/notify/inotify/inotify_user.c`).
+    try testing.expectEqual(1, event.wd);
+    try testing.expectEqual(linux.IN.CREATE | linux.IN.ISDIR, event.mask);
+    try testing.expectEqual(16, event.len);
+    const name = std.mem.sliceTo(buffer[header_size..][0..16], 0);
+    try testing.expectEqualStrings("unit.service", name);
+
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.rmdir(child)));
+    io.queueRead(.{ .operation = .inotify_read }, fd, &buffer);
+    io.submit();
+    try testing.expectEqual(null, io.take());
+    // Removing the watched folder gives `IN_IGNORED` (`fs/notify/inotify/inotify_fsnotify.c`).
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.rmdir(folder)));
+    const ignored = try testTake(&io);
+    try expectNoWorker(&io);
+    try testing.expectEqual(header_size, ignored.result);
+    const event_ignored = std.mem.bytesToValue(linux.inotify_event, buffer[0..header_size]);
+    try testing.expectEqual(linux.IN.IGNORED, event_ignored.mask);
+    try testing.expectEqual(0, event_ignored.len);
+    try testing.expectEqual(0, io.in_flight_count);
+}
+
+test "IO.inotifyOpen when the folder is missing" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    // A leaked instance would take the probe's descriptor (`fs/file.c`).
+    const fd_probe = io.open("/proc/loadavg").?;
+    io.close(fd_probe);
+    try testing.expectEqual(null, io.inotifyOpen("/proc/montop-missing"));
+    const fd = io.open("/proc/loadavg").?;
+    defer io.close(fd);
+    try testing.expectEqual(fd_probe, fd);
 }
 
 test "IO.deviceNumber" {

@@ -7,6 +7,7 @@ const std = @import("std");
 /// It tells which part of the program gets the completion.
 pub const Operation = enum(u8) {
     file_read,
+    inotify_read,
 };
 
 /// This is the `user_data` of an operation.
