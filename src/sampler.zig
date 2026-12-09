@@ -1,9 +1,11 @@
 //! This reads the machine's files every tick and makes a `Sample` from them.
 //! At startup it also reads the CPU model.
 //! At startup it also finds the CPU temperature file.
+//! At startup it also reads each online CPU's frequency placeholders and opens its frequency file.
 
 const std = @import("std");
 const assert = std.debug.assert;
+const constants = @import("constants.zig");
 const cpu = @import("cpu.zig");
 const stdx = @import("stdx.zig");
 const Sample = @import("history.zig").Sample;
@@ -96,6 +98,25 @@ comptime {
     assert(path.len >= sysfs_path_size_max / 2);
 }
 
+/// This is the most bytes of a cpufreq file that one read copies.
+/// It is the smallest power of two that holds the widest number line.
+const cpu_frequency_size_max = 16;
+
+comptime {
+    // Linux writes a frequency with `%u` (`drivers/cpufreq/cpufreq.c`).
+    const line = std.fmt.comptimePrint("{d}\n", .{std.math.maxInt(u32)});
+    assert(line.len <= cpu_frequency_size_max);
+    // This shows that no smaller power of two holds the bound.
+    assert(line.len > cpu_frequency_size_max / 2);
+}
+
+/// This is the only cpufreq driver whose idle readings are known (`cpu.FrequencyPlaceholders`).
+/// Linux writes the name with `%s\n` (`drivers/cpufreq/cpufreq.c`).
+const cpu_frequency_driver = "amd-pstate-epp\n";
+
+/// This uses `cpuN/cpufreq`, which keeps each reading paired with CPU N's busy time.
+const cpufreq_path_format = "/sys/devices/system/cpu/cpu{d}/cpufreq/{s}";
+
 /// These are the CPUID leaves of the brand, 16 bytes each (`arch/x86/kernel/cpu/common.c`).
 const brand_leaves = [_]u32{ 0x80000002, 0x80000003, 0x80000004 };
 
@@ -112,16 +133,32 @@ const file_index_loadavg = 1;
 /// This is the slot of the CPU temperature in `Sampler.files`.
 const file_index_cpu_temperature = 2;
 
-/// This is the number of files read every tick.
-const file_count_max = 3;
+/// This is the slot of CPU 0's `scaling_cur_freq` in `Sampler.files`.
+/// CPU n has the slot `file_index_cpu_frequency + n`.
+const file_index_cpu_frequency = 3;
 
-/// These are each CPU's frequency placeholders.
-/// Each is `null`, as the sampler does not read the CPU frequency.
-const frequency_placeholders: [cpu.cpu_count_max]?cpu.FrequencyPlaceholders = @splat(null);
+/// This is the most files a tick can read.
+const file_count_max = file_index_cpu_frequency + cpu.cpu_count_max;
 
 comptime {
     // A slot is a `u16` in `UserData`.
     assert(file_count_max <= std.math.maxInt(u16));
+    // A tick queues at most one read per file.
+    assert(file_count_max <= constants.submission_entry_count);
+}
+
+fn cpufreqPath(
+    path_buffer: *[sysfs_path_size_max]u8,
+    cpu_number: usize,
+    comptime name: []const u8,
+) [:0]const u8 {
+    assert(cpu_number < cpu.cpu_count_max);
+    comptime assert(
+        std.fmt.count(cpufreq_path_format, .{ cpu.cpu_count_max - 1, name }) < sysfs_path_size_max,
+    );
+    // The asserts above show that the path and its zero fit.
+    return std.mem.printSentinel(path_buffer, cpufreq_path_format, .{ cpu_number, name }, 0) catch
+        unreachable;
 }
 
 /// This makes the sampler for one IO, like `io_linux.IO` or `io_simulated.IO`.
@@ -197,26 +234,31 @@ pub fn SamplerType(comptime IO: type) type {
         proc_stat_buffer: [proc_stat_size_max]u8,
         loadavg_buffer: [loadavg_size_max]u8,
         cpu_temperature_buffer: [cpu_temperature_size_max]u8,
+        cpu_frequency_buffers: [cpu.cpu_count_max][cpu_frequency_size_max]u8,
         /// This points into `cpu_model_buffer`.
         cpu_model: ?[]const u8,
         cpu_model_buffer: [cpu.brand_size_max]u8,
+        frequency_placeholders: [cpu.cpu_count_max]?cpu.FrequencyPlaceholders,
         /// This counts the samples taken.
         /// It is the `generation` of this tick's reads, and it wraps.
         tick: u32,
 
         comptime {
-            assert(@sizeOf(Sampler) == 33096);
+            assert(@sizeOf(Sampler) == 40776);
         }
 
         /// This fills the sampler in place, as each file's buffer and the CPU model point into it.
+        /// Each sample also points at the sampler's frequency placeholders.
         pub fn init(sampler: *Sampler, io: *IO) void {
             sampler.* = .{
                 .files = undefined,
                 .proc_stat_buffer = undefined,
                 .loadavg_buffer = undefined,
                 .cpu_temperature_buffer = undefined,
+                .cpu_frequency_buffers = undefined,
                 .cpu_model = undefined,
                 .cpu_model_buffer = undefined,
+                .frequency_placeholders = @splat(null),
                 .tick = 0,
             };
             sampler.cpu_model = readCpuModel(io, &sampler.cpu_model_buffer);
@@ -232,9 +274,16 @@ pub fn SamplerType(comptime IO: type) type {
                 .state = .closed,
                 .buffer = &sampler.cpu_temperature_buffer,
             };
+            for (
+                sampler.files[file_index_cpu_frequency..],
+                &sampler.cpu_frequency_buffers,
+            ) |*file, *buffer| {
+                file.* = .{ .state = .closed, .buffer = buffer };
+            }
             sampler.files[file_index_proc_stat].open(io, "/proc/stat");
             sampler.files[file_index_loadavg].open(io, "/proc/loadavg");
             openCpuTemperature(io, &sampler.files[file_index_cpu_temperature]);
+            sampler.openCpuFrequencies(io);
         }
 
         /// This reads the CPU model from the CPUID brand.
@@ -289,6 +338,60 @@ pub fn SamplerType(comptime IO: type) type {
             }
         }
 
+        /// This reads each online CPU's placeholders and opens its `scaling_cur_freq`.
+        /// Every CPU stays `null` for the run unless the driver is `amd-pstate-epp`.
+        /// A CPU that is offline at startup stays `null` for the run.
+        fn openCpuFrequencies(sampler: *Sampler, io: *IO) void {
+            var path_buffer: [sysfs_path_size_max]u8 = undefined;
+            // A longer name has another byte where this one has its newline.
+            var driver_buffer: [cpu_frequency_driver.len]u8 = undefined;
+            // CPU 0 stays online on the supported hosts (`arch_cpu_is_hotpluggable`).
+            // So the sampler reads the driver name there.
+            const driver_path = cpufreqPath(&path_buffer, 0, "scaling_driver");
+            const driver = readFile(io, driver_path, &driver_buffer) orelse return;
+            if (!std.mem.eql(u8, driver, cpu_frequency_driver)) return;
+            // No queued read uses the buffer of `/proc/stat` during startup.
+            assert(sampler.files[file_index_proc_stat].state != .reading);
+            const proc_stat_text =
+                readFile(io, "/proc/stat", &sampler.proc_stat_buffer) orelse return;
+            const proc_stat = cpu.parseProcStat(proc_stat_text) orelse return;
+            for (
+                proc_stat.cpu_time_ticks_busy,
+                &sampler.frequency_placeholders,
+                sampler.files[file_index_cpu_frequency..],
+                0..,
+            ) |time_ticks_busy, *placeholders, *file, cpu_number| {
+                assert(file.state == .closed);
+                // Only an online CPU has a `cpuN` line (`show_stat` in `fs/proc/stat.c`).
+                if (time_ticks_busy == null) continue;
+                const scaling_min_freq =
+                    readMinFrequency(io, cpu_number, "scaling_min_freq") orelse continue;
+                const cpuinfo_min_freq =
+                    readMinFrequency(io, cpu_number, "cpuinfo_min_freq") orelse continue;
+                placeholders.* = .{
+                    .scaling_min_freq = scaling_min_freq,
+                    .cpuinfo_min_freq = cpuinfo_min_freq,
+                };
+                file.open(io, cpufreqPath(&path_buffer, cpu_number, "scaling_cur_freq"));
+            }
+        }
+
+        /// This reads one minimum frequency of a CPU in kHz, or returns `null` when it cannot.
+        fn readMinFrequency(io: *IO, cpu_number: usize, comptime name: []const u8) ?u32 {
+            var path_buffer: [sysfs_path_size_max]u8 = undefined;
+            var buffer: [cpu_frequency_size_max]u8 = undefined;
+            const path = cpufreqPath(&path_buffer, cpu_number, name);
+            return cpu.parseFrequency(readFile(io, path, &buffer) orelse return null);
+        }
+
+        /// This reads a file once at startup, or returns `null` when it cannot.
+        fn readFile(io: *IO, path: [:0]const u8, buffer: []u8) ?[]const u8 {
+            const fd = io.open(path) orelse return null;
+            defer io.close(fd);
+            const size = io.read(fd, buffer) orelse return null;
+            return buffer[0..size];
+        }
+
         /// This closes every open file.
         /// The caller must take every completion first.
         /// A pending read can still write its buffer.
@@ -337,14 +440,21 @@ pub fn SamplerType(comptime IO: type) type {
             const proc_stat_text = sampler.files[file_index_proc_stat].takeText();
             const loadavg_text = sampler.files[file_index_loadavg].takeText();
             const cpu_temperature_text = sampler.files[file_index_cpu_temperature].takeText();
+            var cpu_frequencies_khz: [cpu.cpu_count_max]?u32 = undefined;
+            for (
+                &cpu_frequencies_khz,
+                sampler.files[file_index_cpu_frequency..],
+            ) |*frequency_khz, *file| {
+                frequency_khz.* = if (file.takeText()) |text| cpu.parseFrequency(text) else null;
+            }
             sampler.tick +%= 1;
             return .{
                 .time_ms = time_ms,
                 .cpu_model = sampler.cpu_model,
-                .frequency_placeholders = &frequency_placeholders,
+                .frequency_placeholders = &sampler.frequency_placeholders,
                 .proc_stat = if (proc_stat_text) |text| cpu.parseProcStat(text) else null,
                 .thread_count = if (loadavg_text) |text| cpu.parseThreadCount(text) else null,
-                .cpu_frequencies_khz = @splat(null),
+                .cpu_frequencies_khz = cpu_frequencies_khz,
                 .cpu_temperature_millicelsius = if (cpu_temperature_text) |text|
                     cpu.parseTemperature(text)
                 else

@@ -71,7 +71,13 @@ test "Sampler.sample" {
         .{ .path = "/proc/stat", .contents = proc_stat_text },
         .{ .path = "/proc/loadavg", .contents = "6.19 6.26 6.26 7/453 281372\n" },
         testCpuTemperature(.{ .hwmon = 2, .contents = "45125\n" }),
-    };
+        cpufreq_driver_file,
+    } ++ testCpufreqFiles(.{
+        .cpu = 0,
+        .scaling_min_freq = "1400000\n",
+        .cpuinfo_min_freq = "600000\n",
+        .scaling_cur_freq = "2191312\n",
+    });
     var io = IO.init(&files, .{ .seed = 1 });
     defer io.deinit();
     // This is family 1Ah, like a Ryzen 9 9955HX.
@@ -86,15 +92,32 @@ test "Sampler.sample" {
     try testing.expectEqual(proc_stat, first.proc_stat);
     try testing.expectEqual(453, first.thread_count);
     try testing.expectEqual(45125, first.cpu_temperature_millicelsius);
-    for (first.frequency_placeholders) |placeholders| try testing.expectEqual(null, placeholders);
-    // The next tick reads each file again.
+    try testing.expectEqual(
+        cpu.FrequencyPlaceholders{ .scaling_min_freq = 1400000, .cpuinfo_min_freq = 600000 },
+        first.frequency_placeholders[0],
+    );
+    for (first.frequency_placeholders[1..]) |placeholders| {
+        try testing.expectEqual(null, placeholders);
+    }
+    try testing.expectEqual(2191312, first.cpu_frequencies_khz[0]);
+    for (first.cpu_frequencies_khz[1..]) |frequency_khz| {
+        try testing.expectEqual(null, frequency_khz);
+    }
     files[0].contents = proc_stat_text_later;
     files[1].contents = "6.20 6.26 6.26 3/455 281380\n";
     files[2].contents = "46250\n";
+    // The sampler reads the minimums only at startup.
+    files[4].contents = "1500000\n";
+    files[6].contents = "4500000\n";
     const second = tick(&io, &sampler);
     try testing.expectEqual(proc_stat_later, second.proc_stat);
     try testing.expectEqual(455, second.thread_count);
     try testing.expectEqual(46250, second.cpu_temperature_millicelsius);
+    try testing.expectEqual(4500000, second.cpu_frequencies_khz[0]);
+    try testing.expectEqual(
+        cpu.FrequencyPlaceholders{ .scaling_min_freq = 1400000, .cpuinfo_min_freq = 600000 },
+        second.frequency_placeholders[0],
+    );
 }
 
 test "Sampler.sample when no read comes between two samples" {
@@ -380,15 +403,180 @@ test "Sampler.init when the k10temp files vary" {
     }
 }
 
-test "Sampler.init when the file is missing" {
-    var files = [_]FakeFile{.{ .path = "/proc/stat", .contents = null }};
+/// This is the cpufreq driver file of a machine with `amd-pstate-epp`.
+const cpufreq_driver_file: FakeFile = .{
+    .path = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver",
+    .contents = "amd-pstate-epp\n",
+};
+
+/// This makes the minimum and current frequency files of one CPU.
+/// A `null` file is missing.
+fn testCpufreqFiles(comptime options: struct {
+    cpu: u32,
+    scaling_min_freq: ?[]const u8,
+    cpuinfo_min_freq: ?[]const u8,
+    scaling_cur_freq: ?[]const u8,
+}) [3]FakeFile {
+    const folder = std.fmt.comptimePrint("/sys/devices/system/cpu/cpu{d}/cpufreq/", .{options.cpu});
+    return .{
+        .{ .path = folder ++ "scaling_min_freq", .contents = options.scaling_min_freq },
+        .{ .path = folder ++ "cpuinfo_min_freq", .contents = options.cpuinfo_min_freq },
+        .{ .path = folder ++ "scaling_cur_freq", .contents = options.scaling_cur_freq },
+    };
+}
+
+/// These are a node's placeholders on Linux 6.12, the same for every CPU.
+const placeholders_node: cpu.FrequencyPlaceholders = .{
+    .scaling_min_freq = 600000,
+    .cpuinfo_min_freq = 600000,
+};
+
+/// These are the cpufreq files of a node's CPU 0 on Linux 6.12.
+const cpufreq_files_cpu_0 = testCpufreqFiles(.{
+    .cpu = 0,
+    .scaling_min_freq = "600000\n",
+    .cpuinfo_min_freq = "600000\n",
+    .scaling_cur_freq = "2191312\n",
+});
+
+test "Sampler.init when the cpufreq driver varies" {
+    var files = [_]FakeFile{
+        .{ .path = "/proc/stat", .contents = proc_stat_text },
+        cpufreq_driver_file,
+    } ++ cpufreq_files_cpu_0;
+    const cases = [_]struct { driver: ?[]const u8, frequency_khz: ?u32 }{
+        .{ .driver = "amd-pstate-epp\n", .frequency_khz = 2191312 },
+        // This name starts like the right one.
+        .{ .driver = "amd-pstate\n", .frequency_khz = null },
+        .{ .driver = "acpi-cpufreq\n", .frequency_khz = null },
+        .{ .driver = null, .frequency_khz = null },
+    };
+    for (cases) |case| {
+        files[1].contents = case.driver;
+        var io = IO.init(&files, .{ .seed = 1 });
+        defer io.deinit();
+        var sampler: Sampler = undefined;
+        sampler.init(&io);
+        defer sampler.deinit(&io);
+
+        const sample = tick(&io, &sampler);
+        try testing.expectEqual(case.frequency_khz, sample.cpu_frequencies_khz[0]);
+        const placeholders: ?cpu.FrequencyPlaceholders =
+            if (case.frequency_khz == null) null else placeholders_node;
+        try testing.expectEqual(placeholders, sample.frequency_placeholders[0]);
+    }
+}
+
+test "Sampler.init when CPUs are offline" {
+    // CPU 1 and CPUs 5 to 126 are offline.
+    const text =
+        \\cpu  1 2 3 4 5 6 7 8 9 10
+        \\cpu0 1 2 3 4 5 6 7 8 9 10
+        \\cpu2 1 2 3 4 5 6 7 8 9 10
+        \\cpu3 1 2 3 4 5 6 7 8 9 10
+        \\cpu4 1 2 3 4 5 6 7 8 9 10
+        \\cpu127 1 2 3 4 5 6 7 8 9 10
+        \\intr 0
+        \\
+    ;
+    // Each CPU has its own values, so a read of the wrong CPU shows.
+    const files = [_]FakeFile{
+        .{ .path = "/proc/stat", .contents = text },
+        cpufreq_driver_file,
+    } ++ testCpufreqFiles(.{
+        .cpu = 0,
+        .scaling_min_freq = "1400000\n",
+        .cpuinfo_min_freq = "600000\n",
+        .scaling_cur_freq = "2191312\n",
+    }) ++ testCpufreqFiles(.{
+        .cpu = 1,
+        .scaling_min_freq = "1410000\n",
+        .cpuinfo_min_freq = "610000\n",
+        .scaling_cur_freq = "3100000\n",
+    }) ++ testCpufreqFiles(.{
+        .cpu = 2,
+        .scaling_min_freq = "1420000\n",
+        .cpuinfo_min_freq = "620000\n",
+        .scaling_cur_freq = "3200000\n",
+    }) ++ testCpufreqFiles(.{
+        .cpu = 3,
+        // This file gives no value, as when the CPU goes offline after the `/proc/stat` read.
+        .scaling_min_freq = null,
+        .cpuinfo_min_freq = "630000\n",
+        .scaling_cur_freq = "3300000\n",
+    }) ++ testCpufreqFiles(.{
+        .cpu = 4,
+        // This file gives no value, as when the CPU goes offline between the two reads.
+        .scaling_min_freq = "1440000\n",
+        .cpuinfo_min_freq = null,
+        .scaling_cur_freq = "3400000\n",
+    }) ++ testCpufreqFiles(.{
+        .cpu = 127,
+        .scaling_min_freq = "1470000\n",
+        .cpuinfo_min_freq = "670000\n",
+        .scaling_cur_freq = "5100000\n",
+    });
     var io = IO.init(&files, .{ .seed = 1 });
     defer io.deinit();
     var sampler: Sampler = undefined;
     sampler.init(&io);
     defer sampler.deinit(&io);
 
-    try testing.expectEqual(null, tick(&io, &sampler).proc_stat);
+    var placeholders: [cpu.cpu_count_max]?cpu.FrequencyPlaceholders = @splat(null);
+    placeholders[0] = .{ .scaling_min_freq = 1400000, .cpuinfo_min_freq = 600000 };
+    placeholders[2] = .{ .scaling_min_freq = 1420000, .cpuinfo_min_freq = 620000 };
+    placeholders[127] = .{ .scaling_min_freq = 1470000, .cpuinfo_min_freq = 670000 };
+    var frequencies_khz: [cpu.cpu_count_max]?u32 = @splat(null);
+    frequencies_khz[0] = 2191312;
+    frequencies_khz[2] = 3200000;
+    frequencies_khz[127] = 5100000;
+    const sample = tick(&io, &sampler);
+    try testing.expectEqual(placeholders, sample.frequency_placeholders.*);
+    try testing.expectEqual(frequencies_khz, sample.cpu_frequencies_khz);
+}
+
+test "Sampler.init when a CPU number is past the limit" {
+    comptime assert(cpu.cpu_count_max == 128);
+    // The `cpu127` case of "Sampler.init when CPUs are offline" is the other side.
+    const text =
+        \\cpu  1 2 3 4 5 6 7 8 9 10
+        \\cpu0 1 2 3 4 5 6 7 8 9 10
+        \\cpu128 1 2 3 4 5 6 7 8 9 10
+        \\intr 0
+        \\
+    ;
+    const files = [_]FakeFile{
+        .{ .path = "/proc/stat", .contents = text },
+        cpufreq_driver_file,
+    } ++ cpufreq_files_cpu_0;
+    var io = IO.init(&files, .{ .seed = 1 });
+    defer io.deinit();
+    var sampler: Sampler = undefined;
+    sampler.init(&io);
+    defer sampler.deinit(&io);
+
+    // The sampler cannot tell which CPUs are online.
+    const sample = tick(&io, &sampler);
+    try testing.expectEqual(null, sample.frequency_placeholders[0]);
+    try testing.expectEqual(null, sample.cpu_frequencies_khz[0]);
+}
+
+test "Sampler.init when the file is missing" {
+    var files = [_]FakeFile{
+        .{ .path = "/proc/stat", .contents = null },
+        cpufreq_driver_file,
+    } ++ cpufreq_files_cpu_0;
+    var io = IO.init(&files, .{ .seed = 1 });
+    defer io.deinit();
+    var sampler: Sampler = undefined;
+    sampler.init(&io);
+    defer sampler.deinit(&io);
+
+    const first = tick(&io, &sampler);
+    try testing.expectEqual(null, first.proc_stat);
+    // Without `/proc/stat` the sampler knows no online CPU.
+    try testing.expectEqual(null, first.frequency_placeholders[0]);
+    try testing.expectEqual(null, first.cpu_frequencies_khz[0]);
     // The sampler opens files only at startup.
     files[0].contents = proc_stat_text;
     try testing.expectEqual(null, tick(&io, &sampler).proc_stat);
@@ -427,6 +615,30 @@ test "Sampler.init when the temperature file is missing" {
     // The sampler opens files only at startup.
     files[0].contents = "45125\n";
     try testing.expectEqual(null, tick(&io, &sampler).cpu_temperature_millicelsius);
+}
+
+test "Sampler.init when the frequency file is missing" {
+    var files = [_]FakeFile{
+        .{ .path = "/proc/stat", .contents = proc_stat_text },
+        cpufreq_driver_file,
+    } ++ testCpufreqFiles(.{
+        .cpu = 0,
+        .scaling_min_freq = "600000\n",
+        .cpuinfo_min_freq = "600000\n",
+        .scaling_cur_freq = null,
+    });
+    var io = IO.init(&files, .{ .seed = 1 });
+    defer io.deinit();
+    var sampler: Sampler = undefined;
+    sampler.init(&io);
+    defer sampler.deinit(&io);
+
+    const first = tick(&io, &sampler);
+    try testing.expectEqual(placeholders_node, first.frequency_placeholders[0]);
+    try testing.expectEqual(null, first.cpu_frequencies_khz[0]);
+    // The sampler opens files only at startup.
+    files[4].contents = "2191312\n";
+    try testing.expectEqual(null, tick(&io, &sampler).cpu_frequencies_khz[0]);
 }
 
 test "Sampler.queue when a read is still running" {

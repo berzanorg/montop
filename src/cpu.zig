@@ -123,6 +123,12 @@ pub fn parseTemperature(text: []const u8) ?u32 {
     return std.math.cast(u32, temperature);
 }
 
+/// This returns a cpufreq frequency in kHz, like 2191312 in `2191312\n`.
+/// The kernel writes it with `%u` (`drivers/cpufreq/cpufreq.c`).
+pub fn parseFrequency(text: []const u8) ?u32 {
+    return std.math.cast(u32, stdx.parseDecimalLine(text) orelse return null);
+}
+
 /// This shortens the CPUID brand, like `AMD Ryzen 9 9955HX 16-Core Processor` to `Ryzen 9 9955HX`.
 /// The result points into `model_buffer`.
 /// It is `null` when a byte is not printable or no word is left.
@@ -545,6 +551,20 @@ test "parseTemperature" {
 
     for ([_][]const u8{ "0\n", "4294967296\n", "-1000\n", "45125" }) |text| {
         try std.testing.expectEqual(null, parseTemperature(text));
+    }
+}
+
+test "parseFrequency" {
+    const cases = [_]struct { text: []const u8, frequency_khz: u32 }{
+        .{ .text = "2191312\n", .frequency_khz = 2191312 },
+        .{ .text = "4294967295\n", .frequency_khz = 4294967295 },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.frequency_khz, parseFrequency(case.text));
+    }
+
+    for ([_][]const u8{ "4294967296\n", "2191312" }) |text| {
+        try std.testing.expectEqual(null, parseFrequency(text));
     }
 }
 
