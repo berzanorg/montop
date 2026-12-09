@@ -3,13 +3,16 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const cpu = @import("cpu.zig");
+const triedb = @import("triedb.zig");
 const io_simulated = @import("io_simulated.zig");
 const IO = io_simulated.IO;
 const FakeFile = io_simulated.FakeFile;
 const FakeCpuidLeaf = io_simulated.FakeCpuidLeaf;
+const DeviceNumber = @import("io.zig").DeviceNumber;
 const proc_stat_size_max = @import("sampler.zig").proc_stat_size_max;
 const loadavg_size_max = @import("sampler.zig").loadavg_size_max;
 const meminfo_size_max = @import("sampler.zig").meminfo_size_max;
+const disk_stat_size_max = @import("sampler.zig").disk_stat_size_max;
 const hwmon_count_max = @import("sampler.zig").hwmon_count_max;
 const Sampler = @import("sampler.zig").SamplerType(IO);
 const Simulator = @import("simulator.zig").Simulator;
@@ -206,6 +209,23 @@ const meminfo_text = testMeminfoText(261896);
 const free_hugepages_2mib_path = "/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages";
 const free_hugepages_1gib_path = "/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages";
 
+/// This is the node of the Triedb disk.
+/// Its contents only show that it exists.
+const triedb_device_file: FakeFile = .{
+    .path = "/dev/triedb",
+    .contents = "",
+    .device_number = .{ .major = 259, .minor = 3 },
+};
+
+/// This is the `stat` of `triedb_device_file`.
+const disk_stat_path = "/sys/dev/block/259:3/stat";
+
+const disk_stat_text = "100 0 800 30 20 0 160 40 0 50 70 0 0 0 0 0 0\n";
+const disk_stat_text_later = "200 0 1600 60 40 0 320 80 0 90 140 0 0 0 0 0 0\n";
+
+const disk_stat = triedb.parseDiskStat(disk_stat_text).?;
+const disk_stat_later = triedb.parseDiskStat(disk_stat_text_later).?;
+
 test "Sampler.sample" {
     var files = [_]FakeFile{
         .{ .path = "/proc/stat", .contents = proc_stat_text },
@@ -214,6 +234,8 @@ test "Sampler.sample" {
         .{ .path = "/proc/meminfo", .contents = meminfo_text },
         .{ .path = free_hugepages_2mib_path, .contents = "1894\n" },
         .{ .path = free_hugepages_1gib_path, .contents = "4\n" },
+        .{ .path = disk_stat_path, .contents = disk_stat_text },
+        triedb_device_file,
         cpufreq_driver_file,
     } ++ testCpufreqFiles(.{
         .cpu = 0,
@@ -238,6 +260,7 @@ test "Sampler.sample" {
     try testing.expectEqual(261896, first.meminfo.?.MemFree);
     try testing.expectEqual(1894, first.hugepage_count_free_2mib);
     try testing.expectEqual(4, first.hugepage_count_free_1gib);
+    try testing.expectEqual(disk_stat, first.disk_stat);
     try testing.expectEqual(
         cpu.FrequencyPlaceholders{ .scaling_min_freq = 1400000, .cpuinfo_min_freq = 600000 },
         first.frequency_placeholders[0],
@@ -255,9 +278,10 @@ test "Sampler.sample" {
     files[3].contents = testMeminfoText(259104);
     files[4].contents = "1893\n";
     files[5].contents = "3\n";
+    files[6].contents = disk_stat_text_later;
     // The sampler reads the minimums only at startup.
-    files[7].contents = "1500000\n";
-    files[9].contents = "4500000\n";
+    files[9].contents = "1500000\n";
+    files[11].contents = "4500000\n";
     const second = tick(&io, &sampler);
     try testing.expectEqual(proc_stat_later, second.proc_stat);
     try testing.expectEqual(455, second.thread_count);
@@ -265,6 +289,7 @@ test "Sampler.sample" {
     try testing.expectEqual(259104, second.meminfo.?.MemFree);
     try testing.expectEqual(1893, second.hugepage_count_free_2mib);
     try testing.expectEqual(3, second.hugepage_count_free_1gib);
+    try testing.expectEqual(disk_stat_later, second.disk_stat);
     try testing.expectEqual(4500000, second.cpu_frequencies_khz[0]);
     try testing.expectEqual(
         cpu.FrequencyPlaceholders{ .scaling_min_freq = 1400000, .cpuinfo_min_freq = 600000 },
@@ -381,6 +406,35 @@ test "Sampler.sample when the meminfo file fills the buffer" {
 
         const meminfo = tick(&io, &sampler).meminfo;
         try testing.expectEqual(case.mem_free_kib, if (meminfo) |value| value.MemFree else null);
+    }
+}
+
+test "Sampler.sample when the disk stat file fills the buffer" {
+    comptime assert(disk_stat_size_max == 512);
+    // The first text ends at the buffer's end.
+    // The second is 1 byte longer, so the read cuts the newline.
+    // Spaces pad the front, which the parser skips.
+    const cases = [_]struct { size: usize, read_ios: ?u64 }{
+        .{ .size = disk_stat_size_max, .read_ios = 100 },
+        .{ .size = disk_stat_size_max + 1, .read_ios = null },
+    };
+    var text_buffer: [disk_stat_size_max + 1]u8 = undefined;
+    for (cases) |case| {
+        const text = text_buffer[0..case.size];
+        @memset(text[0 .. text.len - disk_stat_text.len], ' ');
+        @memcpy(text[text.len - disk_stat_text.len ..], disk_stat_text);
+        const files = [_]FakeFile{
+            .{ .path = disk_stat_path, .contents = text },
+            triedb_device_file,
+        };
+        var io = IO.init(&files, .{ .seed = 1 });
+        defer io.deinit();
+        var sampler: Sampler = undefined;
+        sampler.init(&io);
+        defer sampler.deinit(&io);
+
+        const value = tick(&io, &sampler).disk_stat;
+        try testing.expectEqual(case.read_ios, if (value) |known| known.read_ios else null);
     }
 }
 
@@ -845,6 +899,43 @@ test "Sampler.init when a free_hugepages file is missing" {
         const second = tick(&io, &sampler);
         try testing.expectEqual(case.count_2mib, second.hugepage_count_free_2mib);
         try testing.expectEqual(case.count_1gib, second.hugepage_count_free_1gib);
+    }
+}
+
+test "Sampler.init when the Triedb disk is missing" {
+    // The cases have no node, a node that is not a block device, and no `stat` file.
+    const device_number = triedb_device_file.device_number;
+    const cases = [_]struct {
+        device_contents: ?[]const u8,
+        device_number: ?DeviceNumber,
+        stat_contents: ?[]const u8,
+    }{
+        .{
+            .device_contents = null,
+            .device_number = device_number,
+            .stat_contents = disk_stat_text,
+        },
+        .{ .device_contents = "", .device_number = null, .stat_contents = disk_stat_text },
+        .{ .device_contents = "", .device_number = device_number, .stat_contents = null },
+    };
+    for (cases) |case| {
+        var files = [_]FakeFile{
+            .{ .path = disk_stat_path, .contents = case.stat_contents },
+            triedb_device_file,
+        };
+        files[1].contents = case.device_contents;
+        files[1].device_number = case.device_number;
+        var io = IO.init(&files, .{ .seed = 1 });
+        defer io.deinit();
+        var sampler: Sampler = undefined;
+        sampler.init(&io);
+        defer sampler.deinit(&io);
+
+        try testing.expectEqual(null, tick(&io, &sampler).disk_stat);
+        // The sampler finds the disk only at startup.
+        files[0].contents = disk_stat_text;
+        files[1] = triedb_device_file;
+        try testing.expectEqual(null, tick(&io, &sampler).disk_stat);
     }
 }
 

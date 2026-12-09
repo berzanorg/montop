@@ -2,12 +2,14 @@
 //! At startup it also reads the CPU model.
 //! At startup it also finds the CPU temperature file.
 //! At startup it also reads each online CPU's frequency placeholders and opens its frequency file.
+//! At startup it also finds the Triedb disk.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const constants = @import("constants.zig");
 const cpu = @import("cpu.zig");
 const memory = @import("memory.zig");
+const triedb = @import("triedb.zig");
 const stdx = @import("stdx.zig");
 const Sample = @import("history.zig").Sample;
 const UserData = @import("io.zig").UserData;
@@ -81,6 +83,29 @@ comptime {
     // This shows that no smaller power of two holds the bound.
     assert(line_size_max > number_size_max / 2);
 }
+
+/// This is the most bytes of a block device's `stat` that one read copies.
+/// It is the smallest power of two that holds the widest line the field types allow.
+pub const disk_stat_size_max = 512;
+
+comptime {
+    // Linux writes 17 numbers with a space between each, then a newline (`block/genhd.c`).
+    // Ten are an `unsigned long` or `unsigned long long`, 64 bits on x86_64.
+    // Seven are an `unsigned int`, 32 bits.
+    // Linux pads each number to 8 columns.
+    // The widest numbers are longer, so the padding adds no byte.
+    const wide_digit_count_max = std.fmt.count("{d}", .{std.math.maxInt(u64)});
+    const narrow_digit_count_max = std.fmt.count("{d}", .{std.math.maxInt(u32)});
+    const line_size_max = 10 * wide_digit_count_max + 7 * narrow_digit_count_max +
+        16 * " ".len + "\n".len;
+    assert(line_size_max <= disk_stat_size_max);
+    // This shows that no smaller power of two holds the bound.
+    assert(line_size_max > disk_stat_size_max / 2);
+}
+
+/// This is the `stat` file of a block device, by its major and minor numbers.
+/// Linux links the device under `/sys/dev/block` (`device_add` in `drivers/base/core.c`).
+const disk_stat_path_format = "/sys/dev/block/{d}:{d}/stat";
 
 /// This is the lowest CPU family whose temperature the sampler reads.
 /// Family 19h holds the Zen 3 CPUs (`drivers/hwmon/k10temp.c`).
@@ -156,6 +181,7 @@ const FileKind = enum {
     meminfo,
     free_hugepages_2mib,
     free_hugepages_1gib,
+    disk_stat,
     /// CPU n's `scaling_cur_freq` is file n of this kind.
     cpu_frequency,
 
@@ -167,6 +193,7 @@ const FileKind = enum {
             .meminfo,
             .free_hugepages_2mib,
             .free_hugepages_1gib,
+            .disk_stat,
             => 1,
             .cpu_frequency => cpu.cpu_count_max,
         };
@@ -287,6 +314,7 @@ pub fn SamplerType(comptime IO: type) type {
         meminfo_buffer: [meminfo_size_max]u8,
         free_hugepages_2mib_buffer: [number_size_max]u8,
         free_hugepages_1gib_buffer: [number_size_max]u8,
+        disk_stat_buffer: [disk_stat_size_max]u8,
         cpu_frequency_buffers: [cpu.cpu_count_max][cpu_frequency_size_max]u8,
         /// This points into `cpu_model_buffer`.
         cpu_model: ?[]const u8,
@@ -297,7 +325,7 @@ pub fn SamplerType(comptime IO: type) type {
         tick: u32,
 
         comptime {
-            assert(@sizeOf(Sampler) == 45032);
+            assert(@sizeOf(Sampler) == 45576);
         }
 
         /// This fills the sampler in place, as each file's buffer and the CPU model point into it.
@@ -311,6 +339,7 @@ pub fn SamplerType(comptime IO: type) type {
                 .meminfo_buffer = undefined,
                 .free_hugepages_2mib_buffer = undefined,
                 .free_hugepages_1gib_buffer = undefined,
+                .disk_stat_buffer = undefined,
                 .cpu_frequency_buffers = undefined,
                 .cpu_model = undefined,
                 .cpu_model_buffer = undefined,
@@ -331,6 +360,7 @@ pub fn SamplerType(comptime IO: type) type {
                         .meminfo => &sampler.meminfo_buffer,
                         .free_hugepages_2mib => &sampler.free_hugepages_2mib_buffer,
                         .free_hugepages_1gib => &sampler.free_hugepages_1gib_buffer,
+                        .disk_stat => &sampler.disk_stat_buffer,
                         .cpu_frequency => &sampler.cpu_frequency_buffers[index],
                     };
                     file.* = .{ .state = .closed, .buffer = buffer };
@@ -349,6 +379,7 @@ pub fn SamplerType(comptime IO: type) type {
                 io,
                 "/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages",
             );
+            openDiskStat(io, sampler.getFile(.disk_stat));
             sampler.openCpuFrequencies(io);
         }
 
@@ -414,6 +445,24 @@ pub fn SamplerType(comptime IO: type) type {
                 file.open(io, path);
                 if (file.state == .idle) return;
             }
+        }
+
+        /// This opens the `stat` of the Triedb disk, or leaves it closed for the run.
+        /// The Monad services open `/dev/triedb` (`monad-execution.service` in monad-bft).
+        fn openDiskStat(io: *IO, file: *File) void {
+            assert(file.state == .closed);
+            const device_number = io.deviceNumber("/dev/triedb") orelse return;
+            comptime assert(std.fmt.count(
+                disk_stat_path_format,
+                .{ std.math.maxInt(u32), std.math.maxInt(u32) },
+            ) < sysfs_path_size_max);
+            var path_buffer: [sysfs_path_size_max]u8 = undefined;
+            // The assert above shows that the path and its zero fit.
+            const path = std.mem.printSentinel(&path_buffer, disk_stat_path_format, .{
+                device_number.major,
+                device_number.minor,
+            }, 0) catch unreachable;
+            file.open(io, path);
         }
 
         /// This reads each online CPU's placeholders and opens its `scaling_cur_freq`.
@@ -521,6 +570,7 @@ pub fn SamplerType(comptime IO: type) type {
             const meminfo_text = sampler.getFile(.meminfo).takeText();
             const free_hugepages_2mib_text = sampler.getFile(.free_hugepages_2mib).takeText();
             const free_hugepages_1gib_text = sampler.getFile(.free_hugepages_1gib).takeText();
+            const disk_stat_text = sampler.getFile(.disk_stat).takeText();
             var cpu_frequencies_khz: [cpu.cpu_count_max]?u32 = undefined;
             for (&cpu_frequencies_khz, sampler.getFiles(.cpu_frequency)) |*frequency_khz, *file| {
                 frequency_khz.* = if (file.takeText()) |text| cpu.parseFrequency(text) else null;
@@ -548,7 +598,7 @@ pub fn SamplerType(comptime IO: type) type {
                     null,
                 .interface_index = null,
                 .link_stats = null,
-                .disk_stat = null,
+                .disk_stat = if (disk_stat_text) |text| triedb.parseDiskStat(text) else null,
                 .services = .initFill(null),
             };
         }

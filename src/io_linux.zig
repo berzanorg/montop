@@ -14,6 +14,8 @@ const Operation = @import("io.zig").Operation;
 const UserData = @import("io.zig").UserData;
 const Completion = @import("io.zig").Completion;
 const CpuidRegisters = @import("io.zig").CpuidRegisters;
+const DeviceNumber = @import("io.zig").DeviceNumber;
+const stdx = @import("stdx.zig");
 
 /// This says why the ring could not be made.
 pub const InitError = error{
@@ -233,6 +235,26 @@ pub const IO = struct {
         }
         assert(result <= buffer.len);
         return result;
+    }
+
+    /// This returns the number of a block device, or `null` when the path is not one.
+    /// It follows a symbolic link (`vfs_statx` in `fs/stat.c`).
+    /// It needs no access to the device itself (`vfs_getattr` in `fs/stat.c`).
+    pub fn deviceNumber(io: *IO, path: [:0]const u8) ?DeviceNumber {
+        _ = io;
+        assert(path.len > 0);
+        var statx: linux.Statx = undefined;
+        const result = linux.statx(linux.AT.FDCWD, path, 0, .{ .TYPE = true }, &statx);
+        switch (linux.errno(result)) {
+            .SUCCESS => {},
+            // The path comes from the program, so `EFAULT` is a bug.
+            // The call takes `AT_FDCWD`, so `EBADF` is a bug.
+            .FAULT, .BADF => unreachable,
+            else => return null,
+        }
+        // Linux always fills the mode and the device number (`generic_fillattr` in `fs/stat.c`).
+        if (!linux.S.ISBLK(statx.mode)) return null;
+        return .{ .major = statx.rdev_major, .minor = statx.rdev_minor };
     }
 
     /// This runs the `cpuid` instruction for one leaf, with subleaf 0.
@@ -534,6 +556,62 @@ test "IO.read when the buffer is full" {
     var buffer: [1]u8 = undefined;
     try testing.expectEqual(1, io.read(fd, &buffer).?);
     try testing.expect(std.ascii.isDigit(buffer[0]));
+}
+
+test "IO.deviceNumber" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    // Each line after the header names a block device and its numbers (`block/genhd.c`).
+    var buffer: [4096]u8 = undefined;
+    const fd = io.open("/proc/partitions").?;
+    defer io.close(fd);
+    const size = io.read(fd, &buffer).?;
+    // With no disk, the file is empty (`show_partition_start` in `block/genhd.c`).
+    if (size == 0) return error.SkipZigTest;
+    // The header ends with a newline, and a full buffer can cut the last line.
+    const text, _ = std.mem.cutScalarLast(u8, buffer[0..size], '\n').?;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    try testing.expectEqualStrings("major minor  #blocks  name", lines.next().?);
+    try testing.expectEqualStrings("", lines.next().?);
+    // A listed device may have no node in this `/dev`, like in a container.
+    var path_buffer: [64]u8 = undefined;
+    const path, const device_number = while (lines.next()) |line| {
+        var fields = std.mem.tokenizeScalar(u8, line, ' ');
+        const major = stdx.parseDecimal(fields.next().?).?;
+        const minor = stdx.parseDecimal(fields.next().?).?;
+        _ = fields.next().?;
+        const device_path =
+            try std.mem.printSentinel(&path_buffer, "/dev/{s}", .{fields.next().?}, 0);
+        const access_errno = linux.errno(linux.access(device_path, linux.F_OK));
+        if (access_errno == .NOENT) continue;
+        try testing.expectEqual(.SUCCESS, access_errno);
+        // A device number has 12 and 20 bits (`include/linux/kdev_t.h`), so each fits a `u32`.
+        break .{ device_path, DeviceNumber{ .major = @intCast(major), .minor = @intCast(minor) } };
+    } else return error.SkipZigTest;
+    try testing.expectEqual(device_number, io.deviceNumber(path));
+
+    // The path `/dev/triedb` may be a symbolic link.
+    var link_buffer: [64]u8 = undefined;
+    const link = try std.mem.printSentinel(
+        &link_buffer,
+        "/tmp/montop-test-link-{d}",
+        .{linux.getpid()},
+        0,
+    );
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.symlink(path, link)));
+    defer assert(linux.errno(linux.unlink(link)) == .SUCCESS);
+    try testing.expectEqual(device_number, io.deviceNumber(link));
+}
+
+test "IO.deviceNumber when the path is not a block device" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    // These are a character device, a folder, a plain file and a missing path.
+    for ([_][:0]const u8{ "/dev/null", "/", "/proc/loadavg", "/proc/montop-missing" }) |path| {
+        try testing.expectEqual(null, io.deviceNumber(path));
+    }
 }
 
 test "IO.cpuid" {

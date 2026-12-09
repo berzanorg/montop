@@ -30,7 +30,8 @@ pub const DiskStat = struct {
     write_ticks: u32,
 };
 
-/// This returns `null` unless the text is 17 numbers and a newline, and the waits fit a `u32`.
+/// This returns `null` unless the text starts with 17 numbers and ends in a newline,
+/// and the waits fit a `u32`.
 /// The kernel writes the wait times as `unsigned int`, so they wrap (`block/genhd.c`).
 pub fn parseDiskStat(text: []const u8) ?DiskStat {
     const line = std.mem.cutSuffix(u8, text, "\n") orelse return null;
@@ -39,7 +40,6 @@ pub fn parseDiskStat(text: []const u8) ?DiskStat {
     for (&values) |*value| {
         value.* = stdx.parseDecimal(fields.next() orelse return null) orelse return null;
     }
-    if (fields.next() != null) return null;
 
     return .{
         .read_ios = values[0],
@@ -218,8 +218,6 @@ test "parseDiskStat when the numbers are small" {
 
 test "parseDiskStat when a field is bad" {
     for ([_][]const u8{
-        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n",
-        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18\n",
         "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 x\n",
         "1 2 3 4294967296 5 6 7 8 9 10 11 12 13 14 15 16 17\n",
         "1 2 3 4 5 6 7 4294967296 9 10 11 12 13 14 15 16 17\n",
@@ -231,6 +229,23 @@ test "parseDiskStat when a field is bad" {
     const disk_stat = parseDiskStat(text_max) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(std.math.maxInt(u32), disk_stat.read_ticks);
     try std.testing.expectEqual(std.math.maxInt(u32), disk_stat.write_ticks);
+}
+
+test "parseDiskStat when the field count varies" {
+    const disk_stat: DiskStat = .{
+        .read_ios = 1,
+        .read_ticks = 4,
+        .write_ios = 5,
+        .write_sectors = 7,
+        .write_ticks = 8,
+    };
+    const cases = [_]struct { text: []const u8, disk_stat: ?DiskStat }{
+        .{ .text = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n", .disk_stat = null },
+        .{ .text = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17\n", .disk_stat = disk_stat },
+        .{ .text = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18\n", .disk_stat = disk_stat },
+        .{ .text = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 x\n", .disk_stat = disk_stat },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.disk_stat, parseDiskStat(case.text));
 }
 
 test "parseDiskStat when the text is cut" {

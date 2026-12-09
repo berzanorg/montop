@@ -11,6 +11,7 @@ const UserData = @import("io.zig").UserData;
 const Operation = @import("io.zig").Operation;
 const Completion = @import("io.zig").Completion;
 const CpuidRegisters = @import("io.zig").CpuidRegisters;
+const DeviceNumber = @import("io.zig").DeviceNumber;
 const differentFunction = @import("io.zig").differentFunction;
 const io_linux = @import("io_linux.zig");
 
@@ -65,6 +66,8 @@ pub const FakeFile = struct {
     replace_count: u32 = 0,
     /// This counts the changes, a replacement included.
     change_count: u32 = 0,
+    /// This is the number of a block device, like the node `/dev/triedb`.
+    device_number: ?DeviceNumber = null,
 };
 
 /// This is one leaf of the fake CPU.
@@ -397,6 +400,17 @@ pub const IO = struct {
         assert(buffer.len > 0);
         // `openFileIndex` asserts that the number is open.
         return io.copy(io.open_files[io.openFileIndex(fd)].?, buffer);
+    }
+
+    /// This returns the number of a block device in the file table.
+    /// A missing file, or one that is not a block device, gives `null`, like the real IO.
+    pub fn deviceNumber(io: *IO, path: [:0]const u8) ?DeviceNumber {
+        assert(path.len > 0);
+        for (io.files) |file| {
+            if (!std.mem.eql(u8, file.path, path)) continue;
+            return if (file.contents == null) null else file.device_number;
+        }
+        return null;
     }
 
     /// This returns the leaf's registers from the table.
@@ -1113,6 +1127,25 @@ test "IO.read when the file changes" {
         var buffer: [8]u8 = undefined;
         try testing.expectEqual(case.size, io.read(fd, &buffer));
     }
+}
+
+test "IO.deviceNumber" {
+    const device_number: DeviceNumber = .{ .major = 259, .minor = 3 };
+    const files = [_]FakeFile{
+        .{ .path = "/dev/triedb", .contents = "", .device_number = device_number },
+        .{ .path = "/dev/null", .contents = "" },
+        .{ .path = "/dev/gone", .contents = null, .device_number = device_number },
+    };
+    var io = IO.init(&files, .{ .seed = 1 });
+    defer io.deinit();
+    try testing.expectEqual(device_number, io.deviceNumber("/dev/triedb"));
+    // A file that is not a block device, a removed one and a missing one give `null`.
+    try testing.expectEqual(null, io.deviceNumber("/dev/null"));
+    try testing.expectEqual(null, io.deviceNumber("/dev/gone"));
+    try testing.expectEqual(null, io.deviceNumber("/dev/other"));
+    // The path must match exactly.
+    try testing.expectEqual(null, io.deviceNumber("/dev/trie"));
+    try testing.expectEqual(null, io.deviceNumber("/dev/triedb2"));
 }
 
 test "IO.cpuid" {
