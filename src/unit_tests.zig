@@ -26,3 +26,9 @@ comptime {
     // This line makes a Linux build compile it with `io_linux.IO` too.
     if (builtin.os.tag == .linux) std.testing.refAllDecls(SamplerType(@import("io_linux.zig").IO));
 }
+
+comptime {
+    // Only `zig build simulator` runs the simulator's `main`.
+    // This line makes the tests compile it.
+    std.testing.refAllDecls(@import("simulator.zig"));
+}

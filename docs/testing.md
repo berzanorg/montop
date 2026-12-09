@@ -30,6 +30,21 @@ Build, test, and check the formatting before every commit:
 nix flake check
 ```
 
+## Simulator
+
+The simulator in [`src/simulator.zig`](../src/simulator.zig) runs the sampler against a fake
+kernel and fake files from a seed, with no real time, and checks each sample. The command
+`zig build test` runs a few fixed seeds for a short time. For a longer run of one seed:
+
+```console
+nix develop -c zig build simulator -- --ticks=1000 --seed=42
+```
+
+- Set the run length with `--ticks=N`. The default is 345,600 ticks, one simulated day.
+- Set the seed with `--seed=N` for a deterministic simulation. Without it, the seed is random.
+
+A failed run prints the line that replays it, and exits with code 1.
+
 ## Tidy
 
 [`src/tidy.zig`](../src/tidy.zig) checks `build.zig`, `build.zig.zon`, and `src/*.zig` and reports

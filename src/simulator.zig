@@ -1,5 +1,6 @@
 //! This runs the sampler against a fake machine from a seed, with no real time.
 //! After each tick, the sample must match the machine.
+//! Run it with `zig build simulator -- --ticks=N --seed=N`.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -13,6 +14,7 @@ const Sample = @import("history.zig").Sample;
 const proc_stat_size_max = @import("sampler.zig").proc_stat_size_max;
 const proc_stat_line_size_max = @import("sampler.zig").proc_stat_line_size_max;
 const Sampler = @import("sampler.zig").SamplerType(IO);
+const stdx = @import("stdx.zig");
 
 /// This is the number of fields in a `cpu` line (`man 5 proc`).
 const field_count = 10;
@@ -22,6 +24,9 @@ const intr_line = "intr 0\n";
 
 /// This is the chance that a gone file comes back as a new file, each tick.
 const back_chance: Chance = .{ .numerator = 1, .denominator = 8 };
+
+/// This is the number of ticks in one simulated day.
+const tick_count_default = std.time.ms_per_day / constants.tick_ms;
 
 comptime {
     // This makes `cpu127` the longest CPU name.
@@ -263,4 +268,130 @@ pub fn finish(io: *IO, sampler: *Sampler) void {
     io.submitAndWait(constants.tick_ms);
     drain(io, sampler);
     assert(readCount(io) == 0);
+}
+
+pub const Parsed = union(enum) {
+    arguments: Arguments,
+    bad_argument: BadArgument,
+};
+
+pub const Arguments = struct {
+    /// This limit keeps the `u32` counts of the run from overflowing.
+    /// Each count starts at zero and grows by at most one per tick.
+    tick_count: u32,
+    /// This is `null` when the run draws its own seed.
+    seed: ?u64,
+};
+
+/// This holds the whole argument, like `--ticks=0`, for the error message.
+pub const BadArgument = struct {
+    reason: enum { unexpected_argument, duplicate_argument, bad_tick_count, bad_seed },
+    argument: []const u8,
+};
+
+/// This returns the arguments, or the first bad argument.
+pub fn parseArguments(arguments: []const [*:0]const u8) Parsed {
+    var tick_count: ?u32 = null;
+    var seed: ?u64 = null;
+    for (arguments) |argument_pointer| {
+        const argument = std.mem.span(argument_pointer);
+        const flag, const value = std.mem.cutScalar(u8, argument, '=') orelse .{ argument, "" };
+        if (std.mem.eql(u8, flag, "--ticks")) {
+            if (tick_count != null) return badArgument(.duplicate_argument, argument);
+            tick_count = parseTickCount(value) orelse
+                return badArgument(.bad_tick_count, argument);
+        } else if (std.mem.eql(u8, flag, "--seed")) {
+            if (seed != null) return badArgument(.duplicate_argument, argument);
+            seed = stdx.parseDecimal(value) orelse return badArgument(.bad_seed, argument);
+        } else {
+            return badArgument(.unexpected_argument, argument);
+        }
+    }
+    return .{ .arguments = .{ .tick_count = tick_count orelse tick_count_default, .seed = seed } };
+}
+
+fn badArgument(reason: @FieldType(BadArgument, "reason"), argument: []const u8) Parsed {
+    return .{ .bad_argument = .{ .reason = reason, .argument = argument } };
+}
+
+fn parseTickCount(text: []const u8) ?u32 {
+    const decimal = stdx.parseDecimal(text) orelse return null;
+    const tick_count = std.math.cast(u32, decimal) orelse return null;
+    return if (tick_count == 0) null else tick_count;
+}
+
+fn printBadArgument(bad_argument: BadArgument) void {
+    const argument = bad_argument.argument;
+    const flag, const value = std.mem.cutScalar(u8, argument, '=') orelse .{ argument, "" };
+    switch (bad_argument.reason) {
+        .unexpected_argument => std.debug.print("error: unexpected argument: '{s}'\n", .{argument}),
+        .duplicate_argument => std.debug.print("error: {s}: duplicate argument\n", .{flag}),
+        .bad_tick_count => std.debug.print(
+            "error: {s}: expected an integer from 1 to {d}, but found '{s}'\n",
+            .{ flag, std.math.maxInt(u32), value },
+        ),
+        .bad_seed => std.debug.print(
+            "error: {s}: expected an integer from 0 to {d}, but found '{s}'\n",
+            .{ flag, std.math.maxInt(u64), value },
+        ),
+    }
+}
+
+/// This holds the inputs needed to replay a run.
+const Replay = struct { tick_count: u32, seed: u64 };
+
+fn printReplay(replay: Replay) void {
+    std.debug.print("replay: zig build simulator -- --ticks={d} --seed={d}\n", .{
+        replay.tick_count, replay.seed,
+    });
+}
+
+/// This gives the panic handler the current run's inputs.
+var replay_running: ?Replay = null;
+
+/// This prints the replay command before Zig reports the panic.
+pub const panic = std.debug.FullPanic(panicWithReplay);
+
+fn panicWithReplay(message: []const u8, address: ?usize) noreturn {
+    if (replay_running) |replay| {
+        // A second panic skips the replay line.
+        replay_running = null;
+        printReplay(replay);
+    }
+    std.debug.defaultPanic(message, address);
+}
+
+/// This runs one seed and exits with a non-zero code when it fails.
+pub fn main(init: std.process.Init.Minimal) !void {
+    const vector = init.args.vector;
+    // This skips the program name, when there is one.
+    const arguments = switch (parseArguments(vector[@min(1, vector.len)..])) {
+        .arguments => |value| value,
+        .bad_argument => |bad_argument| {
+            printBadArgument(bad_argument);
+            std.process.exit(1);
+        },
+    };
+    const seed = arguments.seed orelse seed: {
+        var seed_random: u64 = undefined;
+        std.Io.Threaded.global_single_threaded.io().random(std.mem.asBytes(&seed_random));
+        break :seed seed_random;
+    };
+    std.debug.print("seed={d}\n", .{seed});
+
+    const replay: Replay = .{ .tick_count = arguments.tick_count, .seed = seed };
+    replay_running = replay;
+    var simulator: Simulator = undefined;
+    simulator.init(seed);
+    errdefer printReplay(replay);
+    for (0..arguments.tick_count) |_| try simulator.step();
+    simulator.deinit();
+    std.debug.print("ticks={d} values={d} late={d} cut={d} gone={d} back={d}\n", .{
+        arguments.tick_count,
+        simulator.value_count,
+        simulator.late_count,
+        simulator.cut_count,
+        simulator.gone_count,
+        simulator.back_count,
+    });
 }

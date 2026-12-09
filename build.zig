@@ -83,6 +83,21 @@ pub fn build(b: *std.Build) void {
         .dest_dir = .{ .override = .{ .custom = "test" } },
     });
 
+    const simulator = b.addExecutable(.{
+        .name = "simulator",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/simulator.zig"),
+            .target = b.graph.host,
+            // This keeps assertions on and speeds up long runs.
+            .optimize = .ReleaseSafe,
+            // This removes thread-safety overhead.
+            .single_threaded = true,
+        }),
+    });
+    const run_simulator = b.addRunArtifact(simulator);
+    run_simulator.addPassthruArgs();
+    b.step("simulator", "Run the simulator on one seed").dependOn(&run_simulator.step);
+
     const @"test" = b.step("test", "Run the tests and build them for Linux");
     @"test".dependOn(&run_tidy.step);
     @"test".dependOn(&run_unit_tests.step);

@@ -15,6 +15,8 @@ const Sampler = @import("sampler.zig").SamplerType(IO);
 const Simulator = @import("simulator.zig").Simulator;
 const tick = @import("simulator.zig").tick;
 const finish = @import("simulator.zig").finish;
+const parseArguments = @import("simulator.zig").parseArguments;
+const Parsed = @import("simulator.zig").Parsed;
 const testing = std.testing;
 
 /// These are the seeds that `zig build test` runs.
@@ -65,6 +67,105 @@ test "Simulator.expectedProcStat" {
     // A text 1 byte short lacks only the last newline.
     // It gives the parser's value.
     try testing.expectEqual(parsed, simulator.expectedProcStat(text[0 .. text.len - 1]));
+}
+
+test "parseArguments" {
+    // This is the number of ticks in one simulated day.
+    const tick_count_default = 345_600;
+    const cases = [_]struct { arguments: []const [*:0]const u8, tick_count: u32, seed: ?u64 }{
+        .{ .arguments = &.{}, .tick_count = tick_count_default, .seed = null },
+        .{ .arguments = &.{"--ticks=1"}, .tick_count = 1, .seed = null },
+        .{ .arguments = &.{"--ticks=4294967295"}, .tick_count = 4294967295, .seed = null },
+        .{ .arguments = &.{"--seed=0"}, .tick_count = tick_count_default, .seed = 0 },
+        .{
+            .arguments = &.{ "--seed=18446744073709551615", "--ticks=2" },
+            .tick_count = 2,
+            .seed = 18446744073709551615,
+        },
+        .{ .arguments = &.{ "--ticks=2", "--seed=0" }, .tick_count = 2, .seed = 0 },
+    };
+    for (cases) |case| {
+        const parsed: Parsed = .{
+            .arguments = .{ .tick_count = case.tick_count, .seed = case.seed },
+        };
+        try testing.expectEqualDeep(parsed, parseArguments(case.arguments));
+    }
+}
+
+test "parseArguments when an argument is unexpected" {
+    const cases = [_]struct { arguments: []const [*:0]const u8, argument: []const u8 }{
+        .{ .arguments = &.{""}, .argument = "" },
+        .{ .arguments = &.{"-"}, .argument = "-" },
+        .{ .arguments = &.{"--tick=1"}, .argument = "--tick=1" },
+        .{ .arguments = &.{"--ticksx=1"}, .argument = "--ticksx=1" },
+        .{ .arguments = &.{"--see=1"}, .argument = "--see=1" },
+        .{ .arguments = &.{"--seeds=1"}, .argument = "--seeds=1" },
+        .{ .arguments = &.{"seed=1"}, .argument = "seed=1" },
+        .{ .arguments = &.{ "--ticks=1", "--days=1" }, .argument = "--days=1" },
+        .{ .arguments = &.{ "--days=1", "--ticks=0" }, .argument = "--days=1" },
+    };
+    for (cases) |case| {
+        const parsed: Parsed = .{ .bad_argument = .{
+            .reason = .unexpected_argument,
+            .argument = case.argument,
+        } };
+        try testing.expectEqualDeep(parsed, parseArguments(case.arguments));
+    }
+}
+
+test "parseArguments when an argument is duplicated" {
+    const cases = [_]struct { arguments: []const [*:0]const u8, argument: []const u8 }{
+        .{ .arguments = &.{ "--ticks=1", "--ticks=2" }, .argument = "--ticks=2" },
+        .{ .arguments = &.{ "--seed=1", "--ticks=1", "--seed=1" }, .argument = "--seed=1" },
+        .{ .arguments = &.{ "--ticks=1", "--ticks=0" }, .argument = "--ticks=0" },
+        .{ .arguments = &.{ "--seed=0", "--seed=0" }, .argument = "--seed=0" },
+    };
+    for (cases) |case| {
+        const parsed: Parsed = .{ .bad_argument = .{
+            .reason = .duplicate_argument,
+            .argument = case.argument,
+        } };
+        try testing.expectEqualDeep(parsed, parseArguments(case.arguments));
+    }
+}
+
+test "parseArguments when the tick count is bad" {
+    for ([_][*:0]const u8{
+        "--ticks=0",
+        "--ticks=4294967296",
+        "--ticks",
+        "--ticks=",
+        "--ticks=01",
+        "--ticks=+1",
+        "--ticks=-1",
+        "--ticks=1_000",
+        "--ticks=1=1",
+    }) |argument| {
+        const parsed: Parsed = .{ .bad_argument = .{
+            .reason = .bad_tick_count,
+            .argument = std.mem.span(argument),
+        } };
+        try testing.expectEqualDeep(parsed, parseArguments(&.{argument}));
+    }
+}
+
+test "parseArguments when the seed is bad" {
+    for ([_][*:0]const u8{
+        "--seed=18446744073709551616",
+        "--seed",
+        "--seed=",
+        "--seed=00",
+        "--seed=+1",
+        "--seed=-1",
+        "--seed=1=1",
+        "--seed=0x1",
+    }) |argument| {
+        const parsed: Parsed = .{ .bad_argument = .{
+            .reason = .bad_seed,
+            .argument = std.mem.span(argument),
+        } };
+        try testing.expectEqualDeep(parsed, parseArguments(&.{argument}));
+    }
 }
 
 /// These are `/proc/stat` texts of one CPU on two ticks.
