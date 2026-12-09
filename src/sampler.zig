@@ -67,16 +67,19 @@ comptime {
     assert(size_max > meminfo_size_max / 2);
 }
 
-/// This is the most bytes of the CPU temperature file that one read copies.
+/// This is the most bytes of a file with one 64-bit number that one read copies.
 /// It is the smallest power of two that holds the widest number line.
-const cpu_temperature_size_max = 32;
+const number_size_max = 32;
 
 comptime {
     // Linux writes a temperature with `%ld` (`drivers/hwmon/hwmon.c`).
-    const line = std.fmt.comptimePrint("{d}\n", .{std.math.minInt(i64)});
-    assert(line.len <= cpu_temperature_size_max);
+    const temperature_line = std.fmt.comptimePrint("{d}\n", .{std.math.minInt(i64)});
+    // Linux writes a free hugepage count with `%lu` (`mm/hugetlb.c`).
+    const count_line = std.fmt.comptimePrint("{d}\n", .{std.math.maxInt(u64)});
+    const line_size_max = @max(temperature_line.len, count_line.len);
+    assert(line_size_max <= number_size_max);
     // This shows that no smaller power of two holds the bound.
-    assert(line.len > cpu_temperature_size_max / 2);
+    assert(line_size_max > number_size_max / 2);
 }
 
 /// This is the lowest CPU family whose temperature the sampler reads.
@@ -151,12 +154,20 @@ const FileKind = enum {
     loadavg,
     cpu_temperature,
     meminfo,
+    free_hugepages_2mib,
+    free_hugepages_1gib,
     /// CPU n's `scaling_cur_freq` is file n of this kind.
     cpu_frequency,
 
     fn count(kind: FileKind) u32 {
         return switch (kind) {
-            .proc_stat, .loadavg, .cpu_temperature, .meminfo => 1,
+            .proc_stat,
+            .loadavg,
+            .cpu_temperature,
+            .meminfo,
+            .free_hugepages_2mib,
+            .free_hugepages_1gib,
+            => 1,
             .cpu_frequency => cpu.cpu_count_max,
         };
     }
@@ -272,8 +283,10 @@ pub fn SamplerType(comptime IO: type) type {
         files: [file_count_max]File,
         proc_stat_buffer: [proc_stat_size_max]u8,
         loadavg_buffer: [loadavg_size_max]u8,
-        cpu_temperature_buffer: [cpu_temperature_size_max]u8,
+        cpu_temperature_buffer: [number_size_max]u8,
         meminfo_buffer: [meminfo_size_max]u8,
+        free_hugepages_2mib_buffer: [number_size_max]u8,
+        free_hugepages_1gib_buffer: [number_size_max]u8,
         cpu_frequency_buffers: [cpu.cpu_count_max][cpu_frequency_size_max]u8,
         /// This points into `cpu_model_buffer`.
         cpu_model: ?[]const u8,
@@ -284,7 +297,7 @@ pub fn SamplerType(comptime IO: type) type {
         tick: u32,
 
         comptime {
-            assert(@sizeOf(Sampler) == 44904);
+            assert(@sizeOf(Sampler) == 45032);
         }
 
         /// This fills the sampler in place, as each file's buffer and the CPU model point into it.
@@ -296,6 +309,8 @@ pub fn SamplerType(comptime IO: type) type {
                 .loadavg_buffer = undefined,
                 .cpu_temperature_buffer = undefined,
                 .meminfo_buffer = undefined,
+                .free_hugepages_2mib_buffer = undefined,
+                .free_hugepages_1gib_buffer = undefined,
                 .cpu_frequency_buffers = undefined,
                 .cpu_model = undefined,
                 .cpu_model_buffer = undefined,
@@ -314,6 +329,8 @@ pub fn SamplerType(comptime IO: type) type {
                         .loadavg => &sampler.loadavg_buffer,
                         .cpu_temperature => &sampler.cpu_temperature_buffer,
                         .meminfo => &sampler.meminfo_buffer,
+                        .free_hugepages_2mib => &sampler.free_hugepages_2mib_buffer,
+                        .free_hugepages_1gib => &sampler.free_hugepages_1gib_buffer,
                         .cpu_frequency => &sampler.cpu_frequency_buffers[index],
                     };
                     file.* = .{ .state = .closed, .buffer = buffer };
@@ -323,6 +340,15 @@ pub fn SamplerType(comptime IO: type) type {
             sampler.getFile(.loadavg).open(io, "/proc/loadavg");
             openCpuTemperature(io, sampler.getFile(.cpu_temperature));
             sampler.getFile(.meminfo).open(io, "/proc/meminfo");
+            // Linux creates these system-wide folders at boot (`mm/hugetlb.c`).
+            sampler.getFile(.free_hugepages_2mib).open(
+                io,
+                "/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages",
+            );
+            sampler.getFile(.free_hugepages_1gib).open(
+                io,
+                "/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages",
+            );
             sampler.openCpuFrequencies(io);
         }
 
@@ -493,6 +519,8 @@ pub fn SamplerType(comptime IO: type) type {
             const loadavg_text = sampler.getFile(.loadavg).takeText();
             const cpu_temperature_text = sampler.getFile(.cpu_temperature).takeText();
             const meminfo_text = sampler.getFile(.meminfo).takeText();
+            const free_hugepages_2mib_text = sampler.getFile(.free_hugepages_2mib).takeText();
+            const free_hugepages_1gib_text = sampler.getFile(.free_hugepages_1gib).takeText();
             var cpu_frequencies_khz: [cpu.cpu_count_max]?u32 = undefined;
             for (&cpu_frequencies_khz, sampler.getFiles(.cpu_frequency)) |*frequency_khz, *file| {
                 frequency_khz.* = if (file.takeText()) |text| cpu.parseFrequency(text) else null;
@@ -510,8 +538,14 @@ pub fn SamplerType(comptime IO: type) type {
                 else
                     null,
                 .meminfo = if (meminfo_text) |text| memory.parseMeminfo(text) else null,
-                .hugepage_count_free_2mib = null,
-                .hugepage_count_free_1gib = null,
+                .hugepage_count_free_2mib = if (free_hugepages_2mib_text) |text|
+                    stdx.parseDecimalLine(text)
+                else
+                    null,
+                .hugepage_count_free_1gib = if (free_hugepages_1gib_text) |text|
+                    stdx.parseDecimalLine(text)
+                else
+                    null,
                 .interface_index = null,
                 .link_stats = null,
                 .disk_stat = null,
