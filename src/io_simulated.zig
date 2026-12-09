@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const constants = @import("constants.zig");
 const submission_entry_count = constants.submission_entry_count;
 const UserData = @import("io.zig").UserData;
+const Operation = @import("io.zig").Operation;
 const Completion = @import("io.zig").Completion;
 const CpuidRegisters = @import("io.zig").CpuidRegisters;
 const differentFunction = @import("io.zig").differentFunction;
@@ -133,6 +134,33 @@ const Read = struct {
     copied: ?Copied,
 };
 
+/// This is the range `[start, end)` of a pending read's buffer.
+const Span = struct {
+    start: usize,
+    end: usize,
+
+    fn fromBuffer(buffer: []const u8) Span {
+        assert(buffer.len > 0);
+        return .{ .start = @intFromPtr(buffer.ptr), .end = @intFromPtr(buffer.ptr) + buffer.len };
+    }
+};
+
+/// This returns the index where the span goes in the sorted spans.
+/// It returns `null` when the span overlaps one of them.
+/// The spans are sorted by start address and never overlap.
+/// So only the two neighbors of that index can overlap the span.
+fn spanInsertIndex(spans: []const Span, span: Span) ?usize {
+    assert(span.start < span.end);
+    const index = std.sort.partitionPoint(Span, spans, span.start, spanStartsBelow);
+    if (index > 0 and span.start < spans[index - 1].end) return null;
+    if (index < spans.len and spans[index].start < span.end) return null;
+    return index;
+}
+
+fn spanStartsBelow(start: usize, span: Span) bool {
+    return span.start < start;
+}
+
 /// This is the fake kernel.
 pub const IO = struct {
     files: []const FakeFile,
@@ -145,6 +173,11 @@ pub const IO = struct {
     open_files: [open_file_count_max]?OpenFile,
     /// These are the pending reads in three groups: done, then running, then queued.
     reads: [submission_entry_count]Read,
+    /// This marks the operation and slot of each pending read, in any generation.
+    /// `queueRead` asserts that a slot is below `submission_entry_count`.
+    slots_pending: std.enums.EnumArray(Operation, [submission_entry_count]bool),
+    /// These are the ranges of the pending reads' buffers, sorted by start address.
+    spans: [submission_entry_count]Span,
     /// This counts the done reads whose completion is not taken.
     completed_count: u32,
     /// This counts the reads the kernel took that are not done.
@@ -172,6 +205,8 @@ pub const IO = struct {
             .clock_ms = clock_ms,
             .open_files = @splat(null),
             .reads = undefined,
+            .slots_pending = .initFill(@splat(false)),
+            .spans = undefined,
             .completed_count = 0,
             .running_count = 0,
             .queued_count = 0,
@@ -187,6 +222,8 @@ pub const IO = struct {
     /// This queues a read and fills its buffer with `junk`.
     pub fn queueRead(io: *IO, user_data: UserData, fd: i32, buffer: []u8) void {
         assert(user_data.padding == 0);
+        // `slots_pending` has a flag for each slot below `submission_entry_count`.
+        assert(user_data.slot < submission_entry_count);
         // This asserts that the file is open.
         _ = io.openFileIndex(fd);
         assert(buffer.len > 0);
@@ -194,16 +231,15 @@ pub const IO = struct {
         // A read counts until its completion is taken, as in `io_linux.zig`.
         const pending_count = io.completed_count + io.running_count + io.queued_count;
         assert(pending_count < submission_entry_count);
-        for (io.reads[0..pending_count]) |pending| {
-            // A source is never pending twice, in any generation.
-            assert(pending.user_data.operation != user_data.operation or
-                pending.user_data.slot != user_data.slot);
-            // Two pending reads never share a byte.
-            const pending_end = @intFromPtr(pending.buffer.ptr) + pending.buffer.len;
-            const buffer_end = @intFromPtr(buffer.ptr) + buffer.len;
-            assert(pending_end <= @intFromPtr(buffer.ptr) or
-                buffer_end <= @intFromPtr(pending.buffer.ptr));
-        }
+        const slot_pending = &io.slots_pending.getPtr(user_data.operation)[user_data.slot];
+        // A source is never pending twice, in any generation.
+        assert(!slot_pending.*);
+        slot_pending.* = true;
+        const span: Span = .fromBuffer(buffer);
+        // Two pending reads never share a byte.
+        const index = spanInsertIndex(io.spans[0..pending_count], span).?;
+        @memmove(io.spans[index + 1 .. pending_count + 1], io.spans[index..pending_count]);
+        io.spans[index] = span;
         @memset(buffer, junk);
         io.reads[pending_count] = .{
             .user_data = user_data,
@@ -315,8 +351,20 @@ pub const IO = struct {
         const pending_count = io.completed_count + io.running_count + io.queued_count;
         @memmove(io.reads[0 .. pending_count - 1], io.reads[1..pending_count]);
         io.completed_count -= 1;
+        const user_data = completed.user_data;
+        const slot_pending = &io.slots_pending.getPtr(user_data.operation)[user_data.slot];
+        assert(slot_pending.*);
+        slot_pending.* = false;
+        const span: Span = .fromBuffer(completed.buffer);
+        const spans = io.spans[0..pending_count];
+        // Each pending span has its own start address.
+        // So the start finds the span.
+        const index = std.sort.partitionPoint(Span, spans, span.start, spanStartsBelow);
+        assert(index < spans.len);
+        assert(std.meta.eql(spans[index], span));
+        @memmove(spans[index .. spans.len - 1], spans[index + 1 ..]);
         io.taken_copied = completed.copied;
-        return .{ .user_data = completed.user_data, .result = completed.result };
+        return .{ .user_data = user_data, .result = completed.result };
     }
 
     /// This opens a file of the table, or returns `null` when it is missing.
@@ -415,6 +463,72 @@ fn testOpen(files: []const FakeFile, options: Options) struct { IO, i32 } {
 fn testClose(io: *IO, fd: i32) void {
     io.close(fd);
     io.deinit();
+}
+
+/// This is the reference check for `spanInsertIndex`.
+/// It stops at the first overlap.
+fn testSpansOverlap(spans: []const Span, span: Span) bool {
+    for (spans) |other| {
+        if (other.start < span.end and span.start < other.end) return true;
+    }
+    return false;
+}
+
+/// This removes a random span and returns the remaining count.
+fn testSpanRemove(random: std.Random, spans: []Span) usize {
+    assert(spans.len > 0);
+    const index = random.uintLessThan(usize, spans.len);
+    @memmove(spans[index .. spans.len - 1], spans[index + 1 ..]);
+    return spans.len - 1;
+}
+
+test "spanInsertIndex" {
+    const spans = [_]Span{ .{ .start = 10, .end = 20 }, .{ .start = 30, .end = 40 } };
+    const cases = [_]struct { span: Span, index: ?usize }{
+        .{ .span = .{ .start = 0, .end = 10 }, .index = 0 },
+        .{ .span = .{ .start = 0, .end = 11 }, .index = null },
+        .{ .span = .{ .start = 20, .end = 30 }, .index = 1 },
+        .{ .span = .{ .start = 19, .end = 30 }, .index = null },
+        .{ .span = .{ .start = 20, .end = 31 }, .index = null },
+        .{ .span = .{ .start = 40, .end = 50 }, .index = 2 },
+        .{ .span = .{ .start = 39, .end = 50 }, .index = null },
+        .{ .span = .{ .start = 10, .end = 20 }, .index = null },
+        .{ .span = .{ .start = 12, .end = 15 }, .index = null },
+        .{ .span = .{ .start = 5, .end = 45 }, .index = null },
+    };
+    for (cases) |case| try testing.expectEqual(case.index, spanInsertIndex(&spans, case.span));
+}
+
+test "spanInsertIndex when there are no spans" {
+    try testing.expectEqual(0, spanInsertIndex(&.{}, .{ .start = 10, .end = 20 }));
+}
+
+test "spanInsertIndex when the spans are random" {
+    var generator: std.Random.DefaultPrng = .init(1);
+    const random = generator.random();
+    var spans: [64]Span = undefined;
+    var span_count: usize = 0;
+    var overlap_count: u32 = 0;
+    for (0..10_000) |_| {
+        // With seed 1 the count stays below the array size.
+        assert(span_count < spans.len);
+        const start = random.uintLessThan(usize, 2048);
+        const span: Span = .{ .start = start, .end = start + random.intRangeAtMost(usize, 1, 32) };
+        const index = spanInsertIndex(spans[0..span_count], span);
+        try testing.expectEqual(testSpansOverlap(spans[0..span_count], span), index == null);
+        if (index) |insert_index| {
+            @memmove(spans[insert_index + 1 .. span_count + 1], spans[insert_index..span_count]);
+            spans[insert_index] = span;
+            span_count += 1;
+            for (spans[0 .. span_count - 1], spans[1..span_count]) |left, right| {
+                try testing.expect(left.end <= right.start);
+            }
+        } else {
+            span_count = testSpanRemove(random, spans[0..span_count]);
+            overlap_count += 1;
+        }
+    }
+    try testing.expect(overlap_count > 0);
 }
 
 test "IO.init" {

@@ -49,6 +49,24 @@ test "Simulator.step" {
     try testing.expect(back_count > 0);
 }
 
+test "Simulator.expectedProcStat" {
+    var simulator: Simulator = undefined;
+    simulator.init(1);
+    defer simulator.deinit();
+    const text = simulator.text_buffer[0..simulator.text_size];
+    const parsed = cpu.parseProcStat(text).?;
+    // The text keeps the old count of CPU 0's `user` field.
+    simulator.cpu_fields[0][0] += 1;
+    // A whole text gives the machine's counts.
+    const whole = simulator.expectedProcStat(text).?;
+    try testing.expectEqual(parsed.time_ticks_busy + 1, whole.time_ticks_busy);
+    try testing.expectEqual(parsed.time_ticks_total + 1, whole.time_ticks_total);
+    try testing.expectEqual(parsed.cpu_time_ticks_busy[0].? + 1, whole.cpu_time_ticks_busy[0].?);
+    // A text 1 byte short lacks only the last newline.
+    // It gives the parser's value.
+    try testing.expectEqual(parsed, simulator.expectedProcStat(text[0 .. text.len - 1]));
+}
+
 /// These are `/proc/stat` texts of one CPU on two ticks.
 const proc_stat_text =
     \\cpu  1 2 3 4 5 6 7 8 9 10

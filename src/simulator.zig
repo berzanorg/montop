@@ -45,6 +45,8 @@ pub const Simulator = struct {
     cut_chance: Chance,
     gone_chance: Chance,
     text_buffer: [proc_stat_size_max]u8,
+    /// This is the size of the whole text, before any cut.
+    text_size: usize,
     /// This is the file table of the fake kernel.
     files: [1]FakeFile,
     io: IO,
@@ -106,7 +108,7 @@ pub const Simulator = struct {
         const file = simulator.files[0];
         const is_same_file = file.replace_count == simulator.replace_count_opened;
         const contents = if (can_queue and is_done and is_same_file) file.contents else null;
-        const expected = if (contents) |text| cpu.parseProcStat(text) else null;
+        const expected = if (contents) |text| simulator.expectedProcStat(text) else null;
         try std.testing.expectEqual(expected, sample.proc_stat);
         if (sample.proc_stat != null) simulator.value_count += 1;
 
@@ -118,7 +120,9 @@ pub const Simulator = struct {
     fn change(simulator: *Simulator) void {
         const random = simulator.generator.random();
         for (simulator.cpu_fields[0..simulator.cpu_count]) |*fields| {
-            for (fields) |*field| field.* += random.uintAtMost(u64, 25);
+            // This draws 0 to 25 from the generator directly.
+            // It skips the indirect call in `random.uintAtMost`, which is slow in Debug.
+            for (fields) |*field| field.* += simulator.generator.next() % 26;
         }
         const text = simulator.writeProcStat();
         const file = &simulator.files[0];
@@ -139,13 +143,43 @@ pub const Simulator = struct {
         }
     }
 
+    /// This returns what `cpu.parseProcStat` must give for the file's text.
+    /// For a whole text it adds up the machine's own counts.
+    /// This way the check does not trust the parser.
+    /// A cut text needs the parser, as its value depends on where the cut falls.
+    pub fn expectedProcStat(simulator: *const Simulator, text: []const u8) ?cpu.ProcStat {
+        assert(@intFromPtr(text.ptr) == @intFromPtr(&simulator.text_buffer));
+        assert(text.len <= simulator.text_size);
+        if (text.len < simulator.text_size) return cpu.parseProcStat(text);
+        var expected: cpu.ProcStat = .{
+            .time_ticks_busy = 0,
+            .time_ticks_total = 0,
+            .cpu_count = simulator.cpu_count,
+            .cpu_time_ticks_busy = @splat(null),
+        };
+        for (simulator.cpu_fields[0..simulator.cpu_count], 0..) |fields, cpu_number| {
+            // The fields are in the order of `man 5 proc`.
+            // `guest` and `guest_nice` are not counted, as Linux counts them inside `user` and
+            // `nice` (`kernel/sched/cputime.c`).
+            const user, const nice, const system, const idle, const iowait = fields[0..5].*;
+            const irq, const softirq, const steal = fields[5..8].*;
+            const busy = user + nice + system + irq + softirq + steal;
+            expected.cpu_time_ticks_busy[cpu_number] = busy;
+            expected.time_ticks_busy += busy;
+            expected.time_ticks_total += busy + idle + iowait;
+        }
+        return expected;
+    }
+
     /// This writes `/proc/stat` as `fs/proc/stat.c` does, up to the `intr` line.
     fn writeProcStat(simulator: *Simulator) []const u8 {
         var writer: std.Io.Writer = .fixed(&simulator.text_buffer);
         const cpu_fields = simulator.cpu_fields[0..simulator.cpu_count];
         // The comptime asserts above show that the buffer holds the longest text.
         writeProcStatLines(&writer, cpu_fields) catch unreachable;
-        return writer.buffered();
+        const text = writer.buffered();
+        simulator.text_size = text.len;
+        return text;
     }
 };
 
