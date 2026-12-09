@@ -9,7 +9,6 @@ const FakeFile = io_simulated.FakeFile;
 const FakeCpuidLeaf = io_simulated.FakeCpuidLeaf;
 const proc_stat_size_max = @import("sampler.zig").proc_stat_size_max;
 const loadavg_size_max = @import("sampler.zig").loadavg_size_max;
-const file_index_proc_stat = @import("sampler.zig").file_index_proc_stat;
 const hwmon_count_max = @import("sampler.zig").hwmon_count_max;
 const Sampler = @import("sampler.zig").SamplerType(IO);
 const Simulator = @import("simulator.zig").Simulator;
@@ -772,7 +771,7 @@ test "Sampler.queue when a read is still running" {
 
     // Only a wait moves the clock, so the slow read is still running at the next tick.
     // The fake kernel asserts that the file is not queued twice.
-    const file = &sampler.files[file_index_proc_stat];
+    const file = sampler.getFile(.proc_stat);
     try testing.expectEqual(null, tick(&io, &sampler).proc_stat);
     try testing.expect(file.state == .reading);
     try testing.expectEqual(null, tick(&io, &sampler).proc_stat);
@@ -796,7 +795,7 @@ test "Sampler.complete when the read is from an earlier tick" {
     defer finish(&io, &sampler);
 
     // With one read queued, the kernel takes none.
-    const file = &sampler.files[file_index_proc_stat];
+    const file = sampler.getFile(.proc_stat);
     try testing.expectEqual(null, tick(&io, &sampler).proc_stat);
     try testing.expect(file.state == .reading);
     // The last tick's read is done at this submit.

@@ -124,21 +124,40 @@ comptime {
     assert(brand_leaves.len * 16 == cpu.brand_size_max);
 }
 
-/// This is the slot of `/proc/stat` in `Sampler.files`.
-pub const file_index_proc_stat = 0;
+/// This names each kind of file that has slots in `Sampler.files`.
+/// A kind has one file or more.
+/// The slots follow this order.
+const FileKind = enum {
+    proc_stat,
+    loadavg,
+    cpu_temperature,
+    /// CPU n's `scaling_cur_freq` is file n of this kind.
+    cpu_frequency,
 
-/// This is the slot of `/proc/loadavg` in `Sampler.files`.
-const file_index_loadavg = 1;
+    fn count(kind: FileKind) u32 {
+        return switch (kind) {
+            .proc_stat, .loadavg, .cpu_temperature => 1,
+            .cpu_frequency => cpu.cpu_count_max,
+        };
+    }
 
-/// This is the slot of the CPU temperature in `Sampler.files`.
-const file_index_cpu_temperature = 2;
-
-/// This is the slot of CPU 0's `scaling_cur_freq` in `Sampler.files`.
-/// CPU n has the slot `file_index_cpu_frequency + n`.
-const file_index_cpu_frequency = 3;
+    /// This is the sum of the counts of the kinds before it.
+    fn slotFirst(kind: FileKind) u32 {
+        var slot: u32 = 0;
+        for (std.enums.values(FileKind)) |before| {
+            if (before == kind) break;
+            slot += before.count();
+        }
+        return slot;
+    }
+};
 
 /// This is the most files a tick can read.
-const file_count_max = file_index_cpu_frequency + cpu.cpu_count_max;
+const file_count_max = sum: {
+    var sum: u32 = 0;
+    for (std.enums.values(FileKind)) |kind| sum += kind.count();
+    break :sum sum;
+};
 
 comptime {
     // A slot is a `u16` in `UserData`.
@@ -262,28 +281,37 @@ pub fn SamplerType(comptime IO: type) type {
                 .tick = 0,
             };
             sampler.cpu_model = readCpuModel(io, &sampler.cpu_model_buffer);
-            sampler.files[file_index_proc_stat] = .{
-                .state = .closed,
-                .buffer = &sampler.proc_stat_buffer,
-            };
-            sampler.files[file_index_loadavg] = .{
-                .state = .closed,
-                .buffer = &sampler.loadavg_buffer,
-            };
-            sampler.files[file_index_cpu_temperature] = .{
-                .state = .closed,
-                .buffer = &sampler.cpu_temperature_buffer,
-            };
-            for (
-                sampler.files[file_index_cpu_frequency..],
-                &sampler.cpu_frequency_buffers,
-            ) |*file, *buffer| {
-                file.* = .{ .state = .closed, .buffer = buffer };
+            comptime assert(sampler.cpu_frequency_buffers.len == FileKind.cpu_frequency.count());
+            inline for (std.enums.values(FileKind)) |kind| {
+                // Neither `getFile` nor `getFiles` takes every kind.
+                const files = sampler.files[comptime kind.slotFirst()..][0..comptime kind.count()];
+                for (files, 0..) |*file, index| {
+                    // A new kind without a buffer here fails to compile.
+                    const buffer: []u8 = switch (kind) {
+                        .proc_stat => &sampler.proc_stat_buffer,
+                        .loadavg => &sampler.loadavg_buffer,
+                        .cpu_temperature => &sampler.cpu_temperature_buffer,
+                        .cpu_frequency => &sampler.cpu_frequency_buffers[index],
+                    };
+                    file.* = .{ .state = .closed, .buffer = buffer };
+                }
             }
-            sampler.files[file_index_proc_stat].open(io, "/proc/stat");
-            sampler.files[file_index_loadavg].open(io, "/proc/loadavg");
-            openCpuTemperature(io, &sampler.files[file_index_cpu_temperature]);
+            sampler.getFile(.proc_stat).open(io, "/proc/stat");
+            sampler.getFile(.loadavg).open(io, "/proc/loadavg");
+            openCpuTemperature(io, sampler.getFile(.cpu_temperature));
             sampler.openCpuFrequencies(io);
+        }
+
+        /// This returns the file of a kind with one file.
+        pub fn getFile(sampler: *Sampler, comptime kind: FileKind) *File {
+            comptime assert(kind.count() == 1);
+            return &sampler.files[comptime kind.slotFirst()];
+        }
+
+        /// This returns the files of a kind with more than one file.
+        fn getFiles(sampler: *Sampler, comptime kind: FileKind) *[kind.count()]File {
+            comptime assert(kind.count() > 1);
+            return sampler.files[comptime kind.slotFirst()..][0..comptime kind.count()];
         }
 
         /// This reads the CPU model from the CPUID brand.
@@ -351,14 +379,14 @@ pub fn SamplerType(comptime IO: type) type {
             const driver = readFile(io, driver_path, &driver_buffer) orelse return;
             if (!std.mem.eql(u8, driver, cpu_frequency_driver)) return;
             // No queued read uses the buffer of `/proc/stat` during startup.
-            assert(sampler.files[file_index_proc_stat].state != .reading);
+            assert(sampler.getFile(.proc_stat).state != .reading);
             const proc_stat_text =
                 readFile(io, "/proc/stat", &sampler.proc_stat_buffer) orelse return;
             const proc_stat = cpu.parseProcStat(proc_stat_text) orelse return;
             for (
                 proc_stat.cpu_time_ticks_busy,
                 &sampler.frequency_placeholders,
-                sampler.files[file_index_cpu_frequency..],
+                sampler.getFiles(.cpu_frequency),
                 0..,
             ) |time_ticks_busy, *placeholders, *file, cpu_number| {
                 assert(file.state == .closed);
@@ -437,14 +465,11 @@ pub fn SamplerType(comptime IO: type) type {
         /// Each read gives its bytes to one sample only.
         /// A read that completes later gives no value.
         pub fn sample(sampler: *Sampler, time_ms: u64) Sample {
-            const proc_stat_text = sampler.files[file_index_proc_stat].takeText();
-            const loadavg_text = sampler.files[file_index_loadavg].takeText();
-            const cpu_temperature_text = sampler.files[file_index_cpu_temperature].takeText();
+            const proc_stat_text = sampler.getFile(.proc_stat).takeText();
+            const loadavg_text = sampler.getFile(.loadavg).takeText();
+            const cpu_temperature_text = sampler.getFile(.cpu_temperature).takeText();
             var cpu_frequencies_khz: [cpu.cpu_count_max]?u32 = undefined;
-            for (
-                &cpu_frequencies_khz,
-                sampler.files[file_index_cpu_frequency..],
-            ) |*frequency_khz, *file| {
+            for (&cpu_frequencies_khz, sampler.getFiles(.cpu_frequency)) |*frequency_khz, *file| {
                 frequency_khz.* = if (file.takeText()) |text| cpu.parseFrequency(text) else null;
             }
             sampler.tick +%= 1;
