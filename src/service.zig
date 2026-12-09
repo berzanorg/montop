@@ -297,8 +297,9 @@ fn isBusier(_: void, service: Service, other: Service) bool {
 /// This is the size of the inotify read buffer.
 /// It holds the longest event, so a read never fails with `EINVAL`
 /// (`fs/notify/inotify/inotify_user.c`).
-/// It also holds 16 events of the longest unit name, and the rest wait for the next read.
-pub const event_buffer_size = 1 * stdx.KiB;
+/// It also holds 64 events of the longest unit name.
+/// More events wait for the next read.
+pub const event_buffer_size = 4 * stdx.KiB;
 
 const event_header_size = @sizeOf(linux.inotify_event);
 
@@ -314,7 +315,7 @@ fn nameSizePadded(name_size: usize) usize {
 comptime {
     assert(event_buffer_size >= event_header_size + nameSizePadded(file_name_size_max));
     const unit_event_size_max = event_header_size + nameSizePadded(directory_name_size_max);
-    assert(event_buffer_size / unit_event_size_max == 16);
+    assert(event_buffer_size / unit_event_size_max == 64);
 }
 
 /// This is the most events a buffer holds, each at least a header.
@@ -322,14 +323,13 @@ const event_count_max = event_buffer_size / event_header_size;
 
 /// This holds the result of one read of inotify events on `system.slice`.
 pub const UnitEvents = struct {
-    /// These units had their cgroup directory created or deleted.
-    /// A set loses the order, so the caller checks which directories exist now.
+    /// These units had their cgroup directory created.
     units: std.EnumSet(Unit),
     /// This is true when an event has no name or the bytes are bad, so every unit needs a check.
     rescan: bool,
 };
 
-/// This returns the units whose cgroup directory was created or deleted.
+/// This returns the units whose cgroup directory was created.
 /// An event without a name, like `IN_Q_OVERFLOW` or `IN_IGNORED`, sets `rescan`.
 /// The kernel writes only whole events, each name padded with zeros
 /// (`fs/notify/inotify/inotify_user.c`).
@@ -357,7 +357,8 @@ pub fn parseUnitEvents(events: []const u8) UnitEvents {
             unit_events.rescan = true;
             continue;
         }
-        if (event.mask & (linux.IN.CREATE | linux.IN.DELETE) == 0) continue;
+        // The watch has only `IN_CREATE`, and Linux sends only the events of its mask.
+        // So each event with a name is a creation (`fsnotify` in `fs/notify/fsnotify.c`).
         if (event.mask & linux.IN.ISDIR == 0) continue;
         const unit = Unit.fromDirectoryName(std.mem.sliceTo(name_field, 0)) orelse continue;
         unit_events.units.insert(unit);
@@ -861,12 +862,11 @@ fn eventBytes(comptime options: struct { mask: u32, name: []const u8 }) []const 
 }
 
 const mask_created = linux.IN.CREATE | linux.IN.ISDIR;
-const mask_deleted = linux.IN.DELETE | linux.IN.ISDIR;
 
 test "parseUnitEvents" {
     const events = comptime eventBytes(.{ .mask = mask_created, .name = "monad-bft.service" }) ++
-        eventBytes(.{ .mask = mask_deleted, .name = "monad-execution.service" }) ++
-        eventBytes(.{ .mask = mask_created, .name = "monad-execution.service" });
+        eventBytes(.{ .mask = mask_created, .name = "monad-execution.service" }) ++
+        eventBytes(.{ .mask = mask_created, .name = "monad-bft.service" });
     try std.testing.expectEqual(UnitEvents{
         .units = .initMany(&.{ .monad_bft, .monad_execution }),
         .rescan = false,
@@ -878,7 +878,7 @@ test "parseUnitEvents" {
 }
 
 test "parseUnitEvents when an event has no name" {
-    inline for ([_]u32{ linux.IN.Q_OVERFLOW, linux.IN.IGNORED, linux.IN.DELETE_SELF }) |mask| {
+    inline for ([_]u32{ linux.IN.Q_OVERFLOW, linux.IN.IGNORED }) |mask| {
         const events = comptime eventBytes(.{ .mask = mask, .name = "" }) ++
             eventBytes(.{ .mask = mask_created, .name = "monad-rpc.service" });
         try std.testing.expectEqual(UnitEvents{
@@ -890,9 +890,8 @@ test "parseUnitEvents when an event has no name" {
 
 test "parseUnitEvents when an event is not a unit" {
     const events = comptime eventBytes(.{ .mask = linux.IN.CREATE, .name = "monad-bft.service" }) ++
-        eventBytes(.{ .mask = linux.IN.OPEN | linux.IN.ISDIR, .name = "monad-rpc.service" }) ++
         eventBytes(.{ .mask = mask_created, .name = "monad-local-metrics.socket" }) ++
-        eventBytes(.{ .mask = mask_deleted, .name = "user.slice" });
+        eventBytes(.{ .mask = mask_created, .name = "user.slice" });
     try std.testing.expectEqual(
         UnitEvents{ .units = .empty, .rescan = false },
         parseUnitEvents(events),
@@ -931,7 +930,7 @@ test "parseUnitEvents when the bytes are bad" {
 test "parseUnitEvents when the buffer is full" {
     var event_buffer: [event_buffer_size]u8 = undefined;
     const events = eventsRepeated(&event_buffer, comptime eventBytes(.{
-        .mask = mask_deleted,
+        .mask = mask_created,
         .name = "monad-exec-events-uploader.service",
     }));
     try std.testing.expectEqual(event_buffer_size, events.len);
@@ -953,7 +952,7 @@ test "parseUnitEvents when the buffer is full" {
 
 test "parseUnitEvents when the bytes are damaged" {
     const events = comptime eventBytes(.{ .mask = mask_created, .name = "monad-bft.service" }) ++
-        eventBytes(.{ .mask = mask_deleted, .name = "monad-execution-genesis.service" }) ++
+        eventBytes(.{ .mask = mask_created, .name = "monad-execution-genesis.service" }) ++
         eventBytes(.{ .mask = linux.IN.Q_OVERFLOW, .name = "" });
     var generator = std.Random.DefaultPrng.init(42);
     const random = generator.random();
