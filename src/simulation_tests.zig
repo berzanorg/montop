@@ -17,6 +17,7 @@ const disk_stat_size_max = @import("sampler.zig").disk_stat_size_max;
 const hwmon_count_max = @import("sampler.zig").hwmon_count_max;
 const cgroup_cpu_stat_size_max = @import("sampler.zig").cgroup_cpu_stat_size_max;
 const cgroup_memory_stat_size_max = @import("sampler.zig").cgroup_memory_stat_size_max;
+const cgroup_open_try_count_max = @import("sampler.zig").cgroup_open_try_count_max;
 const cgroup_system_slice_path = @import("sampler.zig").cgroup_system_slice_path;
 const CgroupFileKind = @import("sampler.zig").CgroupFileKind;
 const service = @import("service.zig");
@@ -1143,11 +1144,12 @@ test "Sampler.sample when units run at startup" {
     fixture.init(&files, .{ .seed = 1 });
     defer fixture.deinit();
 
-    // The first tick opens and reads.
+    // The first tick watches, scans and reads.
     const first = fixture.sample();
     try testing.expectEqual(unit_reading, first.services.get(.monad_bft));
     try testing.expectEqual(unit_reading, first.services.get(.monad_rpc));
     try testing.expectEqual(null, first.services.get(.monad_execution));
+    try testing.expect(fixture.sampler.cgroup_inotify.state == .reading);
     // Each tick reads the files again.
     files[2].contents = "usage_usec 150\n";
     const second = fixture.sample();
@@ -1163,10 +1165,43 @@ test "Sampler.queue when a unit starts" {
     fixture.init(&files, .{ .seed = 1 });
     defer fixture.deinit();
 
-    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    // The startup scan gives each unit all its tries, one per deadline.
+    const try_counts_remaining = &fixture.sampler.cgroup_open_try_counts_remaining;
+    for (0..cgroup_open_try_count_max) |index| {
+        try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+        const try_count_remaining = cgroup_open_try_count_max - 1 - index;
+        try testing.expectEqual(try_count_remaining, try_counts_remaining.get(.monad_bft));
+    }
     testStartUnit(rows);
-    // The try at the next deadline opens and reads the new files.
+    // The tick that sees the event opens no file yet.
+    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
     try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(0, fixture.sampler.cgroup_open_try_counts_remaining.get(.monad_bft));
+}
+
+test "Sampler.queue when a folder that is not a unit starts" {
+    var files = [_]FakeFile{
+        system_slice_file,
+        .{ .path = cgroup_system_slice_path ++ "/foreign.service", .contents = null },
+    };
+    var fixture: UnitFixture = undefined;
+    fixture.init(&files, .{ .seed = 1 });
+    defer fixture.deinit();
+
+    // The tries of the startup scan run out.
+    for (0..cgroup_open_try_count_max) |_| _ = fixture.sample();
+    try testing.expect(fixture.sampler.cgroup_inotify.state == .reading);
+    files[1].contents = "";
+    files[1].replace_count += 1;
+    // The event ends the read, and no unit gets a try.
+    const sample = fixture.sample();
+    try testing.expect(fixture.sampler.cgroup_inotify.state == .idle);
+    const try_counts_remaining = &fixture.sampler.cgroup_open_try_counts_remaining.values;
+    try testing.expectEqual(0, std.mem.max(u32, try_counts_remaining));
+    for (sample.services.values) |reading| try testing.expectEqual(null, reading);
+    // The next deadline arms the read again.
+    _ = fixture.sample();
+    try testing.expect(fixture.sampler.cgroup_inotify.state == .reading);
 }
 
 test "Sampler.complete when a read fails" {
@@ -1187,9 +1222,10 @@ test "Sampler.complete when a read fails" {
     for (fixture.sampler.getFilesForUnit(.monad_bft)) |file| {
         try testing.expect(file.state == .closed);
     }
-    // The try at the next deadline opens the file that comes back.
+    // The failed read gave only that one try.
+    // The file that comes back stays unread.
     files[4].contents = unit_pids_current_text;
-    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
 }
 
 test "Sampler.queue when a unit restarts" {
@@ -1206,6 +1242,163 @@ test "Sampler.queue when a unit restarts" {
     const reading = fixture.sample().services.get(.monad_bft).?;
     try testing.expectEqual(5, reading.usage_usec);
     try testing.expectEqual(unit_reading.thread_count, reading.thread_count);
+}
+
+test "Sampler.queue when a unit restarts after its reads" {
+    var files = [_]FakeFile{system_slice_file} ++ testFakeFilesForUnit(.monad_bft);
+    const rows = files[1..5];
+    var fixture: UnitFixture = undefined;
+    fixture.init(&files, .{ .seed = 1 });
+    defer fixture.deinit();
+
+    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+    testStartUnit(rows);
+    rows[3].contents = null;
+    // The event comes while the old files are open.
+    // The unit gets all its tries.
+    fixture.io.submit();
+    drain(&fixture.io, &fixture.sampler);
+    try testing.expectEqual(
+        cgroup_open_try_count_max,
+        fixture.sampler.cgroup_open_try_counts_remaining.get(.monad_bft),
+    );
+    // The old reads fail, then the first try finds no `pids.current`.
+    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    rows[3].contents = unit_pids_current_text;
+    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+}
+
+test "Sampler.queue when a file is missing" {
+    // The file comes after 3 failed tries, and the 4th try opens it.
+    // Or it comes after 4 failed tries, and no 5th try happens.
+    const cases = [_]struct { try_count_failed: u32, reading: ?UnitReading }{
+        .{ .try_count_failed = 3, .reading = unit_reading },
+        .{ .try_count_failed = 4, .reading = null },
+    };
+    comptime assert(cgroup_open_try_count_max == 4);
+    for (cases) |case| {
+        var files = [_]FakeFile{system_slice_file} ++ testFakeFilesForUnit(.monad_bft);
+        const rows = files[1..5];
+        testStopUnit(rows);
+        var fixture: UnitFixture = undefined;
+        fixture.init(&files, .{ .seed = 1 });
+        defer fixture.deinit();
+
+        _ = fixture.sample();
+        testStartUnit(rows);
+        rows[3].contents = null;
+        // The first tick sees the event.
+        for (0..1 + case.try_count_failed) |_| {
+            try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+            for (fixture.sampler.getFilesForUnit(.monad_bft)) |file| {
+                try testing.expect(file.state == .closed);
+            }
+        }
+        rows[3].contents = unit_pids_current_text;
+        for (0..2) |_| {
+            try testing.expectEqual(case.reading, fixture.sample().services.get(.monad_bft));
+        }
+    }
+}
+
+test "Sampler.queue when the event queue overflows" {
+    // The fake queues 4 folders, and the 5th makes the overflow event.
+    comptime assert(io_simulated.inotify_event_count_max == 4);
+    const cases = [_]struct { unit_count_started: u32, is_closed: bool }{
+        .{ .unit_count_started = 4, .is_closed = false },
+        .{ .unit_count_started = 5, .is_closed = true },
+    };
+    const units = [_]Unit{ .monad_bft, .monad_execution, .monad_rpc, .monad_cruft, .monad_mpt };
+    for (cases) |case| {
+        var files: [1 + units.len * 4]FakeFile = undefined;
+        files[0] = system_slice_file;
+        inline for (units, 0..) |unit, index| {
+            const rows = files[1 + 4 * index ..][0..4];
+            rows.* = testFakeFilesForUnit(unit);
+            testStopUnit(rows);
+        }
+        var fixture: UnitFixture = undefined;
+        fixture.init(&files, .{ .seed = 1 });
+        defer fixture.deinit();
+
+        _ = fixture.sample();
+        for (0..case.unit_count_started) |index| testStartUnit(files[1 + 4 * index ..][0..4]);
+        _ = fixture.sample();
+        try testing.expectEqual(case.is_closed, fixture.sampler.cgroup_inotify.state == .closed);
+        // After an overflow, the next deadline watches, scans and arms the read in one tick.
+        const sample = fixture.sample();
+        for (units, 0..) |unit, index| {
+            const reading = if (index < case.unit_count_started) unit_reading else null;
+            try testing.expectEqual(reading, sample.services.get(unit));
+        }
+        try testing.expect(fixture.sampler.cgroup_inotify.state == .reading);
+    }
+}
+
+test "Sampler.queue when the instance cannot open" {
+    var files = [_]FakeFile{system_slice_file} ++ testFakeFilesForUnit(.monad_bft);
+    const rows = files[1..5];
+    testStopUnit(rows);
+    var fixture: UnitFixture = undefined;
+    fixture.init(&files, .{ .seed = 1, .inotify_open_fail = true });
+    defer fixture.deinit();
+
+    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    testStartUnit(rows);
+    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+    testStopUnit(rows);
+    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    testStartUnit(rows);
+    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+    try testing.expect(fixture.sampler.cgroup_inotify.state == .closed);
+
+    // The next deadline can watch the folder again.
+    fixture.io.options.inotify_open_fail = false;
+    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+    try testing.expect(fixture.sampler.cgroup_inotify.state == .reading);
+    // The scan left the open unit its tries.
+    // So a stop costs that many failed opens, then no more.
+    testStopUnit(rows);
+    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    for (0..cgroup_open_try_count_max) |_| {
+        try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    }
+    for (0..2) |_| {
+        const try_counts_remaining = &fixture.sampler.cgroup_open_try_counts_remaining;
+        try testing.expectEqual(0, try_counts_remaining.get(.monad_bft));
+        try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    }
+    try testing.expect(fixture.sampler.cgroup_inotify.state == .reading);
+}
+
+test "Sampler.complete when the inotify read fails" {
+    var files = [_]FakeFile{system_slice_file} ++ testFakeFilesForUnit(.monad_bft);
+    const rows = files[1..5];
+    testStopUnit(rows);
+    var fixture: UnitFixture = undefined;
+    fixture.init(&files, .{ .seed = 1 });
+    defer fixture.deinit();
+
+    // A buffer under the size of one event gives `EINVAL`
+    // (`inotify_read` in `fs/notify/inotify/inotify_user.c`).
+    fixture.sampler.cgroup_inotify.buffer = fixture.sampler.cgroup_inotify_buffer[0..15];
+    // The tries of the startup scan run out.
+    for (0..cgroup_open_try_count_max) |_| _ = fixture.sample();
+    testStartUnit(rows);
+    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    try testing.expect(fixture.sampler.cgroup_inotify.state == .closed);
+    // The next deadline watches again, and its scan finds the unit.
+    fixture.sampler.cgroup_inotify.buffer = &fixture.sampler.cgroup_inotify_buffer;
+    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+    try testing.expect(fixture.sampler.cgroup_inotify.state == .reading);
+    testStopUnit(rows);
+    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    testStartUnit(rows);
+    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    try testing.expect(fixture.sampler.cgroup_inotify.state == .idle);
+    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
 }
 
 test "Sampler.complete when a read fails while a sibling read runs" {
@@ -1241,6 +1434,7 @@ test "Sampler.complete when a read fails while a sibling read runs" {
     // A running read closes its file when it ends, though the file reads well.
     finish(&fixture.io, &fixture.sampler);
     for (unit_files) |file| try testing.expect(file.state == .closed);
+    try testing.expectEqual(1, fixture.sampler.cgroup_open_try_counts_remaining.get(.monad_bft));
 }
 
 test "Sampler.sample when unit reads are late" {

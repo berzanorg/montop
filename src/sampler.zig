@@ -4,6 +4,7 @@
 //! At startup it also reads each online CPU's frequency placeholders and opens its frequency file.
 //! At startup it also finds the Triedb disk.
 //! It also reads the cgroup files of the Monad services.
+//! It learns of started services by inotify.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -204,6 +205,8 @@ pub const CgroupFileKind = enum {
 const cgroup_paths: std.EnumArray(Unit, [CgroupFileKind.count][:0]const u8) = paths: {
     var paths: std.EnumArray(Unit, [CgroupFileKind.count][:0]const u8) = undefined;
     for (std.enums.values(Unit)) |unit| {
+        // The watch of `system.slice` sees only a folder made directly in it.
+        assert(std.mem.findScalar(u8, unit.name(), '/') == null);
         for (std.enums.values(CgroupFileKind), paths.getPtr(unit)) |file, *path| {
             path.* = std.fmt.comptimePrint(
                 cgroup_system_slice_path ++ "/{s}.service/{s}",
@@ -213,6 +216,16 @@ const cgroup_paths: std.EnumArray(Unit, [CgroupFileKind.count][:0]const u8) = pa
     }
     break :paths paths;
 };
+
+/// This is the number of deadlines that try to open a unit's files after an event or a scan.
+/// A controller turned on after the folder is made adds its files later
+/// (`cgroup_apply_control_enable` in `kernel/cgroup/cgroup.c`).
+/// Four deadlines give such a controller 1 s.
+pub const cgroup_open_try_count_max = 4;
+
+comptime {
+    assert(cgroup_open_try_count_max * constants.tick_ms == std.time.ms_per_s);
+}
 
 /// This is the most bytes of a unit's `cpu.stat` that one read copies.
 /// It is the smallest power of two that holds the bound below.
@@ -289,9 +302,9 @@ const file_count_max = sum: {
 comptime {
     // A slot is a `u16` in `UserData`.
     assert(file_count_max <= std.math.maxInt(u16));
-    // A tick queues at most one read per file.
-    assert(file_count_max <= constants.submission_entry_count);
-    // `complete` takes each slot from `slotFirst` on as a cgroup file.
+    // A tick queues at most one read per file, and the inotify read.
+    assert(file_count_max + 1 <= constants.submission_entry_count);
+    // `completeFile` takes each slot from `slotFirst` on as a cgroup file.
     assert(FileKind.cgroup.slotFirst() + FileKind.cgroup.count() == file_count_max);
 }
 
@@ -396,6 +409,12 @@ pub fn SamplerType(comptime IO: type) type {
         cgroup_cpu_stat_buffers: [service.service_count][cgroup_cpu_stat_size_max]u8,
         cgroup_memory_stat_buffers: [service.service_count][cgroup_memory_stat_size_max]u8,
         cgroup_pids_current_buffers: [service.service_count][number_size_max]u8,
+        /// This is the inotify instance on `system.slice`, with its read.
+        /// A failure closes it until the next deadline.
+        cgroup_inotify: File,
+        cgroup_inotify_buffer: [service.event_buffer_size]u8,
+        /// This counts the deadlines left to open each unit's files.
+        cgroup_open_try_counts_remaining: std.EnumArray(Unit, u32),
         /// This points into `cpu_model_buffer`.
         cpu_model: ?[]const u8,
         cpu_model_buffer: [cpu.brand_size_max]u8,
@@ -405,7 +424,7 @@ pub fn SamplerType(comptime IO: type) type {
         tick: u32,
 
         comptime {
-            assert(@sizeOf(Sampler) == 111880);
+            assert(@sizeOf(Sampler) == 116064);
         }
 
         /// This fills the sampler in place, as each file's buffer and the CPU model point into it.
@@ -424,6 +443,9 @@ pub fn SamplerType(comptime IO: type) type {
                 .cgroup_cpu_stat_buffers = undefined,
                 .cgroup_memory_stat_buffers = undefined,
                 .cgroup_pids_current_buffers = undefined,
+                .cgroup_inotify = .{ .state = .closed, .buffer = &sampler.cgroup_inotify_buffer },
+                .cgroup_inotify_buffer = undefined,
+                .cgroup_open_try_counts_remaining = .initFill(0),
                 .cpu_model = undefined,
                 .cpu_model_buffer = undefined,
                 .frequency_placeholders = @splat(null),
@@ -617,8 +639,9 @@ pub fn SamplerType(comptime IO: type) type {
             return buffer[0..size];
         }
 
-        /// This closes every open file.
-        /// The caller must take every completion first.
+        /// This closes every open file, except an inotify instance whose read runs.
+        /// Linux cancels that read when it tears down the ring (`io_uring/io_uring.c`).
+        /// The caller must take every other completion first.
         /// A pending read can still write its buffer.
         /// This is only for the tests.
         /// The program exits without it.
@@ -627,10 +650,21 @@ pub fn SamplerType(comptime IO: type) type {
                 assert(file.state != .reading);
                 if (file.state == .idle) file.close(io);
             }
+            if (sampler.cgroup_inotify.state == .idle) sampler.cgroup_inotify.close(io);
         }
 
         /// This queues this tick's reads.
+        /// A closed instance gets a new watch, then a scan.
+        /// The watch comes first to see a unit that starts during the scan.
+        /// The scan gives each unit all its open tries.
+        /// The inotify read goes in the same submit as the file reads.
         pub fn queue(sampler: *Sampler, io: *IO) void {
+            if (sampler.cgroup_inotify.state == .closed) {
+                if (io.inotifyOpen(cgroup_system_slice_path)) |fd| {
+                    sampler.cgroup_inotify.state = .{ .idle = .{ .fd = fd, .size = null } };
+                }
+                sampler.cgroup_open_try_counts_remaining = .initFill(cgroup_open_try_count_max);
+            }
             sampler.openCgroupFiles(io);
             for (&sampler.files, 0..) |*file, index| {
                 file.queue(io, .{
@@ -640,19 +674,26 @@ pub fn SamplerType(comptime IO: type) type {
                     .generation = sampler.tick,
                 });
             }
+            sampler.cgroup_inotify.queue(io, .{ .operation = .inotify_read });
         }
 
-        /// This opens the files of each unit with no open file.
+        /// This opens the files of each unit that has tries left and no open file.
         /// A unit with a read still running on one file waits for its completion.
         fn openCgroupFiles(sampler: *Sampler, io: *IO) void {
             for (std.enums.values(Unit)) |unit| {
+                const try_count_remaining = sampler.cgroup_open_try_counts_remaining.getPtr(unit);
+                if (try_count_remaining.* == 0) continue;
                 const files = sampler.getFilesForUnit(unit);
                 if (fileCountClosed(files) < files.len) continue;
+                try_count_remaining.* -= 1;
                 for (files, cgroup_paths.get(unit), 0..) |*file, path, opened_count| {
                     file.open(io, path);
                     if (file.state != .closed) continue;
                     for (files[0..opened_count]) |*opened| opened.close(io);
                     break;
+                } else {
+                    // Open files need no more tries.
+                    try_count_remaining.* = 0;
                 }
                 const closed_count = fileCountClosed(files);
                 assert(closed_count == 0 or closed_count == files.len);
@@ -666,10 +707,18 @@ pub fn SamplerType(comptime IO: type) type {
         }
 
         /// This takes the completion of a read.
-        /// A failed unit read closes the unit's idle files.
-        /// A file still reading closes when its read completes.
         pub fn complete(sampler: *Sampler, io: *IO, completion: Completion) void {
-            assert(completion.user_data.operation == .file_read);
+            switch (completion.user_data.operation) {
+                .file_read => sampler.completeFile(io, completion),
+                .inotify_read => sampler.completeInotify(io, completion),
+            }
+        }
+
+        /// This takes the completion of a file read.
+        /// A failed unit read closes the unit's idle files.
+        /// It also gives the unit one open try.
+        /// A file still reading closes when its read completes.
+        fn completeFile(sampler: *Sampler, io: *IO, completion: Completion) void {
             const slot = completion.user_data.slot;
             assert(slot < file_count_max);
             sampler.files[slot].complete(.{
@@ -684,6 +733,28 @@ pub fn SamplerType(comptime IO: type) type {
             for (files) |*file| {
                 if (file.state == .idle) file.close(io);
             }
+            const try_count_remaining = sampler.cgroup_open_try_counts_remaining.getPtr(unit);
+            try_count_remaining.* = @max(try_count_remaining.*, 1);
+        }
+
+        /// This takes the completion of the inotify read.
+        /// Each created unit gets all its open tries.
+        /// An error, an event without a name, or bad bytes close the instance.
+        /// Then the next deadline watches again and scans every unit.
+        fn completeInotify(sampler: *Sampler, io: *IO, completion: Completion) void {
+            assert(completion.user_data.slot == 0);
+            // An event that arrives in a later tick still counts.
+            sampler.cgroup_inotify.complete(.{ .result = completion.result, .is_current = true });
+            const events: service.UnitEvents = if (sampler.cgroup_inotify.takeText()) |text|
+                service.parseUnitEvents(text)
+            else
+                .{ .units = .empty, .rescan = true };
+            for (std.enums.values(Unit)) |unit| {
+                if (events.units.contains(unit)) {
+                    sampler.cgroup_open_try_counts_remaining.set(unit, cgroup_open_try_count_max);
+                }
+            }
+            if (events.rescan) sampler.cgroup_inotify.close(io);
         }
 
         /// This parses this tick's reads and ends the tick.

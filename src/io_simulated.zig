@@ -55,7 +55,7 @@ const result_too_small = -@as(i32, @backingInt(linux.E.INVAL));
 
 /// This is like `fs.inotify.max_queued_events` (`fs/notify/inotify/inotify_user.c`).
 /// A small limit lets a short test fill the queue.
-const inotify_event_count_max = 4;
+pub const inotify_event_count_max = 4;
 
 /// This fills a buffer from its queueing until its read is done.
 /// A value made from bytes the read did not write shows this byte.
@@ -104,6 +104,9 @@ pub const Chance = struct {
 /// No fault changes the bytes a read copies.
 pub const Options = struct {
     seed: u64,
+    /// This makes `inotifyOpen` fail.
+    /// An `open` still works.
+    inotify_open_fail: bool = false,
     /// This makes a read done 1 ms to 2 ticks after the kernel takes it, like a read that waits.
     /// It is drawn per read.
     /// It does not delay an inotify read.
@@ -316,8 +319,17 @@ pub const IO = struct {
     }
 
     /// This checks that every file is closed.
+    /// An inotify instance may stay open while its read runs.
+    /// Linux cancels that read when it tears down the ring (`io_uring/io_uring.c`).
     pub fn deinit(io: *IO) void {
-        for (io.open_files) |open_file| assert(open_file == null);
+        for (io.open_files) |open_file| {
+            if (open_file) |file| assert(file.is_inotify);
+        }
+        if (io.inotify == null) return;
+        assert(io.completed_count == 0);
+        assert(io.queued_count == 0);
+        assert(io.running_count == 1);
+        assert(io.reads[0].open_file.is_inotify);
     }
 
     /// This queues a read and fills its buffer with `junk`.
@@ -534,6 +546,7 @@ pub const IO = struct {
     /// It gives the lowest free number, as `open` does.
     pub fn inotifyOpen(io: *IO, path: [:0]const u8) ?i32 {
         assert(io.inotify == null);
+        if (io.options.inotify_open_fail) return null;
         const fd = io.open(path) orelse return null;
         // The descriptor was just opened.
         const open_file = &io.open_files[io.openFileIndex(fd)].?;
@@ -1474,6 +1487,17 @@ test "IO.inotifyOpen when the instance is closed" {
     io.close(fd);
     try testing.expect(io.inotify == null);
     try testExpectEvents(comptime testCreated("a"), io.take().?, &buffer);
+}
+
+test "IO.deinit when an inotify read runs" {
+    var files = [_]FakeFile{.{ .path = "/slice", .contents = "" }};
+    var io = IO.init(&files, .{ .seed = 1 });
+    var buffer: [32]u8 = undefined;
+    const fd = io.inotifyOpen("/slice").?;
+    io.queueRead(.{ .operation = .inotify_read }, fd, &buffer);
+    io.submit();
+    try testing.expectEqual(1, io.running_count);
+    io.deinit();
 }
 
 test "IO.deviceNumber" {

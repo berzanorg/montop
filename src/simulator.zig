@@ -245,8 +245,8 @@ pub fn tick(io: *IO, sampler: *Sampler) Sample {
 pub fn drain(io: *IO, sampler: *Sampler) void {
     var completion_count: u32 = 0;
     while (io.take()) |completion| : (completion_count += 1) {
-        // Each file has at most one read pending.
-        assert(completion_count < sampler.files.len);
+        // Each file and the inotify instance have at most one read pending.
+        assert(completion_count < sampler.files.len + 1);
         sampler.complete(io, completion);
     }
 }
@@ -258,6 +258,7 @@ fn readCount(io: *const IO) u32 {
 }
 
 /// This turns off the faults that delay a read, then takes every pending read.
+/// Only the read of the inotify instance can stay pending, as it waits for an event.
 /// Then `Sampler.deinit` can close the files.
 pub fn finish(io: *IO, sampler: *Sampler) void {
     io.options.read_slow = .never;
