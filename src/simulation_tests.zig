@@ -26,6 +26,7 @@ const Sample = @import("history.zig").Sample;
 const UnitReading = @import("history.zig").UnitReading;
 const Sampler = @import("sampler.zig").SamplerType(IO);
 const Simulator = @import("simulator.zig").Simulator;
+const UnitCoverage = @import("simulator.zig").UnitCoverage;
 const tick = @import("simulator.zig").tick;
 const drain = @import("simulator.zig").drain;
 const finish = @import("simulator.zig").finish;
@@ -34,7 +35,8 @@ const Parsed = @import("simulator.zig").Parsed;
 const testing = std.testing;
 
 /// These are the seeds that `zig build test` runs.
-const seeds = [_]u64{ 1, 2, 3, 4, 5, 6, 7, 8 };
+/// Together they reach every case that `Simulator.step` counts.
+const seeds = [_]u64{ 1, 2, 3, 4, 9, 10, 11, 12 };
 
 /// This is enough ticks for a file to go and come back in some seed.
 const tick_count = 400;
@@ -45,6 +47,7 @@ test "Simulator.step" {
     var cut_count: u32 = 0;
     var gone_count: u32 = 0;
     var back_count: u32 = 0;
+    var unit_coverage: UnitCoverage = .{};
     for (seeds) |seed| {
         var simulator: Simulator = undefined;
         simulator.init(seed);
@@ -56,6 +59,9 @@ test "Simulator.step" {
         cut_count += simulator.cut_count;
         gone_count += simulator.gone_count;
         back_count += simulator.back_count;
+        inline for (comptime std.meta.fieldNames(UnitCoverage)) |name| {
+            @field(unit_coverage, name) += @field(simulator.unit_coverage, name);
+        }
     }
     // Together the seeds reach every case below.
     try testing.expect(value_count > 0);
@@ -63,6 +69,9 @@ test "Simulator.step" {
     try testing.expect(cut_count > 0);
     try testing.expect(gone_count > 0);
     try testing.expect(back_count > 0);
+    inline for (comptime std.meta.fieldNames(UnitCoverage)) |name| {
+        try testing.expect(@field(unit_coverage, name) > 0);
+    }
 }
 
 test "Simulator.expectedProcStat" {

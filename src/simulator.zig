@@ -1,4 +1,5 @@
 //! This runs the sampler against a fake machine from a seed, with no real time.
+//! The machine has `/proc/stat` and the Monad units, which start, stop and restart.
 //! After each tick, the sample must match the machine.
 //! Run it with `zig build simulator -- --ticks=N --seed=N`.
 
@@ -11,8 +12,13 @@ const IO = io_simulated.IO;
 const FakeFile = io_simulated.FakeFile;
 const Chance = io_simulated.Chance;
 const Sample = @import("history.zig").Sample;
+const service = @import("service.zig");
+const Unit = service.Unit;
 const proc_stat_size_max = @import("sampler.zig").proc_stat_size_max;
 const proc_stat_line_size_max = @import("sampler.zig").proc_stat_line_size_max;
+const cgroup_system_slice_path = @import("sampler.zig").cgroup_system_slice_path;
+const CgroupFileKind = @import("sampler.zig").CgroupFileKind;
+const cgroup_open_try_count_max = @import("sampler.zig").cgroup_open_try_count_max;
 const Sampler = @import("sampler.zig").SamplerType(IO);
 const stdx = @import("stdx.zig");
 
@@ -24,6 +30,127 @@ const intr_line = "intr 0\n";
 
 /// This is the chance that a gone file comes back as a new file, each tick.
 const back_chance: Chance = .{ .numerator = 1, .denominator = 8 };
+
+/// These are the chances of each unit change, per tick.
+/// Fewer stops than starts keep most units running.
+/// Yet enough stay down for a burst to overflow the inotify queue.
+const unit_start_chance: Chance = .{ .numerator = 1, .denominator = 16 };
+const unit_stop_chance: Chance = .{ .numerator = 1, .denominator = 32 };
+const unit_restart_chance: Chance = .{ .numerator = 1, .denominator = 64 };
+/// This is the chance that every stopped unit starts in the same tick.
+const unit_burst_chance: Chance = .{ .numerator = 1, .denominator = 64 };
+/// This is the chance, at each start, that one file of the unit stays missing.
+const unit_missing_file_chance: Chance = .{ .numerator = 1, .denominator = 8 };
+/// This is the chance that the foreign folder is made again.
+const foreign_start_chance: Chance = .{ .numerator = 1, .denominator = 16 };
+
+/// This is the most ticks after a start at which a missing file appears.
+/// Twice the tries lets some files come after the last try.
+const missing_tick_count_max = 2 * cgroup_open_try_count_max;
+
+/// This is the most free deadlines of an unchanged unit before the sampler must read it.
+/// A deadline is free when no read of the unit is pending and the fake kernel holds no event.
+/// A slow read keeps the unit's files busy for many ticks, and a late event comes in a later tick.
+/// At the first free deadline, the old files fail to read, or the unit opens.
+/// Once all old reads finish, the next free deadline can open the files.
+/// Open files give a reading even while their new reads are pending.
+/// Two free deadlines are enough.
+/// The third is a spare.
+const free_deadline_count_max = 3;
+
+/// This is the row of `system.slice` in the file table, after `/proc/stat`.
+const cgroup_system_slice_row = 1;
+
+/// This is the number of rows of a unit: its folder, then its files.
+const unit_row_count = 1 + CgroupFileKind.count;
+
+/// This is the row of the first unit's folder.
+const unit_row_first = 2;
+
+/// This is the row of a folder made in `system.slice` that is not a unit.
+const foreign_row = unit_row_first + service.service_count * unit_row_count;
+
+/// This is the number of rows of the file table.
+const row_count = foreign_row + 1;
+
+/// This is the path of each row of the file table.
+const row_paths: [row_count][:0]const u8 = paths: {
+    var paths: [row_count][:0]const u8 = undefined;
+    paths[0] = "/proc/stat";
+    paths[cgroup_system_slice_row] = cgroup_system_slice_path;
+    for (std.enums.values(Unit)) |unit| {
+        const folder = std.fmt.comptimePrint(
+            cgroup_system_slice_path ++ "/{s}.service",
+            .{unit.name()},
+        );
+        paths[rowFirstForUnit(unit)] = folder;
+        for (std.enums.values(CgroupFileKind), 1..) |file, offset| {
+            paths[rowFirstForUnit(unit) + offset] = std.fmt.comptimePrint(
+                "{s}/{s}",
+                .{ folder, file.name() },
+            );
+        }
+    }
+    paths[foreign_row] = cgroup_system_slice_path ++ "/foreign.service";
+    break :paths paths;
+};
+
+/// This returns the first row of the unit, its folder.
+fn rowFirstForUnit(unit: Unit) usize {
+    return unit_row_first + @as(usize, @backingInt(unit)) * unit_row_count;
+}
+
+/// This is the most bytes of a unit's file that the machine writes.
+const unit_text_size_max = 256;
+
+comptime {
+    // The longest text is `memory.stat`.
+    // Each line has a key, a space, up to 20 digits and a newline.
+    var size: usize = 0;
+    for (std.meta.fieldNames(service.MemoryStat)) |key| {
+        size += key.len + " ".len + 20 + "\n".len;
+    }
+    assert(size <= unit_text_size_max);
+    // `expectUnits` and `writeUnit` take the files in this order.
+    assert(std.mem.eql(
+        CgroupFileKind,
+        std.enums.values(CgroupFileKind),
+        &.{ .cpu_stat, .memory_stat, .pids_current },
+    ));
+}
+
+/// This is a unit of the fake machine: what its files say, and when a missing file appears.
+const FakeUnit = struct {
+    usage_usec: u64,
+    memory_stat: service.MemoryStat,
+    thread_count: u32,
+    /// This is the number of ticks until the missing file appears, or 0 when no file is missing.
+    missing_tick_count_remaining: u32,
+    /// This is the number of free deadlines before the sampler must read the unit.
+    /// It is `null` when the sampler may never open the unit.
+    free_deadline_count_remaining: ?u32,
+    /// These hold the text of each file, in the order of `CgroupFileKind`.
+    text_buffers: [CgroupFileKind.count][unit_text_size_max]u8,
+};
+
+/// This counts what happened to the units, to show that each case was reached.
+pub const UnitCoverage = struct {
+    /// This counts the readings with CPU time.
+    value_count: u64 = 0,
+    /// This counts the readings that must exist, as the unit has no free deadlines left.
+    liveness_check_count: u64 = 0,
+    start_count: u64 = 0,
+    stop_count: u64 = 0,
+    restart_count: u64 = 0,
+    /// This counts the starts of a folder that is not a unit.
+    foreign_start_count: u64 = 0,
+    /// This counts the starts where a file stays missing.
+    missing_file_count: u64 = 0,
+    /// This counts the missing files that appear after the start.
+    missing_file_appear_count: u64 = 0,
+    /// This counts the ticks that end with a closed inotify instance.
+    inotify_closed_tick_count: u64 = 0,
+};
 
 /// This is the number of ticks in one simulated day.
 const tick_count_default = std.time.ms_per_day / constants.tick_ms;
@@ -42,6 +169,8 @@ comptime {
 /// The machine's `/proc/stat` changes every tick.
 /// A change can cut the file or remove it.
 /// A removed file can come back as a new file.
+/// A stopped unit has no folder.
+/// A started unit has a new one.
 pub const Simulator = struct {
     generator: std.Random.DefaultPrng,
     cpu_count: u32,
@@ -53,13 +182,15 @@ pub const Simulator = struct {
     /// This is the size of the whole text, before any cut.
     text_size: usize,
     /// This is the file table of the fake kernel.
-    files: [1]FakeFile,
+    files: [row_count]FakeFile,
+    units: std.EnumArray(Unit, FakeUnit),
+    unit_coverage: UnitCoverage,
     io: IO,
     sampler: Sampler,
     /// This is the version of the file that the sampler opened.
     replace_count_opened: u32,
     value_count: u32,
-    /// This counts the ticks without a read queued and done in that tick.
+    /// This counts the ticks without a `/proc/stat` read queued and done in that tick.
     late_count: u32,
     cut_count: u32,
     gone_count: u32,
@@ -78,9 +209,21 @@ pub const Simulator = struct {
         // A gone file gives the sampler no more values.
         // So the file goes rarely.
         simulator.gone_chance = .{ .numerator = random.uintAtMost(u32, 1), .denominator = 512 };
-        simulator.files = .{.{ .path = "/proc/stat", .contents = simulator.writeProcStat() }};
+        for (&simulator.files, row_paths) |*file, path| {
+            file.* = .{ .path = path, .contents = null };
+        }
+        simulator.files[0].contents = simulator.writeProcStat();
+        simulator.files[cgroup_system_slice_row].contents = "";
+        simulator.files[foreign_row].contents = "";
+        simulator.units = .initUndefined();
+        simulator.unit_coverage = .{};
+        for (std.enums.values(Unit)) |unit| {
+            if (random.boolean()) simulator.startUnit(unit, false);
+        }
         simulator.io = IO.init(&simulator.files, faultOptions(random));
         simulator.sampler.init(&simulator.io);
+        // The late check in `step` takes slot 0 as the slot of `/proc/stat`.
+        assert(simulator.sampler.getFile(.proc_stat) == &simulator.sampler.files[0]);
         simulator.replace_count_opened = simulator.files[0].replace_count;
         simulator.value_count = 0;
         simulator.late_count = 0;
@@ -96,16 +239,18 @@ pub const Simulator = struct {
         simulator.io.deinit();
     }
 
-    /// This runs one tick and checks the sample against the file.
+    /// This runs one tick and checks the sample against the machine.
     pub fn step(simulator: *Simulator) !void {
         const io = &simulator.io;
         simulator.change();
-        // The fake kernel's counts show whether a read is pending.
+        simulator.changeUnits();
+        // The fake kernel's flag shows whether the read of `/proc/stat` is pending.
         // The check does not trust the sampler's own state.
         // With no read pending, the sampler must queue one.
-        const can_queue = readCount(io) == 0;
+        const slots_pending_before = io.slots_pending.get(.file_read);
+        const can_queue = !slots_pending_before[0];
         const sample = tick(io, &simulator.sampler);
-        const is_done = readCount(io) == 0;
+        const is_done = !io.slots_pending.getPtrConst(.file_read)[0];
         if (!can_queue or !is_done) simulator.late_count += 1;
 
         // The file changes only before the deadline work.
@@ -116,9 +261,174 @@ pub const Simulator = struct {
         const expected = if (contents) |text| simulator.expectedProcStat(text) else null;
         try std.testing.expectEqual(expected, sample.proc_stat);
         if (sample.proc_stat != null) simulator.value_count += 1;
+        try simulator.expectUnits(sample, &slots_pending_before);
 
         io.submitAndWait(constants.tick_ms);
         drain(io, &simulator.sampler);
+        if (io.inotify == null) simulator.unit_coverage.inotify_closed_tick_count += 1;
+    }
+
+    /// This checks each unit's reading against the machine.
+    /// Only a read queued and finished at this deadline can give a value.
+    fn expectUnits(
+        simulator: *Simulator,
+        sample: Sample,
+        slots_pending_before: *const [constants.submission_entry_count]bool,
+    ) !void {
+        const slots_pending = simulator.io.slots_pending.getPtrConst(.file_read);
+        for (std.enums.values(Unit)) |unit| {
+            const rows = simulator.files[rowFirstForUnit(unit)..][0..unit_row_count];
+            const reading = sample.services.get(unit);
+            if (rows[0].contents == null) {
+                if (reading) |unit_reading| {
+                    try std.testing.expect(simulator.isUnitReadPending(unit));
+                    try std.testing.expectEqual(null, unit_reading.usage_usec);
+                    try std.testing.expectEqual(null, unit_reading.memory_stat);
+                    try std.testing.expectEqual(null, unit_reading.thread_count);
+                }
+                continue;
+            }
+            const fake_unit = simulator.units.getPtrConst(unit);
+            if (fake_unit.free_deadline_count_remaining == 0) {
+                try std.testing.expect(reading != null);
+                simulator.unit_coverage.liveness_check_count += 1;
+            }
+            const unit_reading = reading orelse continue;
+            const slot_first = Sampler.slotFirstForUnit(unit);
+            inline for (.{ "usage_usec", "memory_stat", "thread_count" }, 0..) |field, index| {
+                const slot = slot_first + index;
+                const is_current = !slots_pending_before[slot] and !slots_pending[slot];
+                const expected = if (is_current and rows[1 + index].contents != null)
+                    @field(fake_unit, field)
+                else
+                    null;
+                try std.testing.expectEqual(expected, @field(unit_reading, field));
+            }
+            if (unit_reading.usage_usec != null) simulator.unit_coverage.value_count += 1;
+        }
+    }
+
+    /// This is true while a read of any file of the unit is pending in the fake kernel.
+    fn isUnitReadPending(simulator: *const Simulator, unit: Unit) bool {
+        const slot_first = Sampler.slotFirstForUnit(unit);
+        const slots_pending = simulator.io.slots_pending.getPtrConst(.file_read);
+        const slots_pending_for_unit = slots_pending[slot_first..][0..CgroupFileKind.count];
+        return std.mem.findScalar(bool, slots_pending_for_unit, true) != null;
+    }
+
+    /// This counts a free deadline down for a unit that the sampler must read.
+    fn countFreeDeadline(simulator: *Simulator, unit: Unit) void {
+        assert(simulator.units.getPtrConst(unit).missing_tick_count_remaining == 0);
+        if (simulator.io.inotify) |*inotify| {
+            if (inotify.event_count > 0) return;
+        }
+        if (simulator.isUnitReadPending(unit)) return;
+        if (simulator.units.getPtr(unit).free_deadline_count_remaining) |*count| count.* -|= 1;
+    }
+
+    /// This moves the units one tick ahead.
+    /// A running unit grows, stops or restarts.
+    /// A stopped unit starts, alone or with every other stopped unit in a burst.
+    fn changeUnits(simulator: *Simulator) void {
+        const random = simulator.generator.random();
+        const is_burst = draw(random, unit_burst_chance);
+        for (std.enums.values(Unit)) |unit| {
+            const rows = simulator.files[rowFirstForUnit(unit)..][0..unit_row_count];
+            if (rows[0].contents == null) {
+                if (!is_burst and !draw(random, unit_start_chance)) continue;
+                simulator.startUnit(unit, simulator.io.inotify != null);
+                simulator.unit_coverage.start_count += 1;
+            } else if (draw(random, unit_stop_chance)) {
+                for (rows) |*row| row.contents = null;
+                simulator.unit_coverage.stop_count += 1;
+            } else if (draw(random, unit_restart_chance)) {
+                simulator.startUnit(unit, simulator.io.inotify != null);
+                simulator.unit_coverage.restart_count += 1;
+            } else {
+                const fake_unit = simulator.units.getPtr(unit);
+                fake_unit.usage_usec += simulator.generator.next() % 1000;
+                fake_unit.memory_stat.anon += simulator.generator.next() % 4096;
+                if (fake_unit.missing_tick_count_remaining > 0) {
+                    fake_unit.missing_tick_count_remaining -= 1;
+                } else {
+                    simulator.countFreeDeadline(unit);
+                }
+                simulator.writeUnit(unit);
+            }
+        }
+        if (!draw(random, foreign_start_chance)) return;
+        // A folder made again gives an event, as a start does.
+        simulator.files[foreign_row].replace_count += 1;
+        simulator.unit_coverage.foreign_start_count += 1;
+    }
+
+    /// This makes the unit's folder and files new, as when systemd starts the unit.
+    /// A new cgroup's CPU time starts at 0 (`cgroup_create` in `kernel/cgroup/cgroup.c`).
+    /// One file can stay missing for a while, as when a controller is turned on after the folder.
+    fn startUnit(simulator: *Simulator, unit: Unit, is_watched: bool) void {
+        const random = simulator.generator.random();
+        const fake_unit = simulator.units.getPtr(unit);
+        fake_unit.usage_usec = 0;
+        fake_unit.thread_count = random.intRangeAtMost(u32, 1, 64);
+        fake_unit.missing_tick_count_remaining = 0;
+        fake_unit.free_deadline_count_remaining = free_deadline_count_max;
+        inline for (comptime std.meta.fieldNames(service.MemoryStat)) |key| {
+            @field(fake_unit.memory_stat, key) = random.uintLessThan(u64, 1 << 40);
+        }
+        const rows = simulator.files[rowFirstForUnit(unit)..][0..unit_row_count];
+        for (rows) |*row| {
+            row.contents = "";
+            row.replace_count += 1;
+        }
+        simulator.writeUnit(unit);
+        if (!draw(random, unit_missing_file_chance)) return;
+        rows[1 + random.uintLessThan(usize, CgroupFileKind.count)].contents = null;
+        const missing_tick_count = random.intRangeAtMost(u32, 1, missing_tick_count_max);
+        fake_unit.missing_tick_count_remaining = missing_tick_count;
+        // A watched start gets its tries at the deadlines after the event.
+        // An unwatched start gets them from a scan at this deadline, one tick sooner.
+        const missing_tick_count_tried_max: u32 = if (is_watched)
+            cgroup_open_try_count_max
+        else
+            cgroup_open_try_count_max - 1;
+        if (missing_tick_count > missing_tick_count_tried_max) {
+            fake_unit.free_deadline_count_remaining = null;
+        }
+        simulator.unit_coverage.missing_file_count += 1;
+    }
+
+    /// This writes the text of each file of the unit.
+    /// A missing file stays missing until its ticks are over, then it appears as a new file.
+    fn writeUnit(simulator: *Simulator, unit: Unit) void {
+        assert(simulator.files[rowFirstForUnit(unit)].contents != null);
+        const fake_unit = simulator.units.getPtr(unit);
+        const files = simulator.files[rowFirstForUnit(unit) + 1 ..][0..CgroupFileKind.count];
+        const buffers = &fake_unit.text_buffers;
+        // Each text fits its buffer, as the comptime check of `unit_text_size_max` shows.
+        const cpu_stat = std.fmt.bufPrint(
+            &buffers[0],
+            "usage_usec {d}\nuser_usec 0\n",
+            .{fake_unit.usage_usec},
+        ) catch unreachable;
+        var writer: std.Io.Writer = .fixed(&buffers[1]);
+        inline for (comptime std.meta.fieldNames(service.MemoryStat)) |key| {
+            const value = @field(fake_unit.memory_stat, key);
+            writer.print("{s} {d}\n", .{ key, value }) catch unreachable;
+        }
+        const pids_current = std.fmt.bufPrint(
+            &buffers[2],
+            "{d}\n",
+            .{fake_unit.thread_count},
+        ) catch unreachable;
+        const texts = [_][]const u8{ cpu_stat, writer.buffered(), pids_current };
+        for (files, texts) |*file, text| {
+            if (file.contents == null) {
+                if (fake_unit.missing_tick_count_remaining > 0) continue;
+                file.replace_count += 1;
+                simulator.unit_coverage.missing_file_appear_count += 1;
+            }
+            file.contents = text;
+        }
     }
 
     /// This moves the machine one tick ahead.
@@ -249,12 +559,6 @@ pub fn drain(io: *IO, sampler: *Sampler) void {
         assert(completion_count < sampler.files.len + 1);
         sampler.complete(io, completion);
     }
-}
-
-/// This counts the reads that the fake kernel holds.
-/// A read counts from its queueing until its completion is taken.
-fn readCount(io: *const IO) u32 {
-    return io.queued_count + io.running_count + io.completed_count;
 }
 
 /// This turns off the faults that delay a read, then takes every pending read.
@@ -399,4 +703,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
         simulator.gone_count,
         simulator.back_count,
     });
+    std.debug.print("units", .{});
+    inline for (comptime std.meta.fieldNames(UnitCoverage)) |name| {
+        std.debug.print(" {s}={d}", .{ name, @field(simulator.unit_coverage, name) });
+    }
+    std.debug.print("\n", .{});
 }

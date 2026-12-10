@@ -511,8 +511,14 @@ pub fn SamplerType(comptime IO: type) type {
 
         /// This returns the files of a unit, in the order of `CgroupFileKind`.
         pub fn getFilesForUnit(sampler: *Sampler, unit: Unit) *[CgroupFileKind.count]File {
+            return sampler.files[slotFirstForUnit(unit)..][0..CgroupFileKind.count];
+        }
+
+        /// This returns the slot of the unit's first file, its `cpu.stat`.
+        pub fn slotFirstForUnit(unit: Unit) usize {
+            const slot_first = comptime FileKind.cgroup.slotFirst();
             const offset = @as(usize, @backingInt(unit)) * CgroupFileKind.count;
-            return sampler.getFiles(.cgroup)[offset..][0..CgroupFileKind.count];
+            return slot_first + offset;
         }
 
         /// This reads the CPU model from the CPUID brand.
