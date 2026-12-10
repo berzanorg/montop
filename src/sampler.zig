@@ -3,6 +3,7 @@
 //! At startup it also finds the CPU temperature file.
 //! At startup it also reads each online CPU's frequency placeholders and opens its frequency file.
 //! At startup it also finds the Triedb disk.
+//! At startup it also finds the interface of the default route.
 //! It also reads the cgroup files of the Monad services.
 //! It learns of started services by inotify.
 
@@ -11,6 +12,7 @@ const assert = std.debug.assert;
 const constants = @import("constants.zig");
 const cpu = @import("cpu.zig");
 const memory = @import("memory.zig");
+const network = @import("network.zig");
 const triedb = @import("triedb.zig");
 const service = @import("service.zig");
 const stdx = @import("stdx.zig");
@@ -109,6 +111,12 @@ comptime {
     // This shows that no smaller power of two holds the bound.
     assert(line_size_max > disk_stat_size_max / 2);
 }
+
+/// This is the most bytes of `/proc/net/dev` that one read copies.
+/// It is one page, 4 KiB on x86_64.
+/// A read gives whole lines up to one page (`seq_read_iter` in `fs/seq_file.c`).
+/// So a line past the first page is never seen, and its counters read as `null`.
+pub const net_dev_size_max = 4 * stdx.KiB;
 
 /// This is the `stat` file of a block device, by its major and minor numbers.
 /// Linux links the device under `/sys/dev/block` (`device_add` in `drivers/base/core.c`).
@@ -261,6 +269,7 @@ const FileKind = enum {
     free_hugepages_2mib,
     free_hugepages_1gib,
     disk_stat,
+    net_dev,
     /// CPU n's `scaling_cur_freq` is file n of this kind.
     cpu_frequency,
     /// Each unit has its `CgroupFileKind` files side by side, in unit order.
@@ -275,6 +284,7 @@ const FileKind = enum {
             .free_hugepages_2mib,
             .free_hugepages_1gib,
             .disk_stat,
+            .net_dev,
             => 1,
             .cpu_frequency => cpu.cpu_count_max,
             .cgroup => service.service_count * CgroupFileKind.count,
@@ -405,6 +415,7 @@ pub fn SamplerType(comptime IO: type) type {
         free_hugepages_2mib_buffer: [number_size_max]u8,
         free_hugepages_1gib_buffer: [number_size_max]u8,
         disk_stat_buffer: [disk_stat_size_max]u8,
+        net_dev_buffer: [net_dev_size_max]u8,
         cpu_frequency_buffers: [cpu.cpu_count_max][cpu_frequency_size_max]u8,
         cgroup_cpu_stat_buffers: [service.service_count][cgroup_cpu_stat_size_max]u8,
         cgroup_memory_stat_buffers: [service.service_count][cgroup_memory_stat_size_max]u8,
@@ -415,6 +426,10 @@ pub fn SamplerType(comptime IO: type) type {
         cgroup_inotify_buffer: [service.event_buffer_size]u8,
         /// This counts the deadlines left to open each unit's files.
         cgroup_open_try_counts_remaining: std.EnumArray(Unit, u32),
+        /// This is the interface of the default route at startup, in `interface_name_buffer`.
+        /// It is `null` when startup found none.
+        interface_name: ?[]const u8,
+        interface_name_buffer: [network.interface_name_size_max]u8,
         /// This points into `cpu_model_buffer`.
         cpu_model: ?[]const u8,
         cpu_model_buffer: [cpu.brand_size_max]u8,
@@ -424,10 +439,11 @@ pub fn SamplerType(comptime IO: type) type {
         tick: u32,
 
         comptime {
-            assert(@sizeOf(Sampler) == 116064);
+            assert(@sizeOf(Sampler) == 120224);
         }
 
-        /// This fills the sampler in place, as each file's buffer and the CPU model point into it.
+        /// This fills the sampler in place, as each file's buffer points into it.
+        /// The CPU model and the interface name point into it too.
         /// Each sample also points at the sampler's frequency placeholders.
         pub fn init(sampler: *Sampler, io: *IO) void {
             sampler.* = .{
@@ -439,6 +455,7 @@ pub fn SamplerType(comptime IO: type) type {
                 .free_hugepages_2mib_buffer = undefined,
                 .free_hugepages_1gib_buffer = undefined,
                 .disk_stat_buffer = undefined,
+                .net_dev_buffer = undefined,
                 .cpu_frequency_buffers = undefined,
                 .cgroup_cpu_stat_buffers = undefined,
                 .cgroup_memory_stat_buffers = undefined,
@@ -446,6 +463,8 @@ pub fn SamplerType(comptime IO: type) type {
                 .cgroup_inotify = .{ .state = .closed, .buffer = &sampler.cgroup_inotify_buffer },
                 .cgroup_inotify_buffer = undefined,
                 .cgroup_open_try_counts_remaining = .initFill(0),
+                .interface_name = null,
+                .interface_name_buffer = undefined,
                 .cpu_model = undefined,
                 .cpu_model_buffer = undefined,
                 .frequency_placeholders = @splat(null),
@@ -466,6 +485,7 @@ pub fn SamplerType(comptime IO: type) type {
                         .free_hugepages_2mib => &sampler.free_hugepages_2mib_buffer,
                         .free_hugepages_1gib => &sampler.free_hugepages_1gib_buffer,
                         .disk_stat => &sampler.disk_stat_buffer,
+                        .net_dev => &sampler.net_dev_buffer,
                         .cpu_frequency => &sampler.cpu_frequency_buffers[index],
                         .cgroup => buffer: {
                             const cgroup_files = comptime std.enums.values(CgroupFileKind);
@@ -480,6 +500,12 @@ pub fn SamplerType(comptime IO: type) type {
                     file.* = .{ .state = .closed, .buffer = buffer };
                 }
             }
+            sampler.openFiles(io);
+        }
+
+        /// This opens each file that the sampler reads every tick.
+        /// A file that cannot open stays closed for the run.
+        fn openFiles(sampler: *Sampler, io: *IO) void {
             sampler.getFile(.proc_stat).open(io, "/proc/stat");
             sampler.getFile(.loadavg).open(io, "/proc/loadavg");
             openCpuTemperature(io, sampler.getFile(.cpu_temperature));
@@ -494,6 +520,7 @@ pub fn SamplerType(comptime IO: type) type {
                 "/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages",
             );
             openDiskStat(io, sampler.getFile(.disk_stat));
+            sampler.openNetDev(io);
             sampler.openCpuFrequencies(io);
         }
 
@@ -637,6 +664,24 @@ pub fn SamplerType(comptime IO: type) type {
             return cpu.parseFrequency(readFile(io, path, &buffer) orelse return null);
         }
 
+        /// This finds the interface of the default route, then opens `/proc/net/dev`.
+        /// The route is read only here, so a route or name that changes later needs a restart.
+        fn openNetDev(sampler: *Sampler, io: *IO) void {
+            const file = sampler.getFile(.net_dev);
+            assert(file.state == .closed);
+            assert(sampler.interface_name == null);
+            var route_buffer: [network.route_size_max]u8 = undefined;
+            const route_text = readFile(io, "/proc/net/route", &route_buffer) orelse return;
+            // A full buffer may hold a cut file, which may hide a lower-metric default route.
+            if (route_text.len == route_buffer.len) return;
+            const route_interface_name = network.parseRoute(route_text) orelse return;
+            assert(route_interface_name.len <= network.interface_name_size_max);
+            const interface_name = sampler.interface_name_buffer[0..route_interface_name.len];
+            @memcpy(interface_name, route_interface_name);
+            sampler.interface_name = interface_name;
+            file.open(io, "/proc/net/dev");
+        }
+
         /// This reads a file once at startup, or returns `null` when it cannot.
         fn readFile(io: *IO, path: [:0]const u8, buffer: []u8) ?[]const u8 {
             const fd = io.open(path) orelse return null;
@@ -774,6 +819,7 @@ pub fn SamplerType(comptime IO: type) type {
             const free_hugepages_2mib_text = sampler.getFile(.free_hugepages_2mib).takeText();
             const free_hugepages_1gib_text = sampler.getFile(.free_hugepages_1gib).takeText();
             const disk_stat_text = sampler.getFile(.disk_stat).takeText();
+            const net_dev_text = sampler.getFile(.net_dev).takeText();
             var cpu_frequencies_khz: [cpu.cpu_count_max]?u32 = undefined;
             for (&cpu_frequencies_khz, sampler.getFiles(.cpu_frequency)) |*frequency_khz, *file| {
                 frequency_khz.* = if (file.takeText()) |text| cpu.parseFrequency(text) else null;
@@ -803,7 +849,11 @@ pub fn SamplerType(comptime IO: type) type {
                     stdx.parseDecimalLine(text)
                 else
                     null,
-                .link_stats = null,
+                // A text needs an open file, which needs the interface (`openNetDev`).
+                .link_stats = if (net_dev_text) |text| network.parseNetDev(.{
+                    .text = text,
+                    .interface_name = sampler.interface_name.?,
+                }) else null,
                 .disk_stat = if (disk_stat_text) |text| triedb.parseDiskStat(text) else null,
                 .services = services,
             };

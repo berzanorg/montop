@@ -5,6 +5,7 @@ const assert = std.debug.assert;
 const constants = @import("constants.zig");
 const cpu = @import("cpu.zig");
 const triedb = @import("triedb.zig");
+const network = @import("network.zig");
 const io_simulated = @import("io_simulated.zig");
 const IO = io_simulated.IO;
 const FakeFile = io_simulated.FakeFile;
@@ -14,6 +15,7 @@ const proc_stat_size_max = @import("sampler.zig").proc_stat_size_max;
 const loadavg_size_max = @import("sampler.zig").loadavg_size_max;
 const meminfo_size_max = @import("sampler.zig").meminfo_size_max;
 const disk_stat_size_max = @import("sampler.zig").disk_stat_size_max;
+const net_dev_size_max = @import("sampler.zig").net_dev_size_max;
 const hwmon_count_max = @import("sampler.zig").hwmon_count_max;
 const cgroup_cpu_stat_size_max = @import("sampler.zig").cgroup_cpu_stat_size_max;
 const cgroup_memory_stat_size_max = @import("sampler.zig").cgroup_memory_stat_size_max;
@@ -246,6 +248,52 @@ const disk_stat_text_later = "200 0 1600 60 40 0 320 80 0 90 140 0 0 0 0 0 0\n";
 const disk_stat = triedb.parseDiskStat(disk_stat_text).?;
 const disk_stat_later = triedb.parseDiskStat(disk_stat_text_later).?;
 
+/// This is a default route line through the interface, with metric 100.
+fn routeLineDefault(comptime interface_name: []const u8) []const u8 {
+    return interface_name ++ "\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0";
+}
+
+/// This is a local route line, which is not a default route.
+const route_line_local = "enp4s0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0";
+
+/// This is `/proc/net/route` with the default route through `enp4s0`.
+const route_text = network.routeText(&.{routeLineDefault("enp4s0")});
+
+/// This is `/proc/net/route` with only a local route, so no default route.
+const route_text_no_default = network.routeText(&.{route_line_local});
+
+/// This is a route file longer than the sampler reads.
+/// Its first page holds whole lines with a default route through `enp4s0`.
+/// A lower-metric default route through `eth1` comes after it, so the first page alone is wrong.
+const route_text_long = text: {
+    var lines: [32][]const u8 = @splat(route_line_local);
+    lines[0] = routeLineDefault("enp4s0");
+    lines[31] = "eth1\t00000000\t0101A8C0\t0003\t0\t0\t50\t00000000\t0\t0\t0";
+    break :text network.routeText(&lines);
+};
+
+comptime {
+    // The header and 31 lines fill the first page exactly, and the `eth1` line comes after it.
+    assert(route_text_long[network.route_size_max - 1] == '\n');
+    assert(std.mem.startsWith(u8, route_text_long[network.route_size_max..], "eth1\t"));
+}
+
+const net_dev_header = "Inter-|   Receive  |  Transmit\n face |bytes    packets errs\n";
+const net_dev_line_lo = "    lo: 100 2 0 0 0 0 0 0 100 2 0 0 0 0 0 0\n";
+const net_dev_line = "enp4s0: 1000 10 1 2 0 0 0 0 2000 20 3 4 0 0 0 0\n";
+const net_dev_line_later = "enp4s0: 1500 15 1 2 0 0 0 0 2600 26 3 4 0 0 0 0\n";
+const net_dev_text = net_dev_header ++ net_dev_line_lo ++ net_dev_line;
+const net_dev_text_later = net_dev_header ++ net_dev_line_lo ++ net_dev_line_later;
+
+const link_stats = network.parseNetDev(.{
+    .text = net_dev_text,
+    .interface_name = "enp4s0",
+}).?;
+const link_stats_later = network.parseNetDev(.{
+    .text = net_dev_text_later,
+    .interface_name = "enp4s0",
+}).?;
+
 test "Sampler.sample" {
     var files = [_]FakeFile{
         .{ .path = "/proc/stat", .contents = proc_stat_text },
@@ -255,6 +303,8 @@ test "Sampler.sample" {
         .{ .path = free_hugepages_2mib_path, .contents = "1894\n" },
         .{ .path = free_hugepages_1gib_path, .contents = "4\n" },
         .{ .path = disk_stat_path, .contents = disk_stat_text },
+        .{ .path = "/proc/net/dev", .contents = net_dev_text },
+        .{ .path = "/proc/net/route", .contents = route_text },
         triedb_device_file,
         cpufreq_driver_file,
     } ++ testCpufreqFiles(.{
@@ -281,6 +331,7 @@ test "Sampler.sample" {
     try testing.expectEqual(1894, first.hugepage_count_free_2mib);
     try testing.expectEqual(4, first.hugepage_count_free_1gib);
     try testing.expectEqual(disk_stat, first.disk_stat);
+    try testing.expectEqual(link_stats, first.link_stats);
     try testing.expectEqual(
         cpu.FrequencyPlaceholders{ .scaling_min_freq = 1400000, .cpuinfo_min_freq = 600000 },
         first.frequency_placeholders[0],
@@ -299,9 +350,10 @@ test "Sampler.sample" {
     files[4].contents = "1893\n";
     files[5].contents = "3\n";
     files[6].contents = disk_stat_text_later;
+    files[7].contents = net_dev_text_later;
     // The sampler reads the minimums only at startup.
-    files[9].contents = "1500000\n";
-    files[11].contents = "4500000\n";
+    files[11].contents = "1500000\n";
+    files[13].contents = "4500000\n";
     const second = tick(&io, &sampler);
     try testing.expectEqual(proc_stat_later, second.proc_stat);
     try testing.expectEqual(455, second.thread_count);
@@ -310,6 +362,7 @@ test "Sampler.sample" {
     try testing.expectEqual(1893, second.hugepage_count_free_2mib);
     try testing.expectEqual(3, second.hugepage_count_free_1gib);
     try testing.expectEqual(disk_stat_later, second.disk_stat);
+    try testing.expectEqual(link_stats_later, second.link_stats);
     try testing.expectEqual(4500000, second.cpu_frequencies_khz[0]);
     try testing.expectEqual(
         cpu.FrequencyPlaceholders{ .scaling_min_freq = 1400000, .cpuinfo_min_freq = 600000 },
@@ -456,6 +509,78 @@ test "Sampler.sample when the disk stat file fills the buffer" {
         const value = tick(&io, &sampler).disk_stat;
         try testing.expectEqual(case.read_ios, if (value) |known| known.read_ios else null);
     }
+}
+
+test "Sampler.sample when the net dev file fills the buffer" {
+    comptime assert(net_dev_size_max == 4096);
+    // The first text ends at the buffer's end.
+    // The second is 1 byte longer, so the read cuts the newline.
+    // Spaces pad the front, which the parser skips.
+    const cases = [_]struct { size: usize, rx_bytes: ?u64 }{
+        .{ .size = net_dev_size_max, .rx_bytes = 1000 },
+        .{ .size = net_dev_size_max + 1, .rx_bytes = null },
+    };
+    var text_buffer: [net_dev_size_max + 1]u8 = undefined;
+    for (cases) |case| {
+        const text = text_buffer[0..case.size];
+        @memset(text[0 .. text.len - net_dev_line.len], ' ');
+        @memcpy(text[text.len - net_dev_line.len ..], net_dev_line);
+        const files = [_]FakeFile{
+            .{ .path = "/proc/net/dev", .contents = text },
+            .{ .path = "/proc/net/route", .contents = route_text },
+        };
+        var io = IO.init(&files, .{ .seed = 1 });
+        defer io.deinit();
+        var sampler: Sampler = undefined;
+        sampler.init(&io);
+        defer sampler.deinit(&io);
+
+        const value = tick(&io, &sampler).link_stats;
+        try testing.expectEqual(case.rx_bytes, if (value) |known| known.rx_bytes else null);
+    }
+}
+
+test "Sampler.sample when the interface line is gone" {
+    var files = [_]FakeFile{
+        .{ .path = "/proc/net/dev", .contents = net_dev_text },
+        .{ .path = "/proc/net/route", .contents = route_text },
+    };
+    var io = IO.init(&files, .{ .seed = 1 });
+    defer io.deinit();
+    var sampler: Sampler = undefined;
+    sampler.init(&io);
+    defer sampler.deinit(&io);
+
+    try testing.expectEqual(link_stats, tick(&io, &sampler).link_stats);
+    // Another interface's line is never taken for the missing one.
+    files[0].contents = net_dev_header ++ net_dev_line_lo;
+    try testing.expectEqual(null, tick(&io, &sampler).link_stats);
+    // The file stays open, so the line counts again when it comes back.
+    files[0].contents = net_dev_text_later;
+    try testing.expectEqual(link_stats_later, tick(&io, &sampler).link_stats);
+}
+
+test "Sampler.sample when the interface name is the longest" {
+    // The sampler copies the name at startup, so the copy must hold the longest.
+    const name = "abcdefghijklmno";
+    comptime assert(name.len == network.interface_name_size_max);
+    const files = [_]FakeFile{
+        .{
+            .path = "/proc/net/dev",
+            .contents = net_dev_header ++ name ++ ": 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n",
+        },
+        .{
+            .path = "/proc/net/route",
+            .contents = comptime network.routeText(&.{routeLineDefault(name)}),
+        },
+    };
+    var io = IO.init(&files, .{ .seed = 1 });
+    defer io.deinit();
+    var sampler: Sampler = undefined;
+    sampler.init(&io);
+    defer sampler.deinit(&io);
+
+    try testing.expectEqual(10, tick(&io, &sampler).link_stats.?.tx_packets);
 }
 
 test "Sampler.sample when the file is gone" {
@@ -956,6 +1081,34 @@ test "Sampler.init when the Triedb disk is missing" {
         files[0].contents = disk_stat_text;
         files[1] = triedb_device_file;
         try testing.expectEqual(null, tick(&io, &sampler).disk_stat);
+    }
+}
+
+test "Sampler.init when the default route or the net dev file is missing" {
+    // The cases have no route file, a route file that fills the buffer, no default route,
+    // and no `/proc/net/dev`.
+    const cases = [_]struct { route_contents: ?[]const u8, net_dev_contents: ?[]const u8 }{
+        .{ .route_contents = null, .net_dev_contents = net_dev_text },
+        .{ .route_contents = route_text_long, .net_dev_contents = net_dev_text },
+        .{ .route_contents = route_text_no_default, .net_dev_contents = net_dev_text },
+        .{ .route_contents = route_text, .net_dev_contents = null },
+    };
+    for (cases) |case| {
+        var files = [_]FakeFile{
+            .{ .path = "/proc/net/dev", .contents = case.net_dev_contents },
+            .{ .path = "/proc/net/route", .contents = case.route_contents },
+        };
+        var io = IO.init(&files, .{ .seed = 1 });
+        defer io.deinit();
+        var sampler: Sampler = undefined;
+        sampler.init(&io);
+        defer sampler.deinit(&io);
+
+        try testing.expectEqual(null, tick(&io, &sampler).link_stats);
+        // The sampler finds the interface only at startup.
+        files[0].contents = net_dev_text;
+        files[1].contents = route_text;
+        try testing.expectEqual(null, tick(&io, &sampler).link_stats);
     }
 }
 

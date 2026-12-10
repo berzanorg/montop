@@ -307,8 +307,8 @@ fn routeLine(comptime fields: []const u8) []const u8 {
     return fields ++ &padding ++ "\n";
 }
 
-/// This adds the kernel's header line.
-fn routeText(comptime lines: []const []const u8) []const u8 {
+/// This builds `/proc/net/route` for tests: the header, then the lines, each padded.
+pub fn routeText(comptime lines: []const []const u8) []const u8 {
     var text: []const u8 = routeLine("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric" ++
         "\tMask\t\tMTU\tWindow\tIRTT");
     for (lines) |line| text = text ++ routeLine(line);
