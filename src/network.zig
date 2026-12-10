@@ -1,4 +1,5 @@
-//! This finds the interface of the default route in `/proc/net/route` and reads its counters.
+//! This finds the interface of the default route in `/proc/net/route`.
+//! It parses that interface's counters in `/proc/net/dev` and computes the network panel.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -23,12 +24,6 @@ const RTF_UP = 0x0001;
 
 /// This route flag means the route rejects traffic (`include/uapi/linux/route.h`).
 const RTF_REJECT = 0x0200;
-
-/// This is the routing message (RTM) type of a stats reply (`include/uapi/linux/rtnetlink.h`).
-const RTM_NEWSTATS = 92;
-
-/// This marks the part of the reply that holds the counters (`include/uapi/linux/if_link.h`).
-const IFLA_STATS_LINK_64 = 1;
 
 /// This returns the interface of the default route, like `enp4s0`.
 /// The lowest metric wins, then the first route.
@@ -124,8 +119,10 @@ fn parseMetric(text: []const u8) ?u32 {
     return @intCast(metric);
 }
 
-/// This holds the first 8 counters of `rtnl_link_stats64` (`include/uapi/linux/if_link.h`).
-pub const LinkStats = extern struct {
+/// This holds the counters of one interface, as `/proc/net/dev` shows them.
+/// Its `rx_dropped` also counts `rx_missed_errors`.
+/// The kernel adds the two in `dev_seq_printf_stats` (`net/core/net-procfs.c`).
+pub const LinkStats = struct {
     rx_packets: u64,
     tx_packets: u64,
     rx_bytes: u64,
@@ -150,52 +147,42 @@ pub const LinkStats = extern struct {
     }
 };
 
-/// This is the start of a netlink stats reply, in the machine's byte order.
-/// It is `nlmsghdr`, `if_stats_msg`, and `nlattr`, then the counters
-/// (`include/uapi/linux/netlink.h` and `include/uapi/linux/if_link.h`).
-const StatsReply = extern struct {
-    nlmsg_len: u32,
-    nlmsg_type: u16,
-    nlmsg_flags: u16,
-    nlmsg_seq: u32,
-    nlmsg_pid: u32,
-    family: u8,
-    pad1: u8,
-    pad2: u16,
-    ifindex: u32,
-    filter_mask: u32,
-    nla_len: u16,
-    nla_type: u16,
-    link_stats: LinkStats,
+/// This is the number of counters on an interface line of `/proc/net/dev`.
+const net_dev_field_count = 16;
 
-    comptime {
-        assert(@offsetOf(StatsReply, "family") == 16);
-        assert(@offsetOf(StatsReply, "nla_len") == 28);
-        assert(@offsetOf(StatsReply, "link_stats") == 32);
-        assert(@sizeOf(StatsReply) == 96);
+/// This returns the counters of one interface from `/proc/net/dev` (`net/core/net-procfs.c`).
+/// A line is the name, a colon and 16 numbers: 8 receive counters, then 8 send counters.
+/// It is `null` when no whole line has the name, or when its numbers are bad.
+/// The first line with the name decides.
+/// A last line without a newline is skipped, as the read may have cut it.
+pub fn parseNetDev(options: struct { text: []const u8, interface_name: []const u8 }) ?LinkStats {
+    assert(isInterfaceName(options.interface_name));
+    var rest = options.text;
+    while (std.mem.cutScalar(u8, rest, '\n')) |cut| {
+        const line, rest = cut;
+        // A name has no colon (`dev_valid_name` in `net/core/dev.c`), so the first one ends it.
+        const name_text, const numbers_text = std.mem.cutScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trimStart(u8, name_text, " ");
+        if (!std.mem.eql(u8, name, options.interface_name)) continue;
+
+        var number_list: [net_dev_field_count]u64 = undefined;
+        var fields = std.mem.tokenizeScalar(u8, numbers_text, ' ');
+        for (&number_list) |*number| {
+            number.* = stdx.parseDecimal(fields.next() orelse return null) orelse return null;
+        }
+        if (fields.next() != null) return null;
+        return .{
+            .rx_bytes = number_list[0],
+            .rx_packets = number_list[1],
+            .rx_errors = number_list[2],
+            .rx_dropped = number_list[3],
+            .tx_bytes = number_list[8],
+            .tx_packets = number_list[9],
+            .tx_errors = number_list[10],
+            .tx_dropped = number_list[11],
+        };
     }
-};
-
-/// This returns the counters of a netlink stats reply.
-/// It is `null` when the reply is too short or for another request.
-/// A reply cut after the counters still works, because only its start is read.
-pub fn parseLinkStats(reply: []const u8, options: struct {
-    sequence: u32,
-    interface_index: u32,
-}) ?LinkStats {
-    assert(options.interface_index > 0);
-    if (reply.len < @sizeOf(StatsReply)) return null;
-    const stats_reply = std.mem.bytesToValue(StatsReply, reply[0..@sizeOf(StatsReply)]);
-    if (stats_reply.nlmsg_len < @sizeOf(StatsReply)) return null;
-    if (stats_reply.nlmsg_type != RTM_NEWSTATS) return null;
-    if (stats_reply.nlmsg_seq != options.sequence) return null;
-    if (stats_reply.ifindex != options.interface_index) return null;
-    if (stats_reply.nla_type != IFLA_STATS_LINK_64) return null;
-    // The attribute's length counts its header and must end inside the message.
-    const attribute_offset = @offsetOf(StatsReply, "nla_len");
-    if (stats_reply.nla_len < @sizeOf(StatsReply) - attribute_offset) return null;
-    if (stats_reply.nla_len > stats_reply.nlmsg_len - attribute_offset) return null;
-    return stats_reply.link_stats;
+    return null;
 }
 
 /// This is one reading of the interface counters.
@@ -445,117 +432,97 @@ test "parseRoute when the text is damaged" {
     }
 }
 
-/// These are a node's counters of `enp4s0`, from `ip -s -s link`.
-const link_stats_node: LinkStats = .{
-    .rx_packets = 2157729945,
-    .tx_packets = 1974264683,
-    .rx_bytes = 1809333898628,
-    .tx_bytes = 1646441478023,
-    .rx_errors = 0,
-    .tx_errors = 0,
-    .rx_dropped = 0,
-    .tx_dropped = 0,
-};
+/// These are the first lines of `/proc/net/dev`, which the parser skips.
+const net_dev_header = "Inter-|   Receive  |  Transmit\n face |bytes    packets errs\n";
 
-/// This is the size of a reply in Linux 6.8, with all 25 counters (`include/uapi/linux/if_link.h`).
-const reply_size = @offsetOf(StatsReply, "link_stats") + 25 * 8;
+/// This is the line of `lo`, padded as the kernel pads it.
+const net_dev_line_lo = "    lo:     100       2    0    0    0     0          0         0 " ++
+    "     100       2    0    0    0     0       0          0\n";
 
-/// This is a reply as the kernel builds it, with the node's counters.
-const reply_node: StatsReply = .{
-    .nlmsg_len = reply_size,
-    .nlmsg_type = RTM_NEWSTATS,
-    .nlmsg_flags = 0,
-    .nlmsg_seq = 7,
-    .nlmsg_pid = 0,
-    .family = 0,
-    .pad1 = 0,
-    .pad2 = 0,
-    .ifindex = 2,
-    .filter_mask = 1 << (IFLA_STATS_LINK_64 - 1),
-    .nla_len = reply_size - @offsetOf(StatsReply, "nla_len"),
-    .nla_type = IFLA_STATS_LINK_64,
-    .link_stats = link_stats_node,
-};
+/// This is a node's line of `enp4s0`, with the small counts 3 to 7 made up.
+const net_dev_line_node = "enp4s0: 1809333898628 2157729945    3    4    0     0          0" ++
+    "         5 1646441478023 1974264683    6    7    0     0       0          0\n";
 
-fn replyBytes(reply: StatsReply) [reply_size]u8 {
-    var bytes: [reply_size]u8 = @splat(0);
-    @memcpy(bytes[0..@sizeOf(StatsReply)], std.mem.asBytes(&reply));
-    return bytes;
+/// This parses the line of the node's interface.
+fn parseNetDevNode(text: []const u8) ?LinkStats {
+    return parseNetDev(.{ .text = text, .interface_name = "enp4s0" });
 }
 
-fn replyWith(changes: anytype) StatsReply {
-    var reply = reply_node;
-    inline for (comptime std.meta.fieldNames(@TypeOf(changes))) |name| {
-        @field(reply, name) = @field(changes, name);
-    }
-    return reply;
+test "parseNetDev" {
+    const text = net_dev_header ++ net_dev_line_lo ++ net_dev_line_node;
+    try std.testing.expectEqual(LinkStats{
+        .rx_packets = 2157729945,
+        .tx_packets = 1974264683,
+        .rx_bytes = 1809333898628,
+        .tx_bytes = 1646441478023,
+        .rx_errors = 3,
+        .tx_errors = 6,
+        .rx_dropped = 4,
+        .tx_dropped = 7,
+    }, parseNetDevNode(text));
+    const link_stats_lo = parseNetDev(.{ .text = text, .interface_name = "lo" });
+    try std.testing.expectEqual(100, link_stats_lo.?.rx_bytes);
 }
 
-/// This parses a reply to the request that `reply_node` answers.
-fn parseNodeReply(reply: []const u8) ?LinkStats {
-    return parseLinkStats(reply, .{
-        .sequence = reply_node.nlmsg_seq,
-        .interface_index = reply_node.ifindex,
-    });
-}
-
-test "parseLinkStats" {
-    const bytes = replyBytes(reply_node);
-    try std.testing.expectEqual(link_stats_node, parseNodeReply(&bytes));
-}
-
-test "parseLinkStats when the reply answers another request" {
-    for ([_]StatsReply{
-        replyWith(.{ .nlmsg_type = 2 }),
-        replyWith(.{ .nlmsg_seq = 8 }),
-        replyWith(.{ .ifindex = 3 }),
-        replyWith(.{ .nla_type = 0 }),
-    }) |reply| {
-        const bytes = replyBytes(reply);
-        try std.testing.expectEqual(null, parseNodeReply(&bytes));
+test "parseNetDev when the name is partial or absent" {
+    const text = net_dev_header ++ net_dev_line_lo ++ net_dev_line_node;
+    for ([_][]const u8{ "enp4s", "enp4s00", "p4s0", "4s", "eth0", "l", "o" }) |name| {
+        try std.testing.expectEqual(null, parseNetDev(.{ .text = text, .interface_name = name }));
     }
 }
 
-test "parseLinkStats when a length is wrong" {
-    for ([_]StatsReply{
-        replyWith(.{ .nla_len = 67 }),
-        replyWith(.{ .nlmsg_len = 95 }),
-        replyWith(.{ .nlmsg_len = 96 }),
-    }) |reply| {
-        const bytes = replyBytes(reply);
-        try std.testing.expectEqual(null, parseNodeReply(&bytes));
-    }
-
-    for ([_]StatsReply{
-        replyWith(.{ .nla_len = 68 }),
-        replyWith(.{ .nlmsg_len = 96, .nla_len = 68 }),
-        replyWith(.{ .nlmsg_len = 4096 }),
-    }) |reply| {
-        const bytes = replyBytes(reply);
-        try std.testing.expectEqual(link_stats_node, parseNodeReply(&bytes));
-    }
+test "parseNetDev when the name is the longest" {
+    // The longest name has no padding before it.
+    const name = "abcdefghijklmno";
+    comptime assert(name.len == interface_name_size_max);
+    const text = name ++ ": 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n";
+    const link_stats = parseNetDev(.{ .text = text, .interface_name = name });
+    try std.testing.expectEqual(10, link_stats.?.tx_packets);
 }
 
-test "parseLinkStats when the reply is cut" {
-    const bytes = replyBytes(reply_node);
-    for (0..bytes.len) |size| {
-        const expected: ?LinkStats = if (size < @sizeOf(StatsReply)) null else link_stats_node;
-        try std.testing.expectEqual(expected, parseNodeReply(bytes[0..size]));
-    }
+test "parseNetDev when the text is cut" {
+    const text = net_dev_header ++ net_dev_line_node;
+    try std.testing.expect(parseNetDevNode(text) != null);
+    // The cut line has no newline, so it is skipped whatever its numbers.
+    try std.testing.expectEqual(null, parseNetDevNode(text[0 .. text.len - 1]));
+    try std.testing.expectEqual(null, parseNetDevNode(""));
 }
 
-test "parseLinkStats when the reply is damaged" {
+test "parseNetDev when a line is bad" {
+    const bad_lines = [_][]const u8{
+        "enp4s0: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15\n",
+        "enp4s0: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17\n",
+        "enp4s0: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 x\n",
+        "enp4s0: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 -1\n",
+        "enp4s0: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 18446744073709551616\n",
+    };
+    inline for (bad_lines) |line| {
+        try std.testing.expectEqual(null, parseNetDevNode(net_dev_header ++ line));
+        // A good line after a bad one with the name does not count.
+        try std.testing.expectEqual(null, parseNetDevNode(line ++ net_dev_line_node));
+    }
+    // A line without a colon has no name, so a good line after it counts.
+    const line_no_colon = "enp4s0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n";
+    try std.testing.expectEqual(null, parseNetDevNode(line_no_colon));
+    try std.testing.expect(parseNetDevNode(line_no_colon ++ net_dev_line_node) != null);
+    // A bad line of another interface does not matter.
+    try std.testing.expect(parseNetDevNode("lo: x\n" ++ net_dev_line_node) != null);
+}
+
+test "parseNetDev when the text is damaged" {
     var generator = std.Random.DefaultPrng.init(42);
     const random = generator.random();
-    var bytes: [reply_size]u8 = undefined;
     for (0..10_000) |_| {
-        bytes = replyBytes(reply_node);
+        var text_buffer: [net_dev_line_node.len]u8 = net_dev_line_node.*;
         for (0..random.intRangeAtMost(u32, 1, 8)) |_| {
-            bytes[random.uintLessThan(usize, @sizeOf(StatsReply))] = random.int(u8);
+            text_buffer[random.uintLessThan(usize, text_buffer.len)] = random.int(u8);
         }
-        const link_stats = parseNodeReply(&bytes) orelse continue;
-        const counters = bytes[@offsetOf(StatsReply, "link_stats")..@sizeOf(StatsReply)];
-        try std.testing.expectEqual(std.mem.bytesToValue(LinkStats, counters), link_stats);
+        // A damaged line gives `null` or numbers, never a crash.
+        if (parseNetDevNode(&text_buffer) != null) {
+            // Only a whole line with the name gives numbers.
+            try std.testing.expect(std.mem.endsWith(u8, &text_buffer, "\n"));
+            try std.testing.expect(std.mem.startsWith(u8, &text_buffer, "enp4s0:"));
+        }
     }
 }
 
