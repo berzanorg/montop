@@ -41,15 +41,14 @@ pub const Sample = struct {
     meminfo: ?memory.Meminfo,
     hugepage_count_free_2mib: ?u64,
     hugepage_count_free_1gib: ?u64,
-    /// This is the interface of the default route, `null` without one.
-    interface_index: ?u32,
+    /// This holds the counters of the interface that had the default route at startup.
     link_stats: ?network.LinkStats,
     disk_stat: ?triedb.DiskStat,
     /// This is `null` for a unit with a closed file, as when it is not running.
     services: std.enums.EnumArray(Unit, ?UnitReading),
 
     comptime {
-        assert(@sizeOf(Sample) == 4616);
+        assert(@sizeOf(Sample) == 4608);
     }
 };
 
@@ -79,15 +78,13 @@ pub const History = struct {
     metrics_previous: Metrics,
     /// This is the node's uptime when its block number last changed.
     block_change_uptime_us: ?u64,
-    /// This is the last known interface of the default route.
-    interface_index: ?u32,
-    /// This is the last known reading of that interface.
+    /// This is the last known reading of the default route's interface.
     link_stats_previous: ?network.LinkStats,
     /// This holds the interface's first counters, or 0 after a reset.
     link_stats_baseline: ?network.LinkStats,
 
     comptime {
-        assert(@sizeOf(History) == 16136);
+        assert(@sizeOf(History) == 16120);
     }
 
     pub const empty: History = .{
@@ -104,7 +101,6 @@ pub const History = struct {
         .metrics_baseline = .{ .values = .initFill(0), .present = .empty },
         .metrics_previous = .{ .values = .initFill(0), .present = .empty },
         .block_change_uptime_us = null,
-        .interface_index = null,
         .link_stats_previous = null,
         .link_stats_baseline = null,
     };
@@ -142,8 +138,6 @@ pub const History = struct {
             assert(sample_previous.time_ms <= sample.time_ms);
             assert(sample_previous.frequency_placeholders == sample.frequency_placeholders);
         }
-        // The Sampler asks for counters only of a known interface.
-        if (sample.link_stats != null) assert(sample.interface_index != null);
 
         if (history.sample_count == sample_count_max) {
             history.shift();
@@ -202,16 +196,6 @@ pub const History = struct {
 
     fn pushNetwork(history: *History, sample: *const Sample, index: u32) void {
         assert((history.link_stats_previous == null) == (history.link_stats_baseline == null));
-        if (sample.interface_index) |interface_index| {
-            const interface_index_previous = history.interface_index orelse interface_index;
-            // The counters of another interface do not continue the old ones.
-            if (interface_index != interface_index_previous) {
-                for (history.network[0..index]) |*network_sample| network_sample.link_stats = null;
-                history.link_stats_previous = null;
-                history.link_stats_baseline = null;
-            }
-            history.interface_index = interface_index;
-        }
         history.network[index] = .{ .time_ms = sample.time_ms, .link_stats = sample.link_stats };
 
         const link_stats = sample.link_stats orelse return;
@@ -332,7 +316,6 @@ fn sampleAt(time_ms: u64) Sample {
         .meminfo = null,
         .hugepage_count_free_2mib = null,
         .hugepage_count_free_1gib = null,
-        .interface_index = null,
         .link_stats = null,
         .disk_stat = null,
         .services = .initFill(null),
@@ -405,7 +388,6 @@ test "History.push" {
     var sample = sampleAt(0);
     sample.frequency_placeholders = &placeholders;
     sample.proc_stat = procStat(100);
-    sample.interface_index = 2;
     sample.link_stats = linkStats(1000);
     sample.disk_stat = .{
         .read_ios = 1,
@@ -469,9 +451,7 @@ test "History.push when the history is full" {
     for (0..30) |tick| {
         var sample = sampleAt(tick * 250);
         sample.proc_stat = procStat(tick);
-        // The last tick moves to another interface, which blanks the whole column.
-        sample.interface_index = if (tick == 29) 3 else 2;
-        sample.link_stats = if (tick == 29) null else linkStats(tick);
+        sample.link_stats = linkStats(tick);
         const response = responseAt(10_000 + tick * 250);
         // The last tick has no response, so its slot must not keep the shifted one.
         history.push(&sample, .{ .response = if (tick == 29) null else &response });
@@ -486,7 +466,7 @@ test "History.push when the history is full" {
     | {
         try std.testing.expectEqual(tick, cpu_sample.?.time_ticks_busy);
         try std.testing.expectEqual(tick * 250, network_sample.time_ms);
-        try std.testing.expectEqual(null, network_sample.link_stats);
+        try std.testing.expectEqual(linkStats(tick), network_sample.link_stats);
         try std.testing.expectEqual(tick * 250, disk_stat_sample.time_ms);
     }
     try std.testing.expectEqual(17 * 250, history.serviceSamples(.monad_txgen)[0].time_ms);
@@ -543,46 +523,11 @@ test "History.push when the CPU reading is missing" {
     }, cpu_samples[3].?.frequency_sums);
 }
 
-test "History.push when the interface changes" {
-    var history: History = .empty;
-    const steps = [_]struct { interface_index: ?u32, link_stats: ?network.LinkStats }{
-        .{ .interface_index = 2, .link_stats = linkStats(100) },
-        .{ .interface_index = null, .link_stats = null },
-        .{ .interface_index = 2, .link_stats = linkStats(200) },
-        .{ .interface_index = 3, .link_stats = null },
-        .{ .interface_index = 3, .link_stats = linkStats(50) },
-        .{ .interface_index = 3, .link_stats = linkStats(60) },
-        // A new interface with lower counters is not a reset.
-        .{ .interface_index = 4, .link_stats = linkStats(10) },
-        // A tick without a route keeps interface 4, so interface 5 is a change.
-        .{ .interface_index = null, .link_stats = null },
-        .{ .interface_index = 5, .link_stats = linkStats(7) },
-    };
-    for (steps, 0..) |step, tick| {
-        var sample = sampleAt(tick * 250);
-        sample.interface_index = step.interface_index;
-        sample.link_stats = step.link_stats;
-        history.push(&sample, .{ .response = null });
-        // A tick without a route keeps the first interface.
-        if (tick == 2) try std.testing.expectEqual(linkStats(100), history.link_stats_baseline);
-        // A new interface forgets the old baseline, even before its first reading.
-        if (tick == 3) try std.testing.expectEqual(null, history.link_stats_baseline);
-    }
-    const link_stats_unknown: [8]?network.LinkStats = @splat(null);
-    const link_stats_list = link_stats_unknown ++ [_]?network.LinkStats{linkStats(7)};
-    for (history.networkSamples(), link_stats_list) |network_sample, link_stats| {
-        try std.testing.expectEqual(link_stats, network_sample.link_stats);
-    }
-    try std.testing.expectEqual(linkStats(7), history.link_stats_baseline);
-    try std.testing.expectEqual(5, history.interface_index);
-}
-
 test "History.push when a link counter goes down" {
     inline for (comptime std.meta.fieldNames(network.LinkStats)) |name| {
         for ([_]u64{ 1999, 2000 }) |value| {
             var history: History = .empty;
             var sample = sampleAt(0);
-            sample.interface_index = 2;
             for ([_]u64{ 1000, 2000 }, 0..) |link_value, tick| {
                 sample.time_ms = tick * 250;
                 sample.link_stats = linkStats(link_value);
@@ -603,7 +548,6 @@ test "History.push when a link reading is missing" {
     var history: History = .empty;
     for ([_]?network.LinkStats{ linkStats(100), null, linkStats(50) }, 0..) |link_stats, tick| {
         var sample = sampleAt(tick * 250);
-        sample.interface_index = 2;
         sample.link_stats = link_stats;
         history.push(&sample, .{ .response = null });
     }

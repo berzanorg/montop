@@ -803,7 +803,6 @@ pub fn SamplerType(comptime IO: type) type {
                     stdx.parseDecimalLine(text)
                 else
                     null,
-                .interface_index = null,
                 .link_stats = null,
                 .disk_stat = if (disk_stat_text) |text| triedb.parseDiskStat(text) else null,
                 .services = services,

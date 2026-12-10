@@ -143,7 +143,6 @@ fn sampleUnknown(time_ms: u64) Sample {
         .meminfo = null,
         .hugepage_count_free_2mib = null,
         .hugepage_count_free_1gib = null,
-        .interface_index = null,
         .link_stats = null,
         .disk_stat = null,
         .services = .initFill(null),
@@ -195,7 +194,6 @@ fn sampleKnown(tick: u32) Sample {
     };
     sample.hugepage_count_free_2mib = 1;
     sample.hugepage_count_free_1gib = 0;
-    sample.interface_index = 2;
     sample.link_stats = .{
         .rx_packets = 0,
         .tx_packets = 0,
