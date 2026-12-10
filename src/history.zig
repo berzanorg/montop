@@ -45,7 +45,7 @@ pub const Sample = struct {
     interface_index: ?u32,
     link_stats: ?network.LinkStats,
     disk_stat: ?triedb.DiskStat,
-    /// This is `null` for a unit whose files are closed, because it is not running.
+    /// This is `null` for a unit with a closed file, as when it is not running.
     services: std.enums.EnumArray(Unit, ?UnitReading),
 
     comptime {

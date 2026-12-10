@@ -242,12 +242,12 @@ pub fn tick(io: *IO, sampler: *Sampler) Sample {
 }
 
 /// This takes every ready completion.
-fn drain(io: *IO, sampler: *Sampler) void {
+pub fn drain(io: *IO, sampler: *Sampler) void {
     var completion_count: u32 = 0;
     while (io.take()) |completion| : (completion_count += 1) {
         // Each file has at most one read pending.
         assert(completion_count < sampler.files.len);
-        sampler.complete(completion);
+        sampler.complete(io, completion);
     }
 }
 
@@ -264,10 +264,14 @@ pub fn finish(io: *IO, sampler: *Sampler) void {
     io.options.submit_partial = .never;
     io.options.wait_early = .never;
     // A slow read is done at most 2 ticks after the kernel takes it.
-    io.submitAndWait(constants.tick_ms);
-    io.submitAndWait(constants.tick_ms);
-    drain(io, sampler);
-    assert(readCount(io) == 0);
+    // Each wait takes a completion or a tick.
+    // So `files.len + 2` waits are enough.
+    for (0..sampler.files.len + 2) |_| {
+        io.submitAndWait(constants.tick_ms);
+        drain(io, sampler);
+        if (std.mem.allEqual(bool, io.slots_pending.getPtrConst(.file_read), false)) return;
+    }
+    unreachable;
 }
 
 pub const Parsed = union(enum) {

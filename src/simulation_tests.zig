@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const constants = @import("constants.zig");
 const cpu = @import("cpu.zig");
 const triedb = @import("triedb.zig");
 const io_simulated = @import("io_simulated.zig");
@@ -14,9 +15,18 @@ const loadavg_size_max = @import("sampler.zig").loadavg_size_max;
 const meminfo_size_max = @import("sampler.zig").meminfo_size_max;
 const disk_stat_size_max = @import("sampler.zig").disk_stat_size_max;
 const hwmon_count_max = @import("sampler.zig").hwmon_count_max;
+const cgroup_cpu_stat_size_max = @import("sampler.zig").cgroup_cpu_stat_size_max;
+const cgroup_memory_stat_size_max = @import("sampler.zig").cgroup_memory_stat_size_max;
+const cgroup_system_slice_path = @import("sampler.zig").cgroup_system_slice_path;
+const CgroupFileKind = @import("sampler.zig").CgroupFileKind;
+const service = @import("service.zig");
+const Unit = service.Unit;
+const Sample = @import("history.zig").Sample;
+const UnitReading = @import("history.zig").UnitReading;
 const Sampler = @import("sampler.zig").SamplerType(IO);
 const Simulator = @import("simulator.zig").Simulator;
 const tick = @import("simulator.zig").tick;
+const drain = @import("simulator.zig").drain;
 const finish = @import("simulator.zig").finish;
 const parseArguments = @import("simulator.zig").parseArguments;
 const Parsed = @import("simulator.zig").Parsed;
@@ -1009,4 +1019,287 @@ test "Sampler.complete when the read is from an earlier tick" {
     // The file changes, so the value shows a fresh read.
     files[0].contents = proc_stat_text_later;
     try testing.expectEqual(proc_stat_later, tick(&io, &sampler).proc_stat);
+}
+
+const system_slice_file: FakeFile = .{ .path = cgroup_system_slice_path, .contents = "" };
+
+/// These are the files of a unit's cgroup, with only the lines that the parsers need.
+const unit_cpu_stat_text =
+    \\usage_usec 100
+    \\user_usec 60
+    \\system_usec 40
+    \\nice_usec 0
+    \\
+;
+const unit_memory_stat_text =
+    \\anon 1
+    \\file 2
+    \\kernel 3
+    \\sock 4
+    \\shmem 5
+    \\slab_reclaimable 6
+    \\
+;
+
+const unit_pids_current_text = "29\n";
+
+const unit_reading: UnitReading = .{
+    .usage_usec = 100,
+    .memory_stat = .{
+        .anon = 1,
+        .file = 2,
+        .kernel = 3,
+        .sock = 4,
+        .shmem = 5,
+        .slab_reclaimable = 6,
+    },
+    .thread_count = 29,
+};
+
+/// This is a unit whose files are open and have no value yet.
+const unit_reading_late: UnitReading = .{
+    .usage_usec = null,
+    .memory_stat = null,
+    .thread_count = null,
+};
+
+/// This makes the folder of a running unit, then its `cpu.stat`, `memory.stat` and `pids.current`.
+/// The tables of the tests hold `system.slice`, then these 4 rows for each unit.
+fn testFakeFilesForUnit(comptime unit: Unit) [4]FakeFile {
+    const folder = comptime std.fmt.comptimePrint(
+        cgroup_system_slice_path ++ "/{s}.service",
+        .{unit.name()},
+    );
+    return .{
+        .{ .path = folder, .contents = "" },
+        .{
+            .path = folder ++ "/" ++ comptime CgroupFileKind.cpu_stat.name(),
+            .contents = unit_cpu_stat_text,
+        },
+        .{
+            .path = folder ++ "/" ++ comptime CgroupFileKind.memory_stat.name(),
+            .contents = unit_memory_stat_text,
+        },
+        .{
+            .path = folder ++ "/" ++ comptime CgroupFileKind.pids_current.name(),
+            .contents = unit_pids_current_text,
+        },
+    };
+}
+
+/// This makes the folder and files of a unit new, as when systemd starts the unit.
+fn testStartUnit(rows: *[4]FakeFile) void {
+    const contents = [_][]const u8{
+        "",
+        unit_cpu_stat_text,
+        unit_memory_stat_text,
+        unit_pids_current_text,
+    };
+    for (rows, contents) |*row, text| {
+        row.contents = text;
+        row.replace_count += 1;
+    }
+}
+
+/// This removes the folder and files of a unit, as when systemd stops the unit.
+fn testStopUnit(rows: *[4]FakeFile) void {
+    for (rows) |*row| row.contents = null;
+}
+
+/// This ends `size` bytes of text with `tail`, after a line of `x`.
+fn testFilledText(buffer: []u8, size: usize, tail: []const u8) []const u8 {
+    assert(tail.len < size and size <= buffer.len);
+    const text = buffer[0..size];
+    @memset(text[0 .. text.len - tail.len - 1], 'x');
+    text[text.len - tail.len - 1] = '\n';
+    @memcpy(text[text.len - tail.len ..], tail);
+    return text;
+}
+
+/// This keeps the sampler and its buffers at the same address throughout a unit test.
+const UnitFixture = struct {
+    io: IO,
+    sampler: Sampler,
+
+    fn init(fixture: *UnitFixture, files: []const FakeFile, options: io_simulated.Options) void {
+        fixture.io = IO.init(files, options);
+        fixture.sampler.init(&fixture.io);
+    }
+
+    fn deinit(fixture: *UnitFixture) void {
+        fixture.sampler.deinit(&fixture.io);
+        fixture.io.deinit();
+    }
+
+    fn sample(fixture: *UnitFixture) Sample {
+        return tick(&fixture.io, &fixture.sampler);
+    }
+};
+
+test "Sampler.sample when units run at startup" {
+    var files = [_]FakeFile{system_slice_file} ++ testFakeFilesForUnit(.monad_bft) ++
+        testFakeFilesForUnit(.monad_rpc);
+    var fixture: UnitFixture = undefined;
+    fixture.init(&files, .{ .seed = 1 });
+    defer fixture.deinit();
+
+    // The first tick opens and reads.
+    const first = fixture.sample();
+    try testing.expectEqual(unit_reading, first.services.get(.monad_bft));
+    try testing.expectEqual(unit_reading, first.services.get(.monad_rpc));
+    try testing.expectEqual(null, first.services.get(.monad_execution));
+    // Each tick reads the files again.
+    files[2].contents = "usage_usec 150\n";
+    const second = fixture.sample();
+    try testing.expectEqual(150, second.services.get(.monad_bft).?.usage_usec);
+    try testing.expectEqual(unit_reading, second.services.get(.monad_rpc));
+}
+
+test "Sampler.queue when a unit starts" {
+    var files = [_]FakeFile{system_slice_file} ++ testFakeFilesForUnit(.monad_bft);
+    const rows = files[1..5];
+    testStopUnit(rows);
+    var fixture: UnitFixture = undefined;
+    fixture.init(&files, .{ .seed = 1 });
+    defer fixture.deinit();
+
+    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    testStartUnit(rows);
+    // The try at the next deadline opens and reads the new files.
+    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+}
+
+test "Sampler.complete when a read fails" {
+    var files = [_]FakeFile{system_slice_file} ++ testFakeFilesForUnit(.monad_bft);
+    var fixture: UnitFixture = undefined;
+    fixture.init(&files, .{ .seed = 1 });
+    defer fixture.deinit();
+
+    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+    // The failed read also closes the unit's files that read well.
+    files[4].contents = null;
+    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    for (fixture.sampler.getFilesForUnit(.monad_bft)) |file| {
+        try testing.expect(file.state == .closed);
+    }
+    // The one open try at the next deadline fails, and it leaves no file open.
+    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    for (fixture.sampler.getFilesForUnit(.monad_bft)) |file| {
+        try testing.expect(file.state == .closed);
+    }
+    // The try at the next deadline opens the file that comes back.
+    files[4].contents = unit_pids_current_text;
+    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+}
+
+test "Sampler.queue when a unit restarts" {
+    var files = [_]FakeFile{system_slice_file} ++ testFakeFilesForUnit(.monad_bft);
+    var fixture: UnitFixture = undefined;
+    fixture.init(&files, .{ .seed = 1 });
+    defer fixture.deinit();
+
+    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+    testStartUnit(files[1..5]);
+    files[2].contents = "usage_usec 5\n";
+    // The old files fail to read, and the next deadline opens the new ones.
+    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    const reading = fixture.sample().services.get(.monad_bft).?;
+    try testing.expectEqual(5, reading.usage_usec);
+    try testing.expectEqual(unit_reading.thread_count, reading.thread_count);
+}
+
+test "Sampler.complete when a read fails while a sibling read runs" {
+    var files = [_]FakeFile{system_slice_file} ++ testFakeFilesForUnit(.monad_bft);
+    var fixture: UnitFixture = undefined;
+    fixture.init(&files, .{ .seed = 1, .read_slow = .always });
+    defer fixture.deinit();
+    // A failed check still leaves no read pending for `deinit`.
+    defer finish(&fixture.io, &fixture.sampler);
+
+    // The three reads of the first tick are slow, and a wait ends the earliest.
+    _ = fixture.sample();
+    const unit_files = fixture.sampler.getFilesForUnit(.monad_bft);
+    const done_index = done: for (0..2) |_| {
+        fixture.io.submitAndWait(constants.tick_ms);
+        drain(&fixture.io, &fixture.sampler);
+        for (unit_files, 0..) |file, index| {
+            if (file.state == .idle) break :done index;
+        }
+    } else return error.TestUnexpectedResult;
+
+    // The next read of that file fails at once, and the others still run.
+    files[2 + done_index].contents = null;
+    fixture.io.options.read_slow = .never;
+    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    try testing.expect(unit_files[done_index].state == .closed);
+    var is_running = false;
+    for (unit_files) |file| {
+        try testing.expect(file.state != .idle);
+        is_running = is_running or file.state == .reading;
+    }
+    try testing.expect(is_running);
+    // A running read closes its file when it ends, though the file reads well.
+    finish(&fixture.io, &fixture.sampler);
+    for (unit_files) |file| try testing.expect(file.state == .closed);
+}
+
+test "Sampler.sample when unit reads are late" {
+    var files = [_]FakeFile{system_slice_file} ++ testFakeFilesForUnit(.monad_bft);
+    var fixture: UnitFixture = undefined;
+    fixture.init(&files, .{ .seed = 1, .read_slow = .always });
+    defer fixture.deinit();
+    // A failed check still leaves no read pending for `deinit`.
+    defer finish(&fixture.io, &fixture.sampler);
+
+    // The files are open and have no value, so the unit is running.
+    try testing.expectEqual(unit_reading_late, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(unit_reading_late, fixture.sample().services.get(.monad_bft));
+    // Sample the late completions before queueing fresh reads.
+    finish(&fixture.io, &fixture.sampler);
+    const late = fixture.sampler.sample(fixture.io.clockMs());
+    try testing.expectEqual(unit_reading_late, late.services.get(.monad_bft));
+    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+}
+
+test "Sampler.sample when the cpu.stat file fills the buffer" {
+    comptime assert(cgroup_cpu_stat_size_max == 512);
+    // The text ends with the usage line.
+    // The second is 1 byte longer, so the read cuts the newline.
+    const tail = "usage_usec 100\n";
+    const cases = [_]struct { size: usize, usage_usec: ?u64 }{
+        .{ .size = cgroup_cpu_stat_size_max, .usage_usec = 100 },
+        .{ .size = cgroup_cpu_stat_size_max + 1, .usage_usec = null },
+    };
+    var text_buffer: [cgroup_cpu_stat_size_max + 1]u8 = undefined;
+    for (cases) |case| {
+        var files = [_]FakeFile{system_slice_file} ++ testFakeFilesForUnit(.monad_bft);
+        files[2].contents = testFilledText(&text_buffer, case.size, tail);
+        var fixture: UnitFixture = undefined;
+        fixture.init(&files, .{ .seed = 1 });
+        defer fixture.deinit();
+
+        const reading = fixture.sample().services.get(.monad_bft).?;
+        try testing.expectEqual(case.usage_usec, reading.usage_usec);
+    }
+}
+
+test "Sampler.sample when the memory.stat file fills the buffer" {
+    comptime assert(cgroup_memory_stat_size_max == 4096);
+    // The text ends with the lines that the parser needs.
+    // The second is 1 byte longer, so the read cuts the newline.
+    const cases = [_]struct { size: usize, memory_stat: ?service.MemoryStat }{
+        .{ .size = cgroup_memory_stat_size_max, .memory_stat = unit_reading.memory_stat },
+        .{ .size = cgroup_memory_stat_size_max + 1, .memory_stat = null },
+    };
+    var text_buffer: [cgroup_memory_stat_size_max + 1]u8 = undefined;
+    for (cases) |case| {
+        var files = [_]FakeFile{system_slice_file} ++ testFakeFilesForUnit(.monad_bft);
+        files[3].contents = testFilledText(&text_buffer, case.size, unit_memory_stat_text);
+        var fixture: UnitFixture = undefined;
+        fixture.init(&files, .{ .seed = 1 });
+        defer fixture.deinit();
+
+        const reading = fixture.sample().services.get(.monad_bft).?;
+        try testing.expectEqual(case.memory_stat, reading.memory_stat);
+    }
 }

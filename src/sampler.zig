@@ -3,6 +3,7 @@
 //! At startup it also finds the CPU temperature file.
 //! At startup it also reads each online CPU's frequency placeholders and opens its frequency file.
 //! At startup it also finds the Triedb disk.
+//! It also reads the cgroup files of the Monad services.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -10,8 +11,11 @@ const constants = @import("constants.zig");
 const cpu = @import("cpu.zig");
 const memory = @import("memory.zig");
 const triedb = @import("triedb.zig");
+const service = @import("service.zig");
 const stdx = @import("stdx.zig");
 const Sample = @import("history.zig").Sample;
+const UnitReading = @import("history.zig").UnitReading;
+const Unit = service.Unit;
 const UserData = @import("io.zig").UserData;
 const Completion = @import("io.zig").Completion;
 
@@ -78,7 +82,9 @@ comptime {
     const temperature_line = std.fmt.comptimePrint("{d}\n", .{std.math.minInt(i64)});
     // Linux writes a free hugepage count with `%lu` (`mm/hugetlb.c`).
     const count_line = std.fmt.comptimePrint("{d}\n", .{std.math.maxInt(u64)});
-    const line_size_max = @max(temperature_line.len, count_line.len);
+    // Linux writes `pids.current` with `%lld` (`cgroup_seqfile_show` in `kernel/cgroup/cgroup.c`).
+    const pids_current_line = std.fmt.comptimePrint("{d}\n", .{std.math.minInt(i64)});
+    const line_size_max = @max(temperature_line.len, count_line.len, pids_current_line.len);
     assert(line_size_max <= number_size_max);
     // This shows that no smaller power of two holds the bound.
     assert(line_size_max > number_size_max / 2);
@@ -171,6 +177,66 @@ comptime {
     assert(brand_leaves.len * 16 == cpu.brand_size_max);
 }
 
+/// This is the folder of every Monad unit's cgroup.
+/// Systemd makes a service's cgroup in `system.slice`, unless the unit sets `Slice=`
+/// (`man 5 systemd.resource-control`).
+/// No Monad unit sets it (`debian/usr/lib/systemd/system/` in monad-bft).
+pub const cgroup_system_slice_path = "/sys/fs/cgroup/system.slice";
+
+/// This names each cgroup file read for each unit, in slot order.
+pub const CgroupFileKind = enum {
+    cpu_stat,
+    memory_stat,
+    pids_current,
+
+    pub const count = std.enums.values(CgroupFileKind).len;
+
+    pub fn name(file: CgroupFileKind) [:0]const u8 {
+        return switch (file) {
+            .cpu_stat => "cpu.stat",
+            .memory_stat => "memory.stat",
+            .pids_current => "pids.current",
+        };
+    }
+};
+
+/// This is the path of each file of each unit, in the order of `CgroupFileKind`.
+const cgroup_paths: std.EnumArray(Unit, [CgroupFileKind.count][:0]const u8) = paths: {
+    var paths: std.EnumArray(Unit, [CgroupFileKind.count][:0]const u8) = undefined;
+    for (std.enums.values(Unit)) |unit| {
+        for (std.enums.values(CgroupFileKind), paths.getPtr(unit)) |file, *path| {
+            path.* = std.fmt.comptimePrint(
+                cgroup_system_slice_path ++ "/{s}.service/{s}",
+                .{ unit.name(), file.name() },
+            );
+        }
+    }
+    break :paths paths;
+};
+
+/// This is the most bytes of a unit's `cpu.stat` that one read copies.
+/// It is the smallest power of two that holds the bound below.
+pub const cgroup_cpu_stat_size_max = 512;
+
+comptime {
+    // Linux 6.8 to 6.17 writes at most 10 lines, with `core_sched.force_idle_usec` the longest key.
+    // The 4 lines `usage_usec`, `user_usec`, `system_usec` and `nice_usec` are in
+    // `cgroup_base_stat_cputime_show` in `kernel/cgroup/rstat.c`.
+    // The 1 line `core_sched.force_idle_usec` is in the same file, with `CONFIG_SCHED_CORE`.
+    // The 5 lines of the cpu controller are in `cpu_extra_stat_show` in `kernel/sched/core.c`.
+    const line_count_max = 4 + 1 + 5;
+    const digit_count_max = std.fmt.count("{d}", .{std.math.maxInt(u64)});
+    const size_max = line_count_max * ("core_sched.force_idle_usec ".len + digit_count_max + 1);
+    assert(size_max <= cgroup_cpu_stat_size_max);
+    // This shows that no smaller power of two holds the bound.
+    assert(size_max > cgroup_cpu_stat_size_max / 2);
+}
+
+/// This is the most bytes of a unit's `memory.stat` that one read copies.
+/// Linux writes it into one 4 KiB buffer (`memory_stat_show` in `mm/memcontrol.c`).
+/// That is `PAGE_SIZE` in 6.8 and `SEQ_BUF_SIZE` in 6.17.
+pub const cgroup_memory_stat_size_max = 4 * stdx.KiB;
+
 /// This names each kind of file that has slots in `Sampler.files`.
 /// A kind has one file or more.
 /// The slots follow this order.
@@ -184,6 +250,8 @@ const FileKind = enum {
     disk_stat,
     /// CPU n's `scaling_cur_freq` is file n of this kind.
     cpu_frequency,
+    /// Each unit has its `CgroupFileKind` files side by side, in unit order.
+    cgroup,
 
     fn count(kind: FileKind) u32 {
         return switch (kind) {
@@ -196,6 +264,7 @@ const FileKind = enum {
             .disk_stat,
             => 1,
             .cpu_frequency => cpu.cpu_count_max,
+            .cgroup => service.service_count * CgroupFileKind.count,
         };
     }
 
@@ -222,6 +291,8 @@ comptime {
     assert(file_count_max <= std.math.maxInt(u16));
     // A tick queues at most one read per file.
     assert(file_count_max <= constants.submission_entry_count);
+    // `complete` takes each slot from `slotFirst` on as a cgroup file.
+    assert(FileKind.cgroup.slotFirst() + FileKind.cgroup.count() == file_count_max);
 }
 
 fn cpufreqPath(
@@ -259,12 +330,18 @@ pub fn SamplerType(comptime IO: type) type {
                 assert(@sizeOf(File) == 32);
             }
 
-            /// This opens the file, or leaves it closed for the run when it is missing.
+            /// This leaves the file closed when the open fails.
             fn open(file: *File, io: *IO, path: [:0]const u8) void {
                 assert(file.state == .closed);
                 const fd = io.open(path) orelse return;
                 assert(fd >= 0);
                 file.state = .{ .idle = .{ .fd = fd, .size = null } };
+            }
+
+            fn close(file: *File, io: *IO) void {
+                assert(file.state == .idle);
+                io.close(file.state.idle.fd);
+                file.state = .closed;
             }
 
             /// This queues a read of an idle file.
@@ -316,6 +393,9 @@ pub fn SamplerType(comptime IO: type) type {
         free_hugepages_1gib_buffer: [number_size_max]u8,
         disk_stat_buffer: [disk_stat_size_max]u8,
         cpu_frequency_buffers: [cpu.cpu_count_max][cpu_frequency_size_max]u8,
+        cgroup_cpu_stat_buffers: [service.service_count][cgroup_cpu_stat_size_max]u8,
+        cgroup_memory_stat_buffers: [service.service_count][cgroup_memory_stat_size_max]u8,
+        cgroup_pids_current_buffers: [service.service_count][number_size_max]u8,
         /// This points into `cpu_model_buffer`.
         cpu_model: ?[]const u8,
         cpu_model_buffer: [cpu.brand_size_max]u8,
@@ -325,7 +405,7 @@ pub fn SamplerType(comptime IO: type) type {
         tick: u32,
 
         comptime {
-            assert(@sizeOf(Sampler) == 45576);
+            assert(@sizeOf(Sampler) == 111880);
         }
 
         /// This fills the sampler in place, as each file's buffer and the CPU model point into it.
@@ -341,6 +421,9 @@ pub fn SamplerType(comptime IO: type) type {
                 .free_hugepages_1gib_buffer = undefined,
                 .disk_stat_buffer = undefined,
                 .cpu_frequency_buffers = undefined,
+                .cgroup_cpu_stat_buffers = undefined,
+                .cgroup_memory_stat_buffers = undefined,
+                .cgroup_pids_current_buffers = undefined,
                 .cpu_model = undefined,
                 .cpu_model_buffer = undefined,
                 .frequency_placeholders = @splat(null),
@@ -362,6 +445,15 @@ pub fn SamplerType(comptime IO: type) type {
                         .free_hugepages_1gib => &sampler.free_hugepages_1gib_buffer,
                         .disk_stat => &sampler.disk_stat_buffer,
                         .cpu_frequency => &sampler.cpu_frequency_buffers[index],
+                        .cgroup => buffer: {
+                            const cgroup_files = comptime std.enums.values(CgroupFileKind);
+                            const unit_index = index / CgroupFileKind.count;
+                            break :buffer switch (cgroup_files[index % CgroupFileKind.count]) {
+                                .cpu_stat => &sampler.cgroup_cpu_stat_buffers[unit_index],
+                                .memory_stat => &sampler.cgroup_memory_stat_buffers[unit_index],
+                                .pids_current => &sampler.cgroup_pids_current_buffers[unit_index],
+                            };
+                        },
                     };
                     file.* = .{ .state = .closed, .buffer = buffer };
                 }
@@ -393,6 +485,12 @@ pub fn SamplerType(comptime IO: type) type {
         fn getFiles(sampler: *Sampler, comptime kind: FileKind) *[kind.count()]File {
             comptime assert(kind.count() > 1);
             return sampler.files[comptime kind.slotFirst()..][0..comptime kind.count()];
+        }
+
+        /// This returns the files of a unit, in the order of `CgroupFileKind`.
+        pub fn getFilesForUnit(sampler: *Sampler, unit: Unit) *[CgroupFileKind.count]File {
+            const offset = @as(usize, @backingInt(unit)) * CgroupFileKind.count;
+            return sampler.getFiles(.cgroup)[offset..][0..CgroupFileKind.count];
         }
 
         /// This reads the CPU model from the CPUID brand.
@@ -526,20 +624,14 @@ pub fn SamplerType(comptime IO: type) type {
         /// The program exits without it.
         pub fn deinit(sampler: *Sampler, io: *IO) void {
             for (&sampler.files) |*file| {
-                switch (file.state) {
-                    .closed => {},
-                    .idle => |idle| {
-                        io.close(idle.fd);
-                        file.state = .closed;
-                    },
-                    // The caller took every completion.
-                    .reading => unreachable,
-                }
+                assert(file.state != .reading);
+                if (file.state == .idle) file.close(io);
             }
         }
 
         /// This queues this tick's reads.
         pub fn queue(sampler: *Sampler, io: *IO) void {
+            sampler.openCgroupFiles(io);
             for (&sampler.files, 0..) |*file, index| {
                 file.queue(io, .{
                     .operation = .file_read,
@@ -550,14 +642,48 @@ pub fn SamplerType(comptime IO: type) type {
             }
         }
 
+        /// This opens the files of each unit with no open file.
+        /// A unit with a read still running on one file waits for its completion.
+        fn openCgroupFiles(sampler: *Sampler, io: *IO) void {
+            for (std.enums.values(Unit)) |unit| {
+                const files = sampler.getFilesForUnit(unit);
+                if (fileCountClosed(files) < files.len) continue;
+                for (files, cgroup_paths.get(unit), 0..) |*file, path, opened_count| {
+                    file.open(io, path);
+                    if (file.state != .closed) continue;
+                    for (files[0..opened_count]) |*opened| opened.close(io);
+                    break;
+                }
+                const closed_count = fileCountClosed(files);
+                assert(closed_count == 0 or closed_count == files.len);
+            }
+        }
+
+        fn fileCountClosed(files: *const [CgroupFileKind.count]File) u32 {
+            var count: u32 = 0;
+            for (files) |file| count += @intFromBool(file.state == .closed);
+            return count;
+        }
+
         /// This takes the completion of a read.
-        pub fn complete(sampler: *Sampler, completion: Completion) void {
+        /// A failed unit read closes the unit's idle files.
+        /// A file still reading closes when its read completes.
+        pub fn complete(sampler: *Sampler, io: *IO, completion: Completion) void {
             assert(completion.user_data.operation == .file_read);
-            assert(completion.user_data.slot < file_count_max);
-            sampler.files[completion.user_data.slot].complete(.{
+            const slot = completion.user_data.slot;
+            assert(slot < file_count_max);
+            sampler.files[slot].complete(.{
                 .result = completion.result,
                 .is_current = completion.user_data.generation == sampler.tick,
             });
+            const slot_first = comptime FileKind.cgroup.slotFirst();
+            if (slot < slot_first) return;
+            const unit = std.enums.values(Unit)[(slot - slot_first) / CgroupFileKind.count];
+            const files = sampler.getFilesForUnit(unit);
+            if (completion.result > 0 and fileCountClosed(files) == 0) return;
+            for (files) |*file| {
+                if (file.state == .idle) file.close(io);
+            }
         }
 
         /// This parses this tick's reads and ends the tick.
@@ -574,6 +700,10 @@ pub fn SamplerType(comptime IO: type) type {
             var cpu_frequencies_khz: [cpu.cpu_count_max]?u32 = undefined;
             for (&cpu_frequencies_khz, sampler.getFiles(.cpu_frequency)) |*frequency_khz, *file| {
                 frequency_khz.* = if (file.takeText()) |text| cpu.parseFrequency(text) else null;
+            }
+            var services: std.EnumArray(Unit, ?UnitReading) = undefined;
+            for (&services.values, std.enums.values(Unit)) |*reading, unit| {
+                reading.* = takeUnitReading(sampler.getFilesForUnit(unit));
             }
             sampler.tick +%= 1;
             return .{
@@ -599,7 +729,26 @@ pub fn SamplerType(comptime IO: type) type {
                 .interface_index = null,
                 .link_stats = null,
                 .disk_stat = if (disk_stat_text) |text| triedb.parseDiskStat(text) else null,
-                .services = .initFill(null),
+                .services = services,
+            };
+        }
+
+        /// This returns a unit's reading from the last read of each of its files.
+        /// It is `null` when a file is closed, as when the unit is not running.
+        /// A field is `null` when its read is late.
+        fn takeUnitReading(files: *[CgroupFileKind.count]File) ?UnitReading {
+            // Each text is taken, even with no reading, so no text is left for the next tick.
+            const cpu_stat_text = files[@backingInt(CgroupFileKind.cpu_stat)].takeText();
+            const memory_stat_text = files[@backingInt(CgroupFileKind.memory_stat)].takeText();
+            const pids_current_text = files[@backingInt(CgroupFileKind.pids_current)].takeText();
+            if (fileCountClosed(files) > 0) return null;
+            return .{
+                .usage_usec = if (cpu_stat_text) |text| service.parseCpuStat(text) else null,
+                .memory_stat = if (memory_stat_text) |text| service.parseMemoryStat(text) else null,
+                .thread_count = if (pids_current_text) |text|
+                    service.parseThreadCount(text)
+                else
+                    null,
             };
         }
     };
