@@ -179,21 +179,21 @@ test "writeModel" {
     }
 }
 
-fn unknown(comptime Object: type) Object {
+fn buildUnknown(comptime Object: type) Object {
     var object: Object = undefined;
     inline for (comptime std.meta.fieldNames(Object)) |name| @field(object, name) = null;
     return object;
 }
 
 /// This makes an object with every field at its longest value in JSON.
-fn longest(comptime Object: type) Object {
+fn buildLongest(comptime Object: type) Object {
     var object: Object = undefined;
     inline for (comptime std.meta.fieldNames(Object)) |name| {
         const Field = @FieldType(Object, name);
         const Value = if (@typeInfo(Field) == .optional) @typeInfo(Field).optional.child else Field;
         @field(object, name) = switch (@typeInfo(Value)) {
             .int => std.math.maxInt(Value),
-            .@"enum" => longestTag(Value),
+            .@"enum" => findLongestTag(Value),
             .pointer => &model_longest,
             .@"struct" => version_longest,
             // A report has no other kind of value.
@@ -212,7 +212,7 @@ const version_longest: metrics.Version = .{
 /// Each `"` is written as `\"`, so a model made only of quotes is the longest.
 const model_longest: [cpu.brand_size_max]u8 = @splat('"');
 
-fn longestTag(comptime Enum: type) Enum {
+fn findLongestTag(comptime Enum: type) Enum {
     var tag_longest = std.enums.values(Enum)[0];
     for (std.enums.values(Enum)) |tag| {
         if (@tagName(tag).len > @tagName(tag_longest).len) tag_longest = tag;
@@ -405,13 +405,13 @@ test "write" {
 test "write when nothing is known" {
     const report: Report = .{
         .montop_version = .{ .major = 0, .minor = 1, .patch = 2 },
-        .cpu = unknown(Cpu),
+        .cpu = buildUnknown(Cpu),
         .memory = null,
-        .network = unknown(Network),
-        .triedb = unknown(Triedb),
+        .network = buildUnknown(Network),
+        .triedb = buildUnknown(Triedb),
         .services = undefined,
         .service_count_running = 0,
-        .others = unknown(Others),
+        .others = buildUnknown(Others),
         .node = null,
     };
     const line_expected =
@@ -457,13 +457,13 @@ test "write when the node values are unknown" {
     node_report.uptime_us = 7;
     const report: Report = .{
         .montop_version = .{ .major = 0, .minor = 1, .patch = 2 },
-        .cpu = unknown(Cpu),
+        .cpu = buildUnknown(Cpu),
         .memory = null,
-        .network = unknown(Network),
-        .triedb = unknown(Triedb),
+        .network = buildUnknown(Network),
+        .triedb = buildUnknown(Triedb),
         .services = undefined,
         .service_count_running = 0,
-        .others = unknown(Others),
+        .others = buildUnknown(Others),
         .node = node_report,
     };
 
@@ -480,19 +480,19 @@ test "write when the node values are unknown" {
 test "write when every value is longest" {
     var services: [service.service_count]Service = undefined;
     for (&services, std.enums.values(Unit)) |*row, unit| {
-        row.* = longest(Service);
+        row.* = buildLongest(Service);
         row.unit = unit;
     }
     const report: Report = .{
         .montop_version = version_longest,
-        .cpu = longest(Cpu),
-        .memory = longest(Memory),
-        .network = longest(Network),
-        .triedb = longest(Triedb),
+        .cpu = buildLongest(Cpu),
+        .memory = buildLongest(Memory),
+        .network = buildLongest(Network),
+        .triedb = buildLongest(Triedb),
         .services = services,
         .service_count_running = service.service_count,
-        .others = longest(Others),
-        .node = longest(Node),
+        .others = buildLongest(Others),
+        .node = buildLongest(Node),
     };
 
     var json_buffer: [json_size_max]u8 = undefined;

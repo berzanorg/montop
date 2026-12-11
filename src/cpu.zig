@@ -384,14 +384,14 @@ const proc_stat_node: ProcStat = .{
     .time_ticks_busy = 665917657,
     .time_ticks_total = 1703078714,
     .cpu_count = 16,
-    .cpu_time_ticks_busy = cpuArray(u64, &.{
+    .cpu_time_ticks_busy = buildCpuArray(u64, &.{
         6660327, 108016444, 107997508, 108002933, 108002085, 108000996, 107687736, 969169,
         3461210, 2017082,   1823814,   2181211,   264998,    243361,    361182,    227583,
     }),
 };
 
 /// This fills the first CPUs with `values` and the rest with `null`.
-fn cpuArray(comptime T: type, values: []const ?T) [cpu_count_max]?T {
+fn buildCpuArray(comptime T: type, values: []const ?T) [cpu_count_max]?T {
     assert(values.len <= cpu_count_max);
     var array: [cpu_count_max]?T = @splat(null);
     @memcpy(array[0..values.len], values);
@@ -622,7 +622,7 @@ test "FrequencySums.add" {
         .time_ticks_busy = 0,
         .time_ticks_total = 0,
         .cpu_count = 16,
-        .cpu_time_ticks_busy = cpuArray(u64, &.{
+        .cpu_time_ticks_busy = buildCpuArray(u64, &.{
             7030368, 114905627, 114885532, 114891130, 114890306, 114889213, 114560877, 1014868,
             3649015, 2119631,   1917665,   2291079,   278445,    255442,    376663,    238459,
         }),
@@ -631,17 +631,17 @@ test "FrequencySums.add" {
         .time_ticks_busy = 0,
         .time_ticks_total = 0,
         .cpu_count = 16,
-        .cpu_time_ticks_busy = cpuArray(u64, &.{
+        .cpu_time_ticks_busy = buildCpuArray(u64, &.{
             7030370, 114905654, 114885558, 114891156, 114890331, 114889239, 114560903, 1014869,
             3649018, 2119631,   1917666,   2291079,   278445,    255444,    376663,    238459,
         }),
     };
-    const frequencies_khz = cpuArray(u32, &.{
+    const frequencies_khz = buildCpuArray(u32, &.{
         600000,  4557314, 4557316, 4557298, 4557299, 4557291, 4557297, 4553942,
         1866551, 4263502, 3359515, 4313461, 4310680, 4310775, 4312517, 4312273,
     });
     const placeholders_online: [16]?FrequencyPlaceholders = @splat(placeholders_node);
-    const placeholders = cpuArray(FrequencyPlaceholders, &placeholders_online);
+    const placeholders = buildCpuArray(FrequencyPlaceholders, &placeholders_online);
     // The node ran at 4.50 GHz.
     const cases = [_]struct { sums: FrequencySums, sums_next: FrequencySums }{
         .{ .sums = sums_zero, .sums_next = .{ .time_ticks = 163, .khz_time_ticks = 733073865 } },
@@ -738,16 +738,16 @@ fn addTwoCpus(options: struct {
         .time_ticks_busy = 0,
         .time_ticks_total = 0,
         .cpu_count = 2,
-        .cpu_time_ticks_busy = cpuArray(u64, &.{ options.time_ticks_busy_previous, 10 }),
+        .cpu_time_ticks_busy = buildCpuArray(u64, &.{ options.time_ticks_busy_previous, 10 }),
     };
     const proc_stat: ProcStat = .{
         .time_ticks_busy = 0,
         .time_ticks_total = 0,
         .cpu_count = 2,
-        .cpu_time_ticks_busy = cpuArray(u64, &.{ options.time_ticks_busy, 12 }),
+        .cpu_time_ticks_busy = buildCpuArray(u64, &.{ options.time_ticks_busy, 12 }),
     };
-    const frequencies_khz = cpuArray(u32, &.{ options.frequency_khz, 4_500_000 });
-    const placeholders = cpuArray(
+    const frequencies_khz = buildCpuArray(u32, &.{ options.frequency_khz, 4_500_000 });
+    const placeholders = buildCpuArray(
         FrequencyPlaceholders,
         &.{ options.placeholders, placeholders_node },
     );

@@ -429,7 +429,7 @@ fn testTake(io: *IO) !Completion {
 }
 
 /// This makes a pipe whose read end does not block.
-fn testPipe() ![2]i32 {
+fn openPipe() ![2]i32 {
     var fds: [2]i32 = undefined;
     const result = linux.pipe2(&fds, .{ .NONBLOCK = true, .CLOEXEC = true });
     try testing.expectEqual(.SUCCESS, linux.errno(result));
@@ -437,14 +437,14 @@ fn testPipe() ![2]i32 {
 }
 
 /// This writes all the bytes to a pipe.
-fn testWrite(fd: i32, bytes: []const u8) !void {
+fn writePipe(fd: i32, bytes: []const u8) !void {
     const result = linux.write(fd, bytes.ptr, bytes.len);
     try testing.expectEqual(.SUCCESS, linux.errno(result));
     try testing.expectEqual(bytes.len, result);
 }
 
 /// This makes a socket bound to a free port of `127.0.0.1`, and returns it with its address.
-fn testBind(io: *IO) !struct { i32, Address } {
+fn openBoundSocket(io: *IO) !struct { i32, Address } {
     const fd = io.openSocket().?;
     errdefer io.close(fd);
     // Port 0 asks the kernel for a free port.
@@ -460,8 +460,8 @@ fn testBind(io: *IO) !struct { i32, Address } {
 }
 
 /// This makes a listening socket on a free port of `127.0.0.1`, and returns it with its address.
-fn testListen(io: *IO, backlog: u32) !struct { i32, Address } {
-    const fd, const address = try testBind(io);
+fn openListeningSocket(io: *IO, backlog: u32) !struct { i32, Address } {
+    const fd, const address = try openBoundSocket(io);
     errdefer io.close(fd);
     try testing.expectEqual(.SUCCESS, linux.errno(linux.listen(fd, backlog)));
     return .{ fd, address };
@@ -479,7 +479,7 @@ fn testConnect(io: *IO, address: *const Address) !i32 {
 }
 
 /// This is the result of an operation that failed with `errno`.
-fn testFail(errno: linux.E) i32 {
+fn buildResultFailed(errno: linux.E) i32 {
     return -@as(i32, @backingInt(errno));
 }
 
@@ -538,7 +538,7 @@ test "IO.queueConnect" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var io = try testInit();
     defer io.deinit();
-    const listener, const address = try testListen(&io, 1);
+    const listener, const address = try openListeningSocket(&io, 1);
     defer io.close(listener);
 
     const fd = try testConnect(&io, &address);
@@ -553,7 +553,7 @@ test "IO.queueConnect when nothing listens" {
     var io = try testInit();
     defer io.deinit();
     // The bound socket reserves the port without listening.
-    const bound, const address = try testBind(&io);
+    const bound, const address = try openBoundSocket(&io);
     defer io.close(bound);
 
     const fd = io.openSocket().?;
@@ -561,7 +561,7 @@ test "IO.queueConnect when nothing listens" {
     io.queueConnect(.{ .operation = .socket }, fd, &address);
     const completion = try testTake(&io);
     try expectNoWorker(&io);
-    try testing.expectEqual(testFail(.CONNREFUSED), completion.result);
+    try testing.expectEqual(buildResultFailed(.CONNREFUSED), completion.result);
     try testing.expectEqual(0, io.in_flight_count);
 }
 
@@ -572,7 +572,7 @@ test "IO.cancelSync when the connect waits" {
     // With a backlog of 1, two connections fill the accept queue.
     // The queue is full only above the backlog (`sk_acceptq_is_full` in `include/net/sock.h`).
     // Then the listener drops each new connect (`tcp_conn_request` in `net/ipv4/tcp_input.c`).
-    const listener, const address = try testListen(&io, 1);
+    const listener, const address = try openListeningSocket(&io, 1);
     defer io.close(listener);
     const fd_first = try testConnect(&io, &address);
     defer io.close(fd_first);
@@ -590,7 +590,7 @@ test "IO.cancelSync when the connect waits" {
     // The completion is posted when the call returns.
     const completion = io.take().?;
     try testing.expectEqual(UserData{ .operation = .socket }, completion.user_data);
-    try testing.expectEqual(testFail(.CANCELED), completion.result);
+    try testing.expectEqual(buildResultFailed(.CANCELED), completion.result);
     try testing.expectEqual(null, io.take());
     try testing.expectEqual(0, io.in_flight_count);
 }
@@ -599,7 +599,7 @@ test "IO.cancelSync when the kernel has not taken the operation" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var io = try testInit();
     defer io.deinit();
-    const listener, const address = try testListen(&io, 1);
+    const listener, const address = try openListeningSocket(&io, 1);
     defer io.close(listener);
 
     const fd = io.openSocket().?;
@@ -614,7 +614,7 @@ test "IO.cancelSync when the completion is ready" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var io = try testInit();
     defer io.deinit();
-    const listener, const address = try testListen(&io, 1);
+    const listener, const address = try openListeningSocket(&io, 1);
     defer io.close(listener);
 
     const fd = io.openSocket().?;
@@ -633,10 +633,10 @@ test "IO.submit" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var io = try testInit();
     defer io.deinit();
-    const fds = try testPipe();
+    const fds = try openPipe();
     defer io.close(fds[0]);
     defer io.close(fds[1]);
-    try testWrite(fds[1], "abc");
+    try writePipe(fds[1], "abc");
 
     var buffer: [8]u8 = undefined;
     io.queueRead(.{ .operation = .file_read, .slot = 7, .generation = 9 }, fds[0], &buffer);
@@ -721,7 +721,7 @@ test "IO.submitAndWait when nothing completes" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var io = try testInit();
     defer io.deinit();
-    const fds = try testPipe();
+    const fds = try openPipe();
     defer io.close(fds[0]);
 
     var buffer: [8]u8 = undefined;

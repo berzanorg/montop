@@ -739,7 +739,7 @@ test "Service.fromSamples when the memory size is too big" {
     }
 }
 
-fn serviceRow(options: struct { unit: Unit, cpu_busy_count: ?u32 }) Service {
+fn buildServiceRow(options: struct { unit: Unit, cpu_busy_count: ?u32 }) Service {
     return .{
         .unit = options.unit,
         .cpu_busy_count = options.cpu_busy_count,
@@ -751,8 +751,8 @@ fn serviceRow(options: struct { unit: Unit, cpu_busy_count: ?u32 }) Service {
 
 test "Others.fromServices" {
     const services = [_]Service{
-        serviceRow(.{ .unit = .monad_bft, .cpu_busy_count = 250 }),
-        serviceRow(.{ .unit = .monad_execution, .cpu_busy_count = 400 }),
+        buildServiceRow(.{ .unit = .monad_bft, .cpu_busy_count = 250 }),
+        buildServiceRow(.{ .unit = .monad_execution, .cpu_busy_count = 400 }),
     };
     const others = Others.fromServices(&services, .{
         .cpu_busy_count = 1000,
@@ -781,8 +781,8 @@ test "Others.fromServices when there are no rows" {
 
 test "Others.fromServices when a value is unknown" {
     const services = [_]Service{
-        serviceRow(.{ .unit = .monad_bft, .cpu_busy_count = null }),
-        serviceRow(.{ .unit = .monad_rpc, .cpu_busy_count = 100 }),
+        buildServiceRow(.{ .unit = .monad_bft, .cpu_busy_count = null }),
+        buildServiceRow(.{ .unit = .monad_rpc, .cpu_busy_count = 100 }),
     };
     const others = Others.fromServices(&services, .{
         .cpu_busy_count = 1000,
@@ -798,7 +798,7 @@ test "Others.fromServices when a value is unknown" {
 
 test "Others.fromServices when the rows exceed the machine" {
     const services = [_]Service{
-        serviceRow(.{ .unit = .monad_bft, .cpu_busy_count = 250 }),
+        buildServiceRow(.{ .unit = .monad_bft, .cpu_busy_count = 250 }),
     };
     const others = Others.fromServices(&services, .{
         .cpu_busy_count = 200,
@@ -814,13 +814,13 @@ test "Others.fromServices when the rows exceed the machine" {
 
 test "sort" {
     var services = [_]Service{
-        serviceRow(.{ .unit = .monad_bft, .cpu_busy_count = 100 }),
-        serviceRow(.{ .unit = .monad_execution, .cpu_busy_count = null }),
-        serviceRow(.{ .unit = .monad_rpc, .cpu_busy_count = 300 }),
-        serviceRow(.{ .unit = .monad_cruft, .cpu_busy_count = 0 }),
-        serviceRow(.{ .unit = .monad_mpt, .cpu_busy_count = 100 }),
-        serviceRow(.{ .unit = .set_hugepages, .cpu_busy_count = null }),
-        serviceRow(.{ .unit = .monad_txgen, .cpu_busy_count = 0 }),
+        buildServiceRow(.{ .unit = .monad_bft, .cpu_busy_count = 100 }),
+        buildServiceRow(.{ .unit = .monad_execution, .cpu_busy_count = null }),
+        buildServiceRow(.{ .unit = .monad_rpc, .cpu_busy_count = 300 }),
+        buildServiceRow(.{ .unit = .monad_cruft, .cpu_busy_count = 0 }),
+        buildServiceRow(.{ .unit = .monad_mpt, .cpu_busy_count = 100 }),
+        buildServiceRow(.{ .unit = .set_hugepages, .cpu_busy_count = null }),
+        buildServiceRow(.{ .unit = .monad_txgen, .cpu_busy_count = 0 }),
     };
     sort(&services);
     var units: [services.len]Unit = undefined;
@@ -839,13 +839,13 @@ test "sort" {
 test "sort when there are few rows" {
     var services_none: [0]Service = .{};
     sort(&services_none);
-    var services_one = [_]Service{serviceRow(.{ .unit = .monad_rpc, .cpu_busy_count = null })};
+    var services_one = [_]Service{buildServiceRow(.{ .unit = .monad_rpc, .cpu_busy_count = null })};
     sort(&services_one);
     try std.testing.expectEqual(Unit.monad_rpc, services_one[0].unit);
 }
 
 /// This returns one inotify event as the kernel writes it.
-fn eventBytes(comptime options: struct { mask: u32, name: []const u8 }) []const u8 {
+fn buildEvent(comptime options: struct { mask: u32, name: []const u8 }) []const u8 {
     comptime {
         const name_size =
             if (options.name.len == 0) 0 else calculateNameSizePadded(options.name.len);
@@ -866,9 +866,9 @@ fn eventBytes(comptime options: struct { mask: u32, name: []const u8 }) []const 
 const mask_created = linux.IN.CREATE | linux.IN.ISDIR;
 
 test "parseUnitEvents" {
-    const events = comptime eventBytes(.{ .mask = mask_created, .name = "monad-bft.service" }) ++
-        eventBytes(.{ .mask = mask_created, .name = "monad-execution.service" }) ++
-        eventBytes(.{ .mask = mask_created, .name = "monad-bft.service" });
+    const events = comptime buildEvent(.{ .mask = mask_created, .name = "monad-bft.service" }) ++
+        buildEvent(.{ .mask = mask_created, .name = "monad-execution.service" }) ++
+        buildEvent(.{ .mask = mask_created, .name = "monad-bft.service" });
     try std.testing.expectEqual(UnitEvents{
         .units = .initMany(&.{ .monad_bft, .monad_execution }),
         .rescan = false,
@@ -881,8 +881,8 @@ test "parseUnitEvents" {
 
 test "parseUnitEvents when an event has no name" {
     inline for ([_]u32{ linux.IN.Q_OVERFLOW, linux.IN.IGNORED }) |mask| {
-        const events = comptime eventBytes(.{ .mask = mask, .name = "" }) ++
-            eventBytes(.{ .mask = mask_created, .name = "monad-rpc.service" });
+        const events = comptime buildEvent(.{ .mask = mask, .name = "" }) ++
+            buildEvent(.{ .mask = mask_created, .name = "monad-rpc.service" });
         try std.testing.expectEqual(UnitEvents{
             .units = .initOne(.monad_rpc),
             .rescan = true,
@@ -891,9 +891,9 @@ test "parseUnitEvents when an event has no name" {
 }
 
 test "parseUnitEvents when an event is not a unit" {
-    const events = comptime eventBytes(.{ .mask = linux.IN.CREATE, .name = "monad-bft.service" }) ++
-        eventBytes(.{ .mask = mask_created, .name = "monad-local-metrics.socket" }) ++
-        eventBytes(.{ .mask = mask_created, .name = "user.slice" });
+    const events = comptime buildEvent(.{ .mask = linux.IN.CREATE, .name = "monad-bft.service" }) ++
+        buildEvent(.{ .mask = mask_created, .name = "monad-local-metrics.socket" }) ++
+        buildEvent(.{ .mask = mask_created, .name = "user.slice" });
     try std.testing.expectEqual(
         UnitEvents{ .units = .empty, .rescan = false },
         parseUnitEvents(events),
@@ -901,7 +901,7 @@ test "parseUnitEvents when an event is not a unit" {
 }
 
 /// This copies `event` into `event_buffer` until it is full, and returns the copies.
-fn eventsRepeated(event_buffer: *[event_buffer_size]u8, event: []const u8) []const u8 {
+fn fillEvents(event_buffer: *[event_buffer_size]u8, event: []const u8) []const u8 {
     assert(event.len > 0);
     const event_count = event_buffer_size / event.len;
     for (0..event_count) |index| @memcpy(event_buffer[index * event.len ..][0..event.len], event);
@@ -909,8 +909,8 @@ fn eventsRepeated(event_buffer: *[event_buffer_size]u8, event: []const u8) []con
 }
 
 test "parseUnitEvents when the bytes are bad" {
-    const event_good = comptime eventBytes(.{ .mask = mask_created, .name = "monad-rpc.service" });
-    const event = comptime eventBytes(.{ .mask = mask_created, .name = "monad-bft.service" });
+    const event_good = comptime buildEvent(.{ .mask = mask_created, .name = "monad-rpc.service" });
+    const event = comptime buildEvent(.{ .mask = mask_created, .name = "monad-bft.service" });
     var name_size_over = event[0..event.len].*;
     std.mem.bytesAsValue(linux.inotify_event, name_size_over[0..event_header_size]).len = 48;
     var event_buffer: [event_buffer_size]u8 = undefined;
@@ -931,7 +931,7 @@ test "parseUnitEvents when the bytes are bad" {
 
 test "parseUnitEvents when the buffer is full" {
     var event_buffer: [event_buffer_size]u8 = undefined;
-    const events = eventsRepeated(&event_buffer, comptime eventBytes(.{
+    const events = fillEvents(&event_buffer, comptime buildEvent(.{
         .mask = mask_created,
         .name = "monad-exec-events-uploader.service",
     }));
@@ -941,7 +941,7 @@ test "parseUnitEvents when the buffer is full" {
         .rescan = false,
     }, parseUnitEvents(events));
 
-    const events_nameless = eventsRepeated(&event_buffer, comptime eventBytes(.{
+    const events_nameless = fillEvents(&event_buffer, comptime buildEvent(.{
         .mask = linux.IN.Q_OVERFLOW,
         .name = "",
     }));
@@ -953,9 +953,9 @@ test "parseUnitEvents when the buffer is full" {
 }
 
 test "parseUnitEvents when the bytes are damaged" {
-    const events = comptime eventBytes(.{ .mask = mask_created, .name = "monad-bft.service" }) ++
-        eventBytes(.{ .mask = mask_created, .name = "monad-execution-genesis.service" }) ++
-        eventBytes(.{ .mask = linux.IN.Q_OVERFLOW, .name = "" });
+    const events = comptime buildEvent(.{ .mask = mask_created, .name = "monad-bft.service" }) ++
+        buildEvent(.{ .mask = mask_created, .name = "monad-execution-genesis.service" }) ++
+        buildEvent(.{ .mask = linux.IN.Q_OVERFLOW, .name = "" });
     var generator = std.Random.DefaultPrng.init(42);
     const random = generator.random();
     var event_buffer: [events.len]u8 = undefined;

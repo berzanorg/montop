@@ -221,7 +221,7 @@ test "parse when the port is bad" {
 }
 
 /// This parses a port without `parseDecimal`, so the random test checks `parse` independently.
-fn expectedPort(text: []const u8) ?u16 {
+fn parsePortReference(text: []const u8) ?u16 {
     if (text.len == 0 or text[0] == '0') return null;
     if (std.mem.findNone(u8, text, "0123456789") != null) return null;
     return std.fmt.parseInt(u16, text, 10) catch null;
@@ -262,7 +262,7 @@ test "parse when the arguments are random" {
             const value = std.mem.cutPrefix(u8, argument, "--port=") orelse "";
             if (std.mem.eql(u8, argument, "--json")) {
                 json_count += 1;
-            } else if (expectedPort(value)) |argument_port| {
+            } else if (parsePortReference(value)) |argument_port| {
                 port_count += 1;
                 port = argument_port;
             } else {

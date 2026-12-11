@@ -301,24 +301,24 @@ fn calculateCountIncrease(options: struct { count: ?u64, baseline: ?u64 }) ?u64 
 }
 
 /// This pads a line with spaces, as the kernel does.
-fn routeLine(comptime fields: []const u8) []const u8 {
+fn padRouteLine(comptime fields: []const u8) []const u8 {
     assert(fields.len < route_line_size);
     const padding: [route_line_size - 1 - fields.len]u8 = @splat(' ');
     return fields ++ &padding ++ "\n";
 }
 
 /// This builds `/proc/net/route` for tests: the header, then the lines, each padded.
-pub fn routeText(comptime lines: []const []const u8) []const u8 {
-    var text: []const u8 = routeLine("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric" ++
-        "\tMask\t\tMTU\tWindow\tIRTT");
-    for (lines) |line| text = text ++ routeLine(line);
+pub fn buildRouteText(comptime lines: []const []const u8) []const u8 {
+    var text: []const u8 = padRouteLine("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse" ++
+        "\tMetric\tMask\t\tMTU\tWindow\tIRTT");
+    for (lines) |line| text = text ++ padRouteLine(line);
     return text;
 }
 
 const route_line_default = "enp4s0\t00000000\t0101A8C0\t0003\t0\t0\t1002\t00000000\t0\t0\t0";
 
 /// These are a node's `/proc/net/route` lines.
-const route_text = routeText(&.{
+const route_text = buildRouteText(&.{
     route_line_default,
     "enp4s0\t0001A8C0\t00000000\t0001\t0\t0\t1002\t00FFFFFF\t0\t0\t0",
 });
@@ -348,7 +348,7 @@ test "parseRoute when several default routes exist" {
         .{ .metric_eth0 = "-2147483648", .metric_eth1 = "2147483647", .interface_name = "eth1" },
     };
     inline for (cases) |case| {
-        const text = comptime routeText(&.{
+        const text = comptime buildRouteText(&.{
             "eth0\t00000000\t0101A8C0\t0003\t0\t0\t" ++ case.metric_eth0 ++ "\t00000000\t0\t0\t0",
             "eth1\t00000000\t0101A8C0\t0003\t0\t0\t" ++ case.metric_eth1 ++ "\t00000000\t0\t0\t0",
         });
@@ -357,7 +357,7 @@ test "parseRoute when several default routes exist" {
 }
 
 test "parseRoute when no default route exists" {
-    try expectRoute(null, comptime routeText(&.{}));
+    try expectRoute(null, comptime buildRouteText(&.{}));
     inline for ([_][]const u8{
         "*\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0",
         "eth0\t00000000\t00000000\t0201\t0\t0\t0\t00000000\t0\t0\t0",
@@ -365,13 +365,13 @@ test "parseRoute when no default route exists" {
         "eth0\t00000000\t00000000\t0001\t0\t0\t100\t000000FF\t0\t0\t0",
         "eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00000000\t0\t0\t0",
     }) |line| {
-        try expectRoute(null, comptime routeText(&.{line}));
-        try expectRoute("enp4s0", comptime routeText(&.{ line, route_line_default }));
+        try expectRoute(null, comptime buildRouteText(&.{line}));
+        try expectRoute("enp4s0", comptime buildRouteText(&.{ line, route_line_default }));
     }
 }
 
 test "parseRoute when the name is the longest" {
-    try expectRoute("abcdefghijklmno", comptime routeText(&.{
+    try expectRoute("abcdefghijklmno", comptime buildRouteText(&.{
         "abcdefghijklmno\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0",
     }));
 }
@@ -398,8 +398,8 @@ test "parseRoute when a line is bad" {
         "eth0\t00000000\t0101A8C0\t0003\t0\t0\t+1\t00000000\t0\t0\t0",
         "eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t0000000\t0\t0\t0",
     }) |line| {
-        try expectRoute(null, comptime routeText(&.{line}));
-        try expectRoute(null, comptime routeText(&.{ line, route_line_default }));
+        try expectRoute(null, comptime buildRouteText(&.{line}));
+        try expectRoute(null, comptime buildRouteText(&.{ line, route_line_default }));
     }
     try expectRoute(null, route_text ++ "\n");
 }
@@ -526,7 +526,7 @@ test "parseNetDev when the text is damaged" {
     }
 }
 
-fn linkStatsWith(values: anytype) LinkStats {
+fn buildLinkStats(values: anytype) LinkStats {
     var link_stats = std.mem.zeroes(LinkStats);
     inline for (comptime std.meta.fieldNames(@TypeOf(values))) |name| {
         @field(link_stats, name) = @field(values, name);
@@ -534,12 +534,12 @@ fn linkStatsWith(values: anytype) LinkStats {
     return link_stats;
 }
 
-fn bytesSample(options: struct {
+fn buildBytesSample(options: struct {
     time_ms: u64,
     rx_bytes: u64 = 0,
     tx_bytes: u64 = 0,
 }) NetworkSample {
-    const link_stats = linkStatsWith(.{
+    const link_stats = buildLinkStats(.{
         .rx_bytes = options.rx_bytes,
         .tx_bytes = options.tx_bytes,
     });
@@ -549,8 +549,8 @@ fn bytesSample(options: struct {
 test "Network.fromSamples" {
     const samples = [_]NetworkSample{
         .{ .time_ms = 0, .link_stats = null },
-        bytesSample(.{ .time_ms = 250 }),
-        .{ .time_ms = 3250, .link_stats = linkStatsWith(.{
+        buildBytesSample(.{ .time_ms = 250 }),
+        .{ .time_ms = 3250, .link_stats = buildLinkStats(.{
             .rx_bytes = 300_000_000,
             .tx_bytes = 30_000,
             .rx_errors = 5,
@@ -559,7 +559,7 @@ test "Network.fromSamples" {
         }) },
     };
     const network = Network.fromSamples(&samples, .{
-        .baseline = linkStatsWith(.{ .rx_errors = 1, .tx_errors = 1, .rx_dropped = 10 }),
+        .baseline = buildLinkStats(.{ .rx_errors = 1, .tx_errors = 1, .rx_dropped = 10 }),
     });
     try std.testing.expectEqual(Network{
         .receive_bytes_per_second = 100_000_000,
@@ -577,7 +577,11 @@ test "Network.fromSamples when the window is full" {
     var samples: [constants.sample_count_max]NetworkSample = undefined;
     for (&samples, 0..) |*sample, index| {
         const bytes: u64 = if (index == 0) 0 else 300_000_000;
-        sample.* = bytesSample(.{ .time_ms = index * 250, .rx_bytes = bytes, .tx_bytes = bytes });
+        sample.* = buildBytesSample(.{
+            .time_ms = index * 250,
+            .rx_bytes = bytes,
+            .tx_bytes = bytes,
+        });
     }
     const network = Network.fromSamples(&samples, .{ .baseline = null });
     try std.testing.expectEqual(100_000_000, network.receive_bytes_per_second);
@@ -588,17 +592,17 @@ test "Network.fromSamples when a rate is unknown" {
     for ([_][]const NetworkSample{
         &.{},
         &.{
-            bytesSample(.{ .time_ms = 0 }),
+            buildBytesSample(.{ .time_ms = 0 }),
             .{ .time_ms = 250, .link_stats = null },
         },
-        &.{bytesSample(.{ .time_ms = 0 })},
+        &.{buildBytesSample(.{ .time_ms = 0 })},
         &.{
-            bytesSample(.{ .time_ms = 250 }),
-            bytesSample(.{ .time_ms = 250, .rx_bytes = 1, .tx_bytes = 1 }),
+            buildBytesSample(.{ .time_ms = 250 }),
+            buildBytesSample(.{ .time_ms = 250, .rx_bytes = 1, .tx_bytes = 1 }),
         },
         &.{
-            bytesSample(.{ .time_ms = 0 }),
-            bytesSample(.{ .time_ms = std.math.maxInt(u64), .rx_bytes = 1, .tx_bytes = 1 }),
+            buildBytesSample(.{ .time_ms = 0 }),
+            buildBytesSample(.{ .time_ms = std.math.maxInt(u64), .rx_bytes = 1, .tx_bytes = 1 }),
         },
     }) |samples| {
         const network = Network.fromSamples(samples, .{ .baseline = null });
@@ -621,18 +625,18 @@ test "Network.fromSamples when a count is unknown" {
             .drop_count = null,
         },
         .{
-            .link_stats = linkStatsWith(.{ .rx_errors = 3, .tx_dropped = 4 }),
+            .link_stats = buildLinkStats(.{ .rx_errors = 3, .tx_dropped = 4 }),
             .baseline = null,
             .error_count = 3,
             .drop_count = 4,
         },
         .{
-            .link_stats = linkStatsWith(.{
+            .link_stats = buildLinkStats(.{
                 .rx_errors = std.math.maxInt(u64),
                 .tx_errors = 1,
                 .rx_dropped = 1,
             }),
-            .baseline = linkStatsWith(.{ .rx_dropped = 2 }),
+            .baseline = buildLinkStats(.{ .rx_dropped = 2 }),
             .error_count = null,
             .drop_count = 1,
         },
@@ -661,38 +665,38 @@ test "Network.fromSamples when a counter goes down" {
     }{
         .{
             .samples = &.{
-                bytesSample(.{ .time_ms = 0, .rx_bytes = 900 }),
-                bytesSample(.{ .time_ms = 1000, .rx_bytes = 950, .tx_bytes = 1000 }),
-                bytesSample(.{ .time_ms = 2000, .rx_bytes = 0, .tx_bytes = 2000 }),
-                bytesSample(.{ .time_ms = 3000, .rx_bytes = 1000, .tx_bytes = 3000 }),
+                buildBytesSample(.{ .time_ms = 0, .rx_bytes = 900 }),
+                buildBytesSample(.{ .time_ms = 1000, .rx_bytes = 950, .tx_bytes = 1000 }),
+                buildBytesSample(.{ .time_ms = 2000, .rx_bytes = 0, .tx_bytes = 2000 }),
+                buildBytesSample(.{ .time_ms = 3000, .rx_bytes = 1000, .tx_bytes = 3000 }),
             },
             .receive_bytes_per_second = 1000,
             .send_bytes_per_second = 1000,
         },
         .{
             .samples = &.{
-                bytesSample(.{ .time_ms = 0, .rx_bytes = 900 }),
-                bytesSample(.{ .time_ms = 1000, .rx_bytes = 0, .tx_bytes = 1000 }),
+                buildBytesSample(.{ .time_ms = 0, .rx_bytes = 900 }),
+                buildBytesSample(.{ .time_ms = 1000, .rx_bytes = 0, .tx_bytes = 1000 }),
             },
             .receive_bytes_per_second = null,
             .send_bytes_per_second = 1000,
         },
         .{
             .samples = &.{
-                bytesSample(.{ .time_ms = 0, .rx_bytes = 900 }),
-                bytesSample(.{ .time_ms = 1000 }),
-                bytesSample(.{ .time_ms = 2000, .rx_bytes = 500 }),
-                bytesSample(.{ .time_ms = 3000, .rx_bytes = 100 }),
-                bytesSample(.{ .time_ms = 4000, .rx_bytes = 300 }),
+                buildBytesSample(.{ .time_ms = 0, .rx_bytes = 900 }),
+                buildBytesSample(.{ .time_ms = 1000 }),
+                buildBytesSample(.{ .time_ms = 2000, .rx_bytes = 500 }),
+                buildBytesSample(.{ .time_ms = 3000, .rx_bytes = 100 }),
+                buildBytesSample(.{ .time_ms = 4000, .rx_bytes = 300 }),
             },
             .receive_bytes_per_second = 200,
             .send_bytes_per_second = 0,
         },
         .{
             .samples = &.{
-                bytesSample(.{ .time_ms = 0, .rx_bytes = 900, .tx_bytes = 5 }),
+                buildBytesSample(.{ .time_ms = 0, .rx_bytes = 900, .tx_bytes = 5 }),
                 .{ .time_ms = 1000, .link_stats = null },
-                bytesSample(.{ .time_ms = 2000, .rx_bytes = 1000, .tx_bytes = 5 }),
+                buildBytesSample(.{ .time_ms = 2000, .rx_bytes = 1000, .tx_bytes = 5 }),
             },
             .receive_bytes_per_second = 50,
             .send_bytes_per_second = 0,

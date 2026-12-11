@@ -256,7 +256,7 @@ fn parseLabel(options: struct { labels: []const u8, name: []const u8 }) ?[]const
     return value;
 }
 
-fn responseFrom(comptime body: []const u8) []const u8 {
+fn buildResponseText(comptime body: []const u8) []const u8 {
     return std.fmt.comptimePrint("HTTP/1.1 200 OK\r\ncontent-length: {d}\r\n\r\n", .{body.len}) ++
         body;
 }
@@ -302,7 +302,7 @@ const response_body =
     \\
     ;
 
-const response = responseFrom(response_body);
+const response = buildResponseText(response_body);
 
 test "parse" {
     const ok = "HTTP/1.1 200 OK\r\n";
@@ -330,17 +330,17 @@ test "parse" {
             .text = ok ++ "content-length: 18446744073709551615\r\n\r\n",
             .invalid = .response_size,
         },
-        .{ .text = responseFrom(name ++ " 1"), .invalid = .line_end },
-        .{ .text = responseFrom(""), .invalid = .line_end },
-        .{ .text = responseFrom("\n"), .invalid = .uptime },
-        .{ .text = responseFrom(name ++ " 1\n" ++ name ++ " 1\n"), .invalid = .uptime },
-        .{ .text = responseFrom(name ++ " 1 1700000000\n"), .invalid = .uptime },
+        .{ .text = buildResponseText(name ++ " 1"), .invalid = .line_end },
+        .{ .text = buildResponseText(""), .invalid = .line_end },
+        .{ .text = buildResponseText("\n"), .invalid = .uptime },
+        .{ .text = buildResponseText(name ++ " 1\n" ++ name ++ " 1\n"), .invalid = .uptime },
+        .{ .text = buildResponseText(name ++ " 1 1700000000\n"), .invalid = .uptime },
     };
     for (cases) |case| {
         try std.testing.expectEqual(ParseResult{ .invalid = case.invalid }, parse(case.text));
     }
 
-    const text = comptime responseFrom(name ++ " 1\n") ++ ok;
+    const text = comptime buildResponseText(name ++ " 1\n") ++ ok;
     try std.testing.expectEqual(1, parse(text).complete.metrics.get(.monad_total_uptime_us));
 }
 
@@ -353,7 +353,7 @@ test "parse when a value is bad" {
     };
     inline for (cases) |case| {
         const text = "monad_total_uptime_us 1\n" ++ case.body;
-        const metrics = parse(responseFrom(text)).complete.metrics;
+        const metrics = parse(buildResponseText(text)).complete.metrics;
         try std.testing.expectEqual(case.value, metrics.get(.monad_execution_ledger_block_num));
     }
 
@@ -371,7 +371,7 @@ test "parse when a value is bad" {
         "\n# " ++ name ++ " 7\n",
     }) |body| {
         const text = "monad_total_uptime_us 1\n" ++ body;
-        const metrics = parse(responseFrom(text)).complete.metrics;
+        const metrics = parse(buildResponseText(text)).complete.metrics;
         try std.testing.expectEqual(null, metrics.get(.monad_execution_ledger_block_num));
     }
 }
@@ -401,7 +401,7 @@ test "parse when the labels are unusual" {
         },
     };
     inline for (cases) |case| {
-        const result = parse(responseFrom("monad_total_uptime_us" ++ case.labels ++ " 1\n"));
+        const result = parse(buildResponseText("monad_total_uptime_us" ++ case.labels ++ " 1\n"));
         try std.testing.expectEqual(case.chain, result.complete.chain);
         try std.testing.expectEqual(case.service_version, result.complete.service_version);
     }
@@ -417,14 +417,14 @@ test "parse when the labels are unusual" {
         "{network=\"mainnet}",
         "",
     }) |labels| {
-        const result = parse(responseFrom("monad_total_uptime_us" ++ labels ++ " 1\n"));
+        const result = parse(buildResponseText("monad_total_uptime_us" ++ labels ++ " 1\n"));
         try std.testing.expectEqual(null, result.complete.chain);
         try std.testing.expectEqual(null, result.complete.service_version);
     }
 
     const body = "monad_total_uptime_us 1\n" ++
         "monad_execution_ledger_block_num{network=\"testnet\"} 7\n";
-    try std.testing.expectEqual(null, parse(responseFrom(body)).complete.chain);
+    try std.testing.expectEqual(null, parse(buildResponseText(body)).complete.chain);
 }
 
 test "parse when the header never ends" {

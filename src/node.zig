@@ -307,7 +307,7 @@ fn narrow(comptime T: type, value: ?u64) ?T {
 /// This is one line of the metrics text, left out when the value is `null`.
 const MetricValue = struct { metric: Metric, value: ?u64 };
 
-fn metricsFrom(values: []const MetricValue) Metrics {
+fn buildMetrics(values: []const MetricValue) Metrics {
     var result: Metrics = .{ .values = .initFill(0), .present = .empty };
     for (values) |metric_value| {
         const value = metric_value.value orelse continue;
@@ -350,9 +350,9 @@ const full_node_values = [_]MetricValue{
     .{ .metric = .monad_dataplane_udp_total_egress_messages_dropped, .value = 0 },
 };
 
-fn responseFrom(values: []const MetricValue) metrics.Response {
+fn buildResponse(values: []const MetricValue) metrics.Response {
     var response: metrics.Response = .{
-        .metrics = metricsFrom(values),
+        .metrics = buildMetrics(values),
         .chain = .mainnet,
         .service_version = null,
     };
@@ -363,7 +363,7 @@ fn responseFrom(values: []const MetricValue) metrics.Response {
     return response;
 }
 
-fn nodeFrom(response: *const metrics.Response) Node {
+fn buildNode(response: *const metrics.Response) Node {
     return .fromMetrics(response, .{
         .baseline = &response.metrics,
         .window_start = null,
@@ -372,7 +372,7 @@ fn nodeFrom(response: *const metrics.Response) Node {
 }
 
 test "Node.fromMetrics" {
-    const response = responseFrom(&full_node_values);
+    const response = buildResponse(&full_node_values);
     var baseline = response.metrics;
     baseline.values.set(.monad_state_consensus_events_rx_execution_lagging, 1448);
     baseline.values.set(.monad_state_consensus_events_local_timeout, 2030);
@@ -430,7 +430,7 @@ test "Node.fromMetrics" {
 }
 
 test "Node.fromMetrics when the node is a validator" {
-    const response = responseFrom(&.{
+    const response = buildResponse(&.{
         .{ .metric = .monad_statesync_syncing, .value = 0 },
         .{ .metric = .monad_state_node_state_self_stake_bps, .value = 120 },
         .{ .metric = .monad_state_consensus_events_enter_new_round_qc, .value = 90 },
@@ -445,7 +445,7 @@ test "Node.fromMetrics when the node is a validator" {
         .{ .metric = .monad_bft_raptorcast_udp_primary_broadcast_latency_count, .value = 3 },
         .{ .metric = .monad_bft_raptorcast_udp_primary_broadcast_latency_p99_ms, .value = 40 },
     });
-    const node = nodeFrom(&response);
+    const node = buildNode(&response);
     try std.testing.expectEqual(.validator, node.role);
     try std.testing.expectEqual(9500, node.round_percent_vote);
     try std.testing.expectEqual(1000, node.round_percent_timeout);
@@ -475,11 +475,11 @@ test "Node.fromMetrics when the role changes" {
         .{ .stake = null, .syncing = 0, .role = null },
     };
     for (cases) |case| {
-        const response = responseFrom(&.{
+        const response = buildResponse(&.{
             .{ .metric = .monad_state_node_state_self_stake_bps, .value = case.stake },
             .{ .metric = .monad_statesync_syncing, .value = case.syncing },
         });
-        const node = nodeFrom(&response);
+        const node = buildNode(&response);
         try std.testing.expectEqual(case.role, node.role);
     }
 }
@@ -500,12 +500,12 @@ test "Node.fromMetrics when the status changes" {
         .{ .syncing = null, .target = null, .block = 7, .status = null },
     };
     for (cases) |case| {
-        const response = responseFrom(&.{
+        const response = buildResponse(&.{
             .{ .metric = .monad_statesync_syncing, .value = case.syncing },
             .{ .metric = .monad_statesync_last_target, .value = case.target },
             .{ .metric = .monad_execution_ledger_block_num, .value = case.block },
         });
-        const node = nodeFrom(&response);
+        const node = buildNode(&response);
         try std.testing.expectEqual(case.status, node.status);
         try std.testing.expectEqual(null, node.statesync_block_count_remaining);
     }
@@ -527,12 +527,12 @@ test "Node.fromMetrics when statesync runs" {
         .{ .target = 500, .progress = 600, .status = .statesync, .block_count_remaining = null },
     };
     for (cases) |case| {
-        const response = responseFrom(&.{
+        const response = buildResponse(&.{
             .{ .metric = .monad_statesync_syncing, .value = 1 },
             .{ .metric = .monad_statesync_last_target, .value = case.target },
             .{ .metric = .monad_statesync_progress_estimate, .value = case.progress },
         });
-        const node = nodeFrom(&response);
+        const node = buildNode(&response);
         try std.testing.expectEqual(case.status, node.status);
         try std.testing.expectEqual(
             case.block_count_remaining,
@@ -542,7 +542,7 @@ test "Node.fromMetrics when statesync runs" {
 }
 
 test "Node.fromMetrics when a counter goes down" {
-    const response = responseFrom(&full_node_values);
+    const response = buildResponse(&full_node_values);
     var baseline = response.metrics;
     baseline.values.set(.monad_state_consensus_events_rx_execution_lagging, 1452);
     baseline.present.remove(.monad_state_consensus_events_local_timeout);
@@ -558,8 +558,8 @@ test "Node.fromMetrics when a counter goes down" {
 }
 
 test "Node.fromMetrics when the window is missing" {
-    const response = responseFrom(&full_node_values);
-    const node = nodeFrom(&response);
+    const response = buildResponse(&full_node_values);
+    const node = buildNode(&response);
     try std.testing.expectEqual(null, node.block_time_ms);
     try std.testing.expectEqual(null, node.transactions_per_second);
     try std.testing.expectEqual(null, node.block_age_ms);
@@ -567,7 +567,7 @@ test "Node.fromMetrics when the window is missing" {
 }
 
 test "Node.fromMetrics when no time has passed" {
-    const response = responseFrom(&full_node_values);
+    const response = buildResponse(&full_node_values);
     var window_start = response.metrics;
     window_start.values.set(.monad_execution_ledger_num_commits, 1362987 - 10);
     const node = Node.fromMetrics(&response, .{
@@ -581,7 +581,7 @@ test "Node.fromMetrics when no time has passed" {
 }
 
 test "Node.fromMetrics when the node has just started" {
-    const response = responseFrom(&.{
+    const response = buildResponse(&.{
         .{ .metric = .monad_statesync_syncing, .value = 1 },
         .{ .metric = .monad_statesync_last_target, .value = 0 },
         .{ .metric = .monad_state_consensus_events_enter_new_round_qc, .value = 0 },
@@ -589,7 +589,7 @@ test "Node.fromMetrics when the node has just started" {
         .{ .metric = .monad_state_consensus_events_created_vote, .value = 1 },
         .{ .metric = .monad_state_vote_delay_ready_after_timer_start_p50_ms, .value = 0 },
     });
-    const node = nodeFrom(&response);
+    const node = buildNode(&response);
     try std.testing.expectEqual(.starting, node.status);
     try std.testing.expectEqual(null, node.role);
     try std.testing.expectEqual(null, node.round_percent_vote);
@@ -598,18 +598,18 @@ test "Node.fromMetrics when the node has just started" {
 }
 
 test "Node.fromMetrics when the broadcast has no samples" {
-    var response = responseFrom(&full_node_values);
+    var response = buildResponse(&full_node_values);
     response.metrics.values.set(.monad_bft_raptorcast_udp_secondary_broadcast_latency_count, 0);
-    const node = nodeFrom(&response);
+    const node = buildNode(&response);
     try std.testing.expectEqual(.full_node, node.role);
     try std.testing.expectEqual(null, node.broadcast_latency_ms_p99);
 }
 
 test "Node.fromMetrics when a value is too big" {
-    var response = responseFrom(&full_node_values);
+    var response = buildResponse(&full_node_values);
     response.metrics.values.set(.monad_peer_disc_num_peers, 1 << 32);
     response.metrics.values.set(.monad_state_node_state_self_stake_bps, 1 << 16);
-    const node = nodeFrom(&response);
+    const node = buildNode(&response);
     try std.testing.expectEqual(null, node.peer_count);
     try std.testing.expectEqual(.validator, node.role);
     try std.testing.expectEqual(null, node.stake_percent);

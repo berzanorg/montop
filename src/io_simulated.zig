@@ -836,7 +836,7 @@ fn testClose(io: *IO, fd: i32) void {
 
 /// This is the reference check for `findSpanInsertIndex`.
 /// It stops at the first overlap.
-fn testSpansOverlap(spans: []const Span, span: Span) bool {
+fn isSpanOverlapping(spans: []const Span, span: Span) bool {
     for (spans) |other| {
         if (other.start < span.end and span.start < other.end) return true;
     }
@@ -844,7 +844,7 @@ fn testSpansOverlap(spans: []const Span, span: Span) bool {
 }
 
 /// This removes a random span and returns the remaining count.
-fn testSpanRemove(random: std.Random, spans: []Span) usize {
+fn removeRandomSpan(random: std.Random, spans: []Span) usize {
     assert(spans.len > 0);
     const index = random.uintLessThan(usize, spans.len);
     @memmove(spans[index .. spans.len - 1], spans[index + 1 ..]);
@@ -909,7 +909,7 @@ test "findSpanInsertIndex when the spans are random" {
         const start = random.uintLessThan(usize, 2048);
         const span: Span = .{ .start = start, .end = start + random.intRangeAtMost(usize, 1, 32) };
         const index = findSpanInsertIndex(spans[0..span_count], span);
-        try testing.expectEqual(testSpansOverlap(spans[0..span_count], span), index == null);
+        try testing.expectEqual(isSpanOverlapping(spans[0..span_count], span), index == null);
         if (index) |insert_index| {
             @memmove(spans[insert_index + 1 .. span_count + 1], spans[insert_index..span_count]);
             spans[insert_index] = span;
@@ -918,7 +918,7 @@ test "findSpanInsertIndex when the spans are random" {
                 try testing.expect(left.end <= right.start);
             }
         } else {
-            span_count = testSpanRemove(random, spans[0..span_count]);
+            span_count = removeRandomSpan(random, spans[0..span_count]);
             overlap_count += 1;
         }
     }
@@ -1683,7 +1683,7 @@ const test_overflow = std.mem.toBytes(linux.inotify_event{
 });
 
 /// This returns the event of a folder made in the watched folder.
-fn testCreated(comptime name: []const u8) []const u8 {
+fn buildCreatedEvent(comptime name: []const u8) []const u8 {
     comptime {
         const name_size = std.mem.alignForward(usize, name.len + 1, 16);
         const event: linux.inotify_event = .{
@@ -1699,13 +1699,13 @@ fn testCreated(comptime name: []const u8) []const u8 {
 }
 
 /// This checks that a completed inotify read gave exactly `events`.
-fn testExpectEvents(comptime events: []const u8, completion: Completion, buffer: []const u8) !void {
+fn expectEvents(comptime events: []const u8, completion: Completion, buffer: []const u8) !void {
     try testing.expectEqual(@as(i32, events.len), completion.result);
     try testing.expectEqualSlices(u8, events, buffer[0..events.len]);
 }
 
 /// This queues an inotify read, submits it and takes its completion, if it is done.
-fn testInotifyRead(io: *IO, fd: i32, buffer: []u8) ?Completion {
+fn testReadInotify(io: *IO, fd: i32, buffer: []u8) ?Completion {
     io.queueRead(.{ .operation = .inotify_read }, fd, buffer);
     io.submit();
     return io.take();
@@ -1746,7 +1746,7 @@ test "IO.openInotify" {
     files[2].contents = "";
     io.submitAndWait(constants.tick_ms);
     try testing.expectEqual(start_ms + constants.tick_ms, io.readClockMs());
-    try testExpectEvents(comptime testCreated("a.service"), io.take().?, &buffer);
+    try expectEvents(comptime buildCreatedEvent("a.service"), io.take().?, &buffer);
     try testing.expectEqual(null, io.taken_copied);
     io.close(loadavg_fd);
     io.close(fd);
@@ -1765,8 +1765,8 @@ test "IO.openInotify when a folder is made again" {
     defer io.deinit();
     const fd = io.openInotify("/slice").?;
     defer io.close(fd);
-    const first = comptime testCreated("abcdefghijklmno");
-    const second = comptime testCreated("abcdefghijklmnop");
+    const first = comptime buildCreatedEvent("abcdefghijklmno");
+    const second = comptime buildCreatedEvent("abcdefghijklmnop");
     comptime assert(first.len == 32);
     comptime assert(second.len == 48);
     var buffer: [32 + 48]u8 = undefined;
@@ -1782,13 +1782,13 @@ test "IO.openInotify when a folder is made again" {
     files[1].replace_count += 1;
     // The queued event keeps the old name.
     files[2].path = "/slice/qrstuvwxyzabcdef";
-    const too_small = testInotifyRead(&io, fd, buffer[0..31]).?;
+    const too_small = testReadInotify(&io, fd, buffer[0..31]).?;
     try testing.expectEqual(-@as(i32, @backingInt(linux.E.INVAL)), too_small.result);
-    try testExpectEvents(first, testInotifyRead(&io, fd, buffer[0..32]).?, &buffer);
-    try testExpectEvents(second, testInotifyRead(&io, fd, buffer[0 .. 48 + 32 - 1]).?, &buffer);
+    try expectEvents(first, testReadInotify(&io, fd, buffer[0..32]).?, &buffer);
+    try expectEvents(second, testReadInotify(&io, fd, buffer[0 .. 48 + 32 - 1]).?, &buffer);
     files[2].replace_count += 1;
-    const third = comptime testCreated("qrstuvwxyzabcdef");
-    try testExpectEvents(first ++ third, testInotifyRead(&io, fd, &buffer).?, &buffer);
+    const third = comptime buildCreatedEvent("qrstuvwxyzabcdef");
+    try expectEvents(first ++ third, testReadInotify(&io, fd, &buffer).?, &buffer);
 }
 
 test "IO.openInotify when the queue overflows" {
@@ -1803,8 +1803,8 @@ test "IO.openInotify when the queue overflows" {
     defer io.deinit();
     const fd = io.openInotify("/slice").?;
     defer io.close(fd);
-    const events_four = comptime testCreated("0") ++ testCreated("1") ++ testCreated("2") ++
-        testCreated("3");
+    const events_four = comptime buildCreatedEvent("0") ++ buildCreatedEvent("1") ++
+        buildCreatedEvent("2") ++ buildCreatedEvent("3");
     var buffer: [5 * 32]u8 = undefined;
 
     // Linux checks the limit before merging equal events (`fs/notify/notification.c`).
@@ -1812,21 +1812,21 @@ test "IO.openInotify when the queue overflows" {
     io.submit();
     files[4].replace_count += 1;
     const events_overflow = events_four ++ test_overflow;
-    try testExpectEvents(events_overflow, testInotifyRead(&io, fd, &buffer).?, &buffer);
+    try expectEvents(events_overflow, testReadInotify(&io, fd, &buffer).?, &buffer);
 
     // The unread overflow event still counts toward the limit.
     for (files[1..]) |*file| file.replace_count += 1;
     io.submit();
     files[4].replace_count += 1;
     io.submit();
-    const events_two = comptime testCreated("0") ++ testCreated("1");
-    try testExpectEvents(events_two, testInotifyRead(&io, fd, buffer[0..64]).?, &buffer);
+    const events_two = comptime buildCreatedEvent("0") ++ buildCreatedEvent("1");
+    try expectEvents(events_two, testReadInotify(&io, fd, buffer[0..64]).?, &buffer);
     files[1].replace_count += 1;
     io.submit();
     files[2].replace_count += 1;
-    const events_after = comptime testCreated("2") ++ testCreated("3") ++ test_overflow ++
-        testCreated("0");
-    try testExpectEvents(events_after, testInotifyRead(&io, fd, &buffer).?, &buffer);
+    const events_after = comptime buildCreatedEvent("2") ++ buildCreatedEvent("3") ++
+        test_overflow ++ buildCreatedEvent("0");
+    try expectEvents(events_after, testReadInotify(&io, fd, &buffer).?, &buffer);
 }
 
 test "IO.openInotify when the instance is closed" {
@@ -1846,7 +1846,7 @@ test "IO.openInotify when the instance is closed" {
     try testing.expectEqual(1, io.inotify.?.event_count);
     io.close(fd);
     try testing.expect(io.inotify == null);
-    try testExpectEvents(comptime testCreated("a"), io.take().?, &buffer);
+    try expectEvents(comptime buildCreatedEvent("a"), io.take().?, &buffer);
 }
 
 test "IO.deinit when an inotify read runs" {

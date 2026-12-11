@@ -131,7 +131,7 @@ const placeholders_one = placeholders: {
     break :placeholders placeholders;
 };
 
-fn sampleUnknown(time_ms: u64) Sample {
+fn buildSampleUnknown(time_ms: u64) Sample {
     return .{
         .time_ms = time_ms,
         .cpu_model = null,
@@ -149,7 +149,7 @@ fn sampleUnknown(time_ms: u64) Sample {
     };
 }
 
-fn unitReading(options: struct { usage_usec: u64, anon: u64, thread_count: u32 }) UnitReading {
+fn buildUnitReading(options: struct { usage_usec: u64, anon: u64, thread_count: u32 }) UnitReading {
     return .{
         .usage_usec = options.usage_usec,
         .memory_stat = .{
@@ -165,8 +165,8 @@ fn unitReading(options: struct { usage_usec: u64, anon: u64, thread_count: u32 }
 }
 
 /// This is a sample with every source, whose counters grow by the same step in every tick.
-fn sampleKnown(tick: u32) Sample {
-    var sample = sampleUnknown(tick * 250);
+fn buildSampleKnown(tick: u32) Sample {
+    var sample = buildSampleUnknown(tick * 250);
     sample.cpu_model = "Ryzen 9 9955HX";
     sample.frequency_placeholders = &placeholders_one;
     var cpu_time_ticks_busy: [cpu.cpu_count_max]?u64 = @splat(null);
@@ -211,12 +211,12 @@ fn sampleKnown(tick: u32) Sample {
         .write_sectors = 8 * tick,
         .write_ticks = 20 * tick,
     };
-    sample.services.set(.monad_bft, unitReading(.{
+    sample.services.set(.monad_bft, buildUnitReading(.{
         .usage_usec = 125_000 * tick,
         .anon = 1 * stdx.MiB,
         .thread_count = 29,
     }));
-    sample.services.set(.monad_execution, unitReading(.{
+    sample.services.set(.monad_execution, buildUnitReading(.{
         .usage_usec = 250_000 * tick,
         .anon = 2 * stdx.MiB,
         .thread_count = 40,
@@ -224,7 +224,7 @@ fn sampleKnown(tick: u32) Sample {
     return sample;
 }
 
-fn responseKnown(tick: u32) metrics.Response {
+fn buildResponseKnown(tick: u32) metrics.Response {
     var response: metrics.Response = .{
         .metrics = .{ .values = .initFill(0), .present = .empty },
         .chain = .mainnet,
@@ -253,8 +253,8 @@ test "Report.fromHistory" {
     var history: History = .empty;
     var tick: u32 = 0;
     while (tick < 14) : (tick += 1) {
-        const response = responseKnown(tick);
-        history.push(&sampleKnown(tick), .{ .response = &response });
+        const response = buildResponseKnown(tick);
+        history.push(&buildSampleKnown(tick), .{ .response = &response });
     }
     const report: Report = .fromHistory(&history);
 
@@ -327,7 +327,7 @@ test "Report.fromHistory" {
 
 test "Report.fromHistory when nothing is known" {
     var history: History = .empty;
-    history.push(&sampleUnknown(0), .{ .response = null });
+    history.push(&buildSampleUnknown(0), .{ .response = null });
     const report: Report = .fromHistory(&history);
 
     try std.testing.expectEqual(Cpu{
@@ -352,9 +352,9 @@ test "Report.fromHistory when nothing is known" {
 
 test "Report.fromHistory when the response is missing" {
     var history: History = .empty;
-    const response = responseKnown(0);
-    history.push(&sampleKnown(0), .{ .response = &response });
-    history.push(&sampleKnown(1), .{ .response = null });
+    const response = buildResponseKnown(0);
+    history.push(&buildSampleKnown(0), .{ .response = &response });
+    history.push(&buildSampleKnown(1), .{ .response = null });
     const report: Report = .fromHistory(&history);
 
     try std.testing.expectEqual(null, report.node);
@@ -366,17 +366,17 @@ test "Report.fromHistory when the response is missing" {
 
 test "Report.fromHistory when a unit is not running" {
     var history: History = .empty;
-    var sample = sampleKnown(0);
+    var sample = buildSampleKnown(0);
     // A unit with closed files has no reading.
     sample.services.set(.monad_bft, null);
     // An empty unit has no tasks.
-    sample.services.set(.monad_execution, unitReading(.{
+    sample.services.set(.monad_execution, buildUnitReading(.{
         .usage_usec = 0,
         .anon = 0,
         .thread_count = 0,
     }));
     // A later unit still gets the first row.
-    sample.services.set(.monad_rpc, unitReading(.{
+    sample.services.set(.monad_rpc, buildUnitReading(.{
         .usage_usec = 0,
         .anon = 0,
         .thread_count = 8,

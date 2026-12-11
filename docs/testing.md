@@ -73,6 +73,7 @@ Tidy fails when:
 - The case is a short lowercase clause in the present tense that says what happens, like
   `the text is cut`.
 - Give each action one general test without a case.
+- Name a test helper like `buildResponse`, or `testInit` when it does `IO.init` the test's way.
 - Use a fixed seed for random input.
 - Name a table `cases` and give its rows named fields, without defaults, for only what changes.
 - Name a value that many rows share above the table, like `const ok = "HTTP/1.1 200 OK\r\n";`.

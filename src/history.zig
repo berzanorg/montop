@@ -304,7 +304,7 @@ fn isBlockChange(options: struct { earlier: *const Metrics, later: *const Metric
 
 const placeholders_none: [cpu.cpu_count_max]?cpu.FrequencyPlaceholders = @splat(null);
 
-fn sampleAt(time_ms: u64) Sample {
+fn buildSample(time_ms: u64) Sample {
     return .{
         .time_ms = time_ms,
         .cpu_model = null,
@@ -323,7 +323,7 @@ fn sampleAt(time_ms: u64) Sample {
 }
 
 /// This is a `/proc/stat` with one CPU, which is busy for `time_ticks_busy`.
-fn procStat(time_ticks_busy: u64) cpu.ProcStat {
+fn buildProcStat(time_ticks_busy: u64) cpu.ProcStat {
     var cpu_time_ticks_busy: [cpu.cpu_count_max]?u64 = @splat(null);
     cpu_time_ticks_busy[0] = time_ticks_busy;
     return .{
@@ -334,7 +334,7 @@ fn procStat(time_ticks_busy: u64) cpu.ProcStat {
     };
 }
 
-fn linkStats(value: u64) network.LinkStats {
+fn buildLinkStats(value: u64) network.LinkStats {
     return .{
         .rx_packets = value,
         .tx_packets = value,
@@ -350,7 +350,7 @@ fn linkStats(value: u64) network.LinkStats {
 /// This is one line of the metrics text, left out when the value is `null`.
 const MetricValue = struct { metric: Metric, value: ?u64 };
 
-fn responseFrom(values: []const MetricValue) metrics.Response {
+fn buildResponse(values: []const MetricValue) metrics.Response {
     var response: metrics.Response = .{
         .metrics = .{ .values = .initFill(0), .present = .empty },
         .chain = null,
@@ -363,18 +363,18 @@ fn responseFrom(values: []const MetricValue) metrics.Response {
     return response;
 }
 
-fn responseAt(uptime_ms: u64) metrics.Response {
-    return responseFrom(&.{.{ .metric = .monad_total_uptime_us, .value = uptime_ms * 1000 }});
+fn buildResponseAt(uptime_ms: u64) metrics.Response {
+    return buildResponse(&.{.{ .metric = .monad_total_uptime_us, .value = uptime_ms * 1000 }});
 }
 
 test "History.findMetricsWindowStart" {
     var history: History = .empty;
     try std.testing.expectEqual(null, history.findMetricsWindowStart());
-    history.push(&sampleAt(0), .{ .response = null });
+    history.push(&buildSample(0), .{ .response = null });
     try std.testing.expectEqual(null, history.findMetricsWindowStart());
     for (1..3) |tick| {
-        const response = responseAt(10_000 + tick * 250);
-        history.push(&sampleAt(tick * 250), .{ .response = &response });
+        const response = buildResponseAt(10_000 + tick * 250);
+        history.push(&buildSample(tick * 250), .{ .response = &response });
     }
     const uptime_us = history.findMetricsWindowStart().?.get(.monad_total_uptime_us);
     try std.testing.expectEqual(10_250_000, uptime_us);
@@ -385,10 +385,10 @@ test "History.push" {
     placeholders[0] = .{ .scaling_min_freq = 600_000, .cpuinfo_min_freq = 400_000 };
     var history: History = .empty;
 
-    var sample = sampleAt(0);
+    var sample = buildSample(0);
     sample.frequency_placeholders = &placeholders;
-    sample.proc_stat = procStat(100);
-    sample.link_stats = linkStats(1000);
+    sample.proc_stat = buildProcStat(100);
+    sample.link_stats = buildLinkStats(1000);
     sample.disk_stat = .{
         .read_ios = 1,
         .read_ticks = 2,
@@ -401,17 +401,17 @@ test "History.push" {
         .memory_stat = null,
         .thread_count = 29,
     });
-    const response_first = responseFrom(&.{
+    const response_first = buildResponse(&.{
         .{ .metric = .monad_total_uptime_us, .value = 10_000_000 },
         .{ .metric = .monad_execution_ledger_block_num, .value = 5 },
     });
     history.push(&sample, .{ .response = &response_first });
 
     sample.time_ms = 250;
-    sample.proc_stat = procStat(110);
+    sample.proc_stat = buildProcStat(110);
     sample.cpu_frequencies_khz[0] = 4_000_000;
-    sample.link_stats = linkStats(2000);
-    const response = responseFrom(&.{
+    sample.link_stats = buildLinkStats(2000);
+    const response = buildResponse(&.{
         .{ .metric = .monad_total_uptime_us, .value = 10_250_000 },
         .{ .metric = .monad_execution_ledger_block_num, .value = 6 },
     });
@@ -427,10 +427,10 @@ test "History.push" {
         .{ .time_ticks_busy = 110, .time_ticks_total = 220, .frequency_sums = frequency_sums },
     }, history.cpuSamples());
     try std.testing.expectEqualSlices(network.NetworkSample, &.{
-        .{ .time_ms = 0, .link_stats = linkStats(1000) },
-        .{ .time_ms = 250, .link_stats = linkStats(2000) },
+        .{ .time_ms = 0, .link_stats = buildLinkStats(1000) },
+        .{ .time_ms = 250, .link_stats = buildLinkStats(2000) },
     }, history.networkSamples());
-    try std.testing.expectEqual(linkStats(1000), history.link_stats_baseline);
+    try std.testing.expectEqual(buildLinkStats(1000), history.link_stats_baseline);
     try std.testing.expectEqual(2, history.diskStatSamples().len);
     try std.testing.expectEqual(sample.disk_stat, history.diskStatSamples()[1].disk_stat);
     try std.testing.expectEqualSlices(service.ServiceSample, &.{
@@ -449,10 +449,10 @@ test "History.push when the history is full" {
     comptime assert(sample_count_max == 13);
     var history: History = .empty;
     for (0..30) |tick| {
-        var sample = sampleAt(tick * 250);
-        sample.proc_stat = procStat(tick);
-        sample.link_stats = linkStats(tick);
-        const response = responseAt(10_000 + tick * 250);
+        var sample = buildSample(tick * 250);
+        sample.proc_stat = buildProcStat(tick);
+        sample.link_stats = buildLinkStats(tick);
+        const response = buildResponseAt(10_000 + tick * 250);
         // The last tick has no response, so its slot must not keep the shifted one.
         history.push(&sample, .{ .response = if (tick == 29) null else &response });
     }
@@ -466,7 +466,7 @@ test "History.push when the history is full" {
     | {
         try std.testing.expectEqual(tick, cpu_sample.?.time_ticks_busy);
         try std.testing.expectEqual(tick * 250, network_sample.time_ms);
-        try std.testing.expectEqual(linkStats(tick), network_sample.link_stats);
+        try std.testing.expectEqual(buildLinkStats(tick), network_sample.link_stats);
         try std.testing.expectEqual(tick * 250, disk_stat_sample.time_ms);
     }
     try std.testing.expectEqual(17 * 250, history.serviceSamples(.monad_txgen)[0].time_ms);
@@ -489,7 +489,7 @@ test "History.push when the samples are random" {
             .write_sectors = 0,
             .write_ticks = 0,
         };
-        var sample = sampleAt(time_ms);
+        var sample = buildSample(time_ms);
         sample.disk_stat = disk_stat.*;
         history.push(&sample, .{ .response = null });
 
@@ -507,9 +507,9 @@ test "History.push when the CPU reading is missing" {
     placeholders[0] = .{ .scaling_min_freq = 600_000, .cpuinfo_min_freq = 400_000 };
     var history: History = .empty;
     for ([_]?u64{ 100, null, 120, 130 }, 0..) |time_ticks_busy, tick| {
-        var sample = sampleAt(tick * 250);
+        var sample = buildSample(tick * 250);
         sample.frequency_placeholders = &placeholders;
-        sample.proc_stat = if (time_ticks_busy) |busy| procStat(busy) else null;
+        sample.proc_stat = if (time_ticks_busy) |busy| buildProcStat(busy) else null;
         sample.cpu_frequencies_khz[0] = 3_000_000;
         history.push(&sample, .{ .response = null });
     }
@@ -527,17 +527,17 @@ test "History.push when a link counter goes down" {
     inline for (comptime std.meta.fieldNames(network.LinkStats)) |name| {
         for ([_]u64{ 1999, 2000 }) |value| {
             var history: History = .empty;
-            var sample = sampleAt(0);
+            var sample = buildSample(0);
             for ([_]u64{ 1000, 2000 }, 0..) |link_value, tick| {
                 sample.time_ms = tick * 250;
-                sample.link_stats = linkStats(link_value);
+                sample.link_stats = buildLinkStats(link_value);
                 history.push(&sample, .{ .response = null });
             }
             sample.time_ms = 500;
             @field(sample.link_stats.?, name) = value;
             history.push(&sample, .{ .response = null });
             // A drop below the previous reading resets to 0, even above the first reading.
-            const baseline = if (value < 2000) linkStats(0) else linkStats(1000);
+            const baseline = if (value < 2000) buildLinkStats(0) else buildLinkStats(1000);
             try std.testing.expectEqual(baseline, history.link_stats_baseline);
         }
     }
@@ -546,12 +546,16 @@ test "History.push when a link counter goes down" {
 test "History.push when a link reading is missing" {
     // The drop is seen across the gap, because the previous reading outlives it.
     var history: History = .empty;
-    for ([_]?network.LinkStats{ linkStats(100), null, linkStats(50) }, 0..) |link_stats, tick| {
-        var sample = sampleAt(tick * 250);
+    for ([_]?network.LinkStats{
+        buildLinkStats(100),
+        null,
+        buildLinkStats(50),
+    }, 0..) |link_stats, tick| {
+        var sample = buildSample(tick * 250);
         sample.link_stats = link_stats;
         history.push(&sample, .{ .response = null });
     }
-    try std.testing.expectEqual(linkStats(0), history.link_stats_baseline);
+    try std.testing.expectEqual(buildLinkStats(0), history.link_stats_baseline);
 }
 
 test "History.push when a metric count goes down" {
@@ -569,11 +573,11 @@ test "History.push when a metric count goes down" {
     for (cases) |case| {
         var history: History = .empty;
         for (case.values, 0..) |value, tick| {
-            const response = responseFrom(&.{
+            const response = buildResponse(&.{
                 .{ .metric = .monad_total_uptime_us, .value = (10_000 + tick * 250) * 1000 },
                 .{ .metric = metric, .value = value },
             });
-            history.push(&sampleAt(tick * 250), .{ .response = &response });
+            history.push(&buildSample(tick * 250), .{ .response = &response });
         }
         try std.testing.expectEqual(case.baseline, history.metrics_baseline.get(metric));
     }
@@ -592,20 +596,20 @@ test "History.push when the node restarts" {
     for (cases) |case| {
         var history: History = .empty;
         for ([_]u64{ 10_000, 10_250 }, [_]u64{ 5, 6 }, 0..) |uptime_ms, block_number, tick| {
-            const response = responseFrom(&.{
+            const response = buildResponse(&.{
                 .{ .metric = .monad_total_uptime_us, .value = uptime_ms * 1000 },
                 .{ .metric = .monad_execution_ledger_block_num, .value = block_number },
                 .{ .metric = .monad_state_consensus_events_local_timeout, .value = 7 },
             });
-            history.push(&sampleAt(tick * 250), .{ .response = &response });
+            history.push(&buildSample(tick * 250), .{ .response = &response });
         }
-        const response = responseFrom(&.{
+        const response = buildResponse(&.{
             .{ .metric = .monad_total_uptime_us, .value = case.uptime_ms * 1000 },
             // A new block number on a restart tick is not a block change.
             .{ .metric = .monad_execution_ledger_block_num, .value = 7 },
             .{ .metric = .monad_state_consensus_events_local_timeout, .value = 9 },
         });
-        history.push(&sampleAt(250 + case.elapsed_ms), .{ .response = &response });
+        history.push(&buildSample(250 + case.elapsed_ms), .{ .response = &response });
 
         const window_start = history.findMetricsWindowStart().?;
         const baseline = &history.metrics_baseline;
@@ -636,11 +640,11 @@ test "History.push when the block number changes" {
     for (cases) |case| {
         var history: History = .empty;
         for (case.block_numbers, 0..) |value, tick| {
-            const response = responseFrom(&.{
+            const response = buildResponse(&.{
                 .{ .metric = .monad_total_uptime_us, .value = (10_000 + tick * 250) * 1000 },
                 .{ .metric = block_number, .value = value },
             });
-            history.push(&sampleAt(tick * 250), .{ .response = &response });
+            history.push(&buildSample(tick * 250), .{ .response = &response });
         }
         const block_change_uptime_us = if (case.block_change_uptime_ms) |uptime_ms|
             uptime_ms * 1000
@@ -654,12 +658,12 @@ test "History.push when the response is missing" {
     var history: History = .empty;
     const block_number: Metric = .monad_execution_ledger_block_num;
     for ([_]?u64{ 5, null, 6 }, 0..) |value, tick| {
-        const response = responseFrom(&.{
+        const response = buildResponse(&.{
             .{ .metric = .monad_total_uptime_us, .value = (10_000 + tick * 250) * 1000 },
             .{ .metric = block_number, .value = value },
         });
         // The second tick has no response at all.
-        history.push(&sampleAt(tick * 250), .{
+        history.push(&buildSample(tick * 250), .{
             .response = if (value == null) null else &response,
         });
         if (value == null) {
