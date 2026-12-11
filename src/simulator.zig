@@ -83,9 +83,9 @@ const row_paths: [row_count][:0]const u8 = paths: {
             cgroup_system_slice_path ++ "/{s}.service",
             .{unit.name()},
         );
-        paths[rowFirstForUnit(unit)] = folder;
+        paths[calculateRowFirstForUnit(unit)] = folder;
         for (std.enums.values(CgroupFileKind), 1..) |file, offset| {
-            paths[rowFirstForUnit(unit) + offset] = std.fmt.comptimePrint(
+            paths[calculateRowFirstForUnit(unit) + offset] = std.fmt.comptimePrint(
                 "{s}/{s}",
                 .{ folder, file.name() },
             );
@@ -96,7 +96,7 @@ const row_paths: [row_count][:0]const u8 = paths: {
 };
 
 /// This returns the first row of the unit, its folder.
-fn rowFirstForUnit(unit: Unit) usize {
+fn calculateRowFirstForUnit(unit: Unit) usize {
     return unit_row_first + @as(usize, @backingInt(unit)) * unit_row_count;
 }
 
@@ -220,7 +220,7 @@ pub const Simulator = struct {
         for (std.enums.values(Unit)) |unit| {
             if (random.boolean()) simulator.startUnit(unit, false);
         }
-        simulator.io = IO.init(&simulator.files, faultOptions(random));
+        simulator.io = IO.init(&simulator.files, drawFaultOptions(random));
         simulator.sampler.init(&simulator.io);
         // The late check in `step` takes slot 0 as the slot of `/proc/stat`.
         assert(simulator.sampler.getFile(.proc_stat) == &simulator.sampler.files[0]);
@@ -258,7 +258,7 @@ pub const Simulator = struct {
         const file = simulator.files[0];
         const is_same_file = file.replace_count == simulator.replace_count_opened;
         const contents = if (can_queue and is_done and is_same_file) file.contents else null;
-        const expected = if (contents) |text| simulator.expectedProcStat(text) else null;
+        const expected = if (contents) |text| simulator.calculateExpectedProcStat(text) else null;
         try std.testing.expectEqual(expected, sample.proc_stat);
         if (sample.proc_stat != null) simulator.value_count += 1;
         try simulator.expectUnits(sample, &slots_pending_before);
@@ -277,7 +277,7 @@ pub const Simulator = struct {
     ) !void {
         const slots_pending = simulator.io.slots_pending.getPtrConst(.file_read);
         for (std.enums.values(Unit)) |unit| {
-            const rows = simulator.files[rowFirstForUnit(unit)..][0..unit_row_count];
+            const rows = simulator.files[calculateRowFirstForUnit(unit)..][0..unit_row_count];
             const reading = sample.services.get(unit);
             if (rows[0].contents == null) {
                 if (reading) |unit_reading| {
@@ -333,7 +333,7 @@ pub const Simulator = struct {
         const random = simulator.generator.random();
         const is_burst = draw(random, unit_burst_chance);
         for (std.enums.values(Unit)) |unit| {
-            const rows = simulator.files[rowFirstForUnit(unit)..][0..unit_row_count];
+            const rows = simulator.files[calculateRowFirstForUnit(unit)..][0..unit_row_count];
             if (rows[0].contents == null) {
                 if (!is_burst and !draw(random, unit_start_chance)) continue;
                 simulator.startUnit(unit, simulator.io.inotify != null);
@@ -375,7 +375,7 @@ pub const Simulator = struct {
         inline for (comptime std.meta.fieldNames(service.MemoryStat)) |key| {
             @field(fake_unit.memory_stat, key) = random.uintLessThan(u64, 1 << 40);
         }
-        const rows = simulator.files[rowFirstForUnit(unit)..][0..unit_row_count];
+        const rows = simulator.files[calculateRowFirstForUnit(unit)..][0..unit_row_count];
         for (rows) |*row| {
             row.contents = "";
             row.replace_count += 1;
@@ -400,9 +400,10 @@ pub const Simulator = struct {
     /// This writes the text of each file of the unit.
     /// A missing file stays missing until its ticks are over, then it appears as a new file.
     fn writeUnit(simulator: *Simulator, unit: Unit) void {
-        assert(simulator.files[rowFirstForUnit(unit)].contents != null);
+        const row_first = calculateRowFirstForUnit(unit);
+        assert(simulator.files[row_first].contents != null);
         const fake_unit = simulator.units.getPtr(unit);
-        const files = simulator.files[rowFirstForUnit(unit) + 1 ..][0..CgroupFileKind.count];
+        const files = simulator.files[row_first + 1 ..][0..CgroupFileKind.count];
         const buffers = &fake_unit.text_buffers;
         // Each text fits its buffer, as the comptime check of `unit_text_size_max` shows.
         const cpu_stat = std.fmt.bufPrint(
@@ -462,7 +463,7 @@ pub const Simulator = struct {
     /// For a whole text it adds up the machine's own counts.
     /// This way the check does not trust the parser.
     /// A cut text needs the parser, as its value depends on where the cut falls.
-    pub fn expectedProcStat(simulator: *const Simulator, text: []const u8) ?cpu.ProcStat {
+    pub fn calculateExpectedProcStat(simulator: *const Simulator, text: []const u8) ?cpu.ProcStat {
         assert(@intFromPtr(text.ptr) == @intFromPtr(&simulator.text_buffer));
         assert(text.len <= simulator.text_size);
         if (text.len < simulator.text_size) return cpu.parseProcStat(text);
@@ -526,20 +527,20 @@ fn draw(random: std.Random, chance: Chance) bool {
 }
 
 /// This draws the chance of each fault of the fake kernel.
-fn faultOptions(random: std.Random) io_simulated.Options {
+fn drawFaultOptions(random: std.Random) io_simulated.Options {
     return .{
         .seed = random.int(u64),
-        .read_slow = faultChance(random),
-        .submit_partial = faultChance(random),
-        .wait_early = faultChance(random),
-        .wait_late = faultChance(random),
-        .clock_jump = faultChance(random),
-        .completion_shuffle = faultChance(random),
+        .read_slow = drawFaultChance(random),
+        .submit_partial = drawFaultChance(random),
+        .wait_early = drawFaultChance(random),
+        .wait_late = drawFaultChance(random),
+        .clock_jump = drawFaultChance(random),
+        .completion_shuffle = drawFaultChance(random),
     };
 }
 
 /// This draws a chance from never to 1 in 4.
-fn faultChance(random: std.Random) Chance {
+fn drawFaultChance(random: std.Random) Chance {
     return .{ .numerator = random.uintAtMost(u32, 4), .denominator = 16 };
 }
 

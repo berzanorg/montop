@@ -76,7 +76,7 @@ test "Simulator.step" {
     }
 }
 
-test "Simulator.expectedProcStat" {
+test "Simulator.calculateExpectedProcStat" {
     var simulator: Simulator = undefined;
     simulator.init(1);
     defer simulator.deinit();
@@ -85,13 +85,13 @@ test "Simulator.expectedProcStat" {
     // The text keeps the old count of CPU 0's `user` field.
     simulator.cpu_fields[0][0] += 1;
     // A whole text gives the machine's counts.
-    const whole = simulator.expectedProcStat(text).?;
+    const whole = simulator.calculateExpectedProcStat(text).?;
     try testing.expectEqual(parsed.time_ticks_busy + 1, whole.time_ticks_busy);
     try testing.expectEqual(parsed.time_ticks_total + 1, whole.time_ticks_total);
     try testing.expectEqual(parsed.cpu_time_ticks_busy[0].? + 1, whole.cpu_time_ticks_busy[0].?);
     // A text 1 byte short lacks only the last newline.
     // It gives the parser's value.
-    try testing.expectEqual(parsed, simulator.expectedProcStat(text[0 .. text.len - 1]));
+    try testing.expectEqual(parsed, simulator.calculateExpectedProcStat(text[0 .. text.len - 1]));
 }
 
 test "parseArguments" {
