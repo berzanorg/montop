@@ -1,5 +1,5 @@
 //! This file holds every syscall the program makes.
-//! Each tick's reads go through one io_uring ring.
+//! Each tick's reads and socket operations go through one io_uring ring.
 //! Plain syscalls run only at startup and on rare events.
 //! This file also runs the `cpuid` instruction.
 
@@ -11,6 +11,7 @@ const constants = @import("constants.zig");
 const submission_entry_count = constants.submission_entry_count;
 const completion_entry_count = constants.completion_entry_count;
 const Operation = @import("io.zig").Operation;
+const Address = @import("io.zig").Address;
 const UserData = @import("io.zig").UserData;
 const Completion = @import("io.zig").Completion;
 const CpuidRegisters = @import("io.zig").CpuidRegisters;
@@ -84,15 +85,65 @@ pub const IO = struct {
     /// This queues a read from offset 0, so a `/proc` file starts over (`fs/seq_file.c`).
     /// The buffer must stay unchanged until the completion is taken.
     pub fn queueRead(io: *IO, user_data: UserData, fd: i32, buffer: []u8) void {
-        assert(user_data.padding == 0);
-        assert(fd >= 0);
         assert(buffer.len > 0);
         assert(buffer.len <= std.math.maxInt(u32));
-        // At most 188 operations exist, since a source is never queued twice.
+        const entry = io.enqueue(user_data, fd);
+        entry.prep_read(fd, buffer, 0);
+        // A prep clears `user_data`, so it is set after.
+        entry.user_data = @bitCast(user_data);
+    }
+
+    /// This queues a connect of a socket from `openSocket`.
+    /// The address must stay unchanged until the completion is taken.
+    pub fn queueConnect(io: *IO, user_data: UserData, fd: i32, address: *const Address) void {
+        assert(address.family == linux.AF.INET);
+        assert(std.mem.bigToNative(u32, address.addr) >> 24 == 127);
+        const entry = io.enqueue(user_data, fd);
+        // The kernel reads `sockaddr_in` through the `sockaddr` pointer (`man 2 connect`).
+        entry.prep_connect(fd, @ptrCast(address), @sizeOf(Address));
+        entry.user_data = @bitCast(user_data);
+    }
+
+    /// This cancels the operation of `fd` that waits in the kernel.
+    /// A canceled operation reports `-ECANCELED`.
+    /// A racing completion can keep its result (`io_poll_cancel` in `io_uring/poll.c`).
+    /// The completion is posted by task work before the call returns (`io_uring/poll.c`).
+    /// An operation the kernel has not taken, or one already done, stays as it is.
+    pub fn cancelSync(io: *IO, fd: i32) void {
+        assert(fd >= 0);
+        const cancel: linux.io_uring_sync_cancel_reg = .{
+            .addr = 0,
+            .fd = fd,
+            .flags = linux.IORING_ASYNC_CANCEL_FD,
+            // Wait for a racing completion (`io_sync_cancel` in `io_uring/cancel.c`).
+            .timeout = .{ .sec = -1, .nsec = -1 },
+            .pad = @splat(0),
+        };
+        // The loop needs no limit.
+        // The kernel gives `EINTR` only while a worker runs the operation (`io_uring/cancel.c`).
+        while (true) {
+            // The kernel takes exactly one argument here (`io_uring/register.c`).
+            const result = linux.io_uring_register(io.ring.fd, .REGISTER_SYNC_CANCEL, &cancel, 1);
+            switch (linux.errno(result)) {
+                .SUCCESS, .NOENT => return,
+                .INTR => continue,
+                // The descriptor is open and the registration fields are valid.
+                else => unreachable,
+            }
+        }
+    }
+
+    /// This takes a submission entry and counts it as queued.
+    /// The caller fills the entry.
+    /// Untaken completions still count against the queue limit.
+    fn enqueue(io: *IO, user_data: UserData, fd: i32) *linux.io_uring_sqe {
+        assert(user_data.padding == 0);
+        assert(fd >= 0);
+        // A source is never queued twice, so the submission queue has room.
         assert(io.queued_count + io.in_flight_count < submission_entry_count);
-        // So the submission queue has room, and the read cannot fail.
-        _ = io.ring.read(@bitCast(user_data), fd, .{ .buffer = buffer }, 0) catch unreachable;
+        const entry = io.ring.get_sqe() catch unreachable;
         io.queued_count += 1;
+        return entry;
     }
 
     /// This passes the queued operations to the kernel without waiting.
@@ -211,7 +262,26 @@ pub const IO = struct {
         return @intCast(result);
     }
 
-    /// This closes a file. Linux frees the descriptor even when `close` fails (`fs/open.c`).
+    /// This makes a TCP socket for IPv4, or returns `null` when it cannot.
+    /// It needs no `SOCK_NONBLOCK`.
+    /// A ring operation first tries without blocking.
+    /// Then it waits by `poll` (`io_uring/net.c`).
+    pub fn openSocket(io: *IO) ?i32 {
+        _ = io;
+        const result = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+        switch (linux.errno(result)) {
+            .SUCCESS => {},
+            // The family, the type and the flag are valid (`net/socket.c`).
+            .INVAL => unreachable,
+            // Any other error is a limit, like `EMFILE`, or a security policy, like `EACCES`.
+            else => return null,
+        }
+        // A file descriptor is below 2^31.
+        return @intCast(result);
+    }
+
+    /// This closes a file or a socket.
+    /// Linux frees the descriptor even when `close` fails (`fs/open.c`).
     pub fn close(io: *IO, fd: i32) void {
         _ = io;
         assert(fd >= 0);
@@ -373,6 +443,46 @@ fn testWrite(fd: i32, bytes: []const u8) !void {
     try testing.expectEqual(bytes.len, result);
 }
 
+/// This makes a socket bound to a free port of `127.0.0.1`, and returns it with its address.
+fn testBind(io: *IO) !struct { i32, Address } {
+    const fd = io.openSocket().?;
+    errdefer io.close(fd);
+    // Port 0 asks the kernel for a free port.
+    // Then `getsockname` tells which.
+    var address: Address = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    const bind_result = linux.bind(fd, @ptrCast(&address), @sizeOf(Address));
+    try testing.expectEqual(.SUCCESS, linux.errno(bind_result));
+    var size: linux.socklen_t = @sizeOf(Address);
+    const name_result = linux.getsockname(fd, @ptrCast(&address), &size);
+    try testing.expectEqual(.SUCCESS, linux.errno(name_result));
+    try testing.expectEqual(@sizeOf(Address), size);
+    return .{ fd, address };
+}
+
+/// This makes a listening socket on a free port of `127.0.0.1`, and returns it with its address.
+fn testListen(io: *IO, backlog: u32) !struct { i32, Address } {
+    const fd, const address = try testBind(io);
+    errdefer io.close(fd);
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.listen(fd, backlog)));
+    return .{ fd, address };
+}
+
+/// This connects a new socket through the ring.
+fn testConnect(io: *IO, address: *const Address) !i32 {
+    const fd = io.openSocket().?;
+    errdefer io.close(fd);
+    io.queueConnect(.{ .operation = .socket }, fd, address);
+    const completion = try testTake(io);
+    try testing.expectEqual(UserData{ .operation = .socket }, completion.user_data);
+    try testing.expectEqual(0, completion.result);
+    return fd;
+}
+
+/// This is the result of an operation that failed with `errno`.
+fn testFail(errno: linux.E) i32 {
+    return -@as(i32, @backingInt(errno));
+}
+
 test "IO.queueRead" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var io = try testInit();
@@ -422,6 +532,101 @@ test "IO.queueRead when the queue is full" {
     try testing.expectEqual(read_count, completion_count);
     for (buffers) |buffer| try testing.expect(std.ascii.isDigit(buffer[0]));
     try testing.expectEqual(0, io.in_flight_count);
+}
+
+test "IO.queueConnect" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const listener, const address = try testListen(&io, 1);
+    defer io.close(listener);
+
+    const fd = try testConnect(&io, &address);
+    defer io.close(fd);
+    try expectNoWorker(&io);
+    try testing.expectEqual(0, io.queued_count);
+    try testing.expectEqual(0, io.in_flight_count);
+}
+
+test "IO.queueConnect when nothing listens" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    // The bound socket reserves the port without listening.
+    const bound, const address = try testBind(&io);
+    defer io.close(bound);
+
+    const fd = io.openSocket().?;
+    defer io.close(fd);
+    io.queueConnect(.{ .operation = .socket }, fd, &address);
+    const completion = try testTake(&io);
+    try expectNoWorker(&io);
+    try testing.expectEqual(testFail(.CONNREFUSED), completion.result);
+    try testing.expectEqual(0, io.in_flight_count);
+}
+
+test "IO.cancelSync when the connect waits" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    // With a backlog of 1, two connections fill the accept queue.
+    // The queue is full only above the backlog (`sk_acceptq_is_full` in `include/net/sock.h`).
+    // Then the listener drops each new connect (`tcp_conn_request` in `net/ipv4/tcp_input.c`).
+    const listener, const address = try testListen(&io, 1);
+    defer io.close(listener);
+    const fd_first = try testConnect(&io, &address);
+    defer io.close(fd_first);
+    const fd_second = try testConnect(&io, &address);
+    defer io.close(fd_second);
+
+    const fd = io.openSocket().?;
+    defer io.close(fd);
+    io.queueConnect(.{ .operation = .socket }, fd, &address);
+    io.submitAndWait(constants.tick_ms);
+    try testing.expectEqual(null, io.take());
+    try expectNoWorker(&io);
+    try testing.expectEqual(1, io.in_flight_count);
+    io.cancelSync(fd);
+    // The completion is posted when the call returns.
+    const completion = io.take().?;
+    try testing.expectEqual(UserData{ .operation = .socket }, completion.user_data);
+    try testing.expectEqual(testFail(.CANCELED), completion.result);
+    try testing.expectEqual(null, io.take());
+    try testing.expectEqual(0, io.in_flight_count);
+}
+
+test "IO.cancelSync when the kernel has not taken the operation" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const listener, const address = try testListen(&io, 1);
+    defer io.close(listener);
+
+    const fd = io.openSocket().?;
+    defer io.close(fd);
+    io.queueConnect(.{ .operation = .socket }, fd, &address);
+    io.cancelSync(fd);
+    try testing.expectEqual(0, (try testTake(&io)).result);
+    try expectNoWorker(&io);
+}
+
+test "IO.cancelSync when the completion is ready" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const listener, const address = try testListen(&io, 1);
+    defer io.close(listener);
+
+    const fd = io.openSocket().?;
+    defer io.close(fd);
+    io.queueConnect(.{ .operation = .socket }, fd, &address);
+    // The wait ends when the connect is done.
+    io.submitAndWait(constants.tick_ms);
+    try testing.expectEqual(1, io.ring.cq_ready());
+    io.cancelSync(fd);
+    try testing.expectEqual(0, io.take().?.result);
+    try testing.expectEqual(null, io.take());
+    try expectNoWorker(&io);
 }
 
 test "IO.submit" {
@@ -564,6 +769,17 @@ test "IO.open when the file is missing" {
     var io = try testInit();
     defer io.deinit();
     try testing.expectEqual(null, io.open("/proc/montop-missing"));
+}
+
+test "IO.openSocket" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const first = io.openSocket().?;
+    defer io.close(first);
+    const second = io.openSocket().?;
+    defer io.close(second);
+    try testing.expect(first != second);
 }
 
 test "IO.read" {

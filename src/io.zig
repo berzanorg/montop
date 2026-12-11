@@ -8,7 +8,11 @@ const std = @import("std");
 pub const Operation = enum(u8) {
     file_read,
     inotify_read,
+    socket,
 };
+
+/// This is an IPv4 address and port, both in network byte order (`man 7 ip`).
+pub const Address = std.os.linux.sockaddr.in;
 
 /// This is the `user_data` of an operation.
 /// It holds no pointer.
