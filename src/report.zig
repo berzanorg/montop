@@ -60,11 +60,11 @@ pub const Report = struct {
             .network = .fromSamples(history.networkSamples(), .{
                 .baseline = history.link_stats_baseline,
             }),
-            .triedb = triedbFromHistory(history),
+            .triedb = buildTriedb(history),
             .services = undefined,
             .service_count_running = 0,
             .others = undefined,
-            .node = nodeFromHistory(history),
+            .node = buildNode(history),
         };
         report.addServices(history, sample);
         report.others = .fromServices(report.servicesRunning(), .{
@@ -99,7 +99,7 @@ pub const Report = struct {
 };
 
 /// This takes the sizes from the node and the rates from the kernel.
-fn triedbFromHistory(history: *const History) Triedb {
+fn buildTriedb(history: *const History) Triedb {
     const metrics_newest = if (history.response_newest) |*response| &response.metrics else null;
     return .fromSamples(history.diskStatSamples(), .{
         .disk_size_total = if (metrics_newest) |now|
@@ -114,11 +114,11 @@ fn triedbFromHistory(history: *const History) Triedb {
 }
 
 /// This returns `null` without a response in this tick.
-fn nodeFromHistory(history: *const History) ?Node {
+fn buildNode(history: *const History) ?Node {
     const response = if (history.response_newest) |*response| response else return null;
     return .fromMetrics(response, .{
         .baseline = &history.metrics_baseline,
-        .window_start = history.metricsWindowStart(),
+        .window_start = history.findMetricsWindowStart(),
         .block_change_uptime_us = history.block_change_uptime_us,
     });
 }

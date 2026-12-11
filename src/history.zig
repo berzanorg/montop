@@ -122,7 +122,7 @@ pub const History = struct {
     }
 
     /// This returns the oldest good response in the window, `null` without one.
-    pub fn metricsWindowStart(history: *const History) ?*const Metrics {
+    pub fn findMetricsWindowStart(history: *const History) ?*const Metrics {
         for (history.metrics[0..history.sample_count]) |*slot| {
             if (slot.*) |*window_start| return window_start;
         }
@@ -367,16 +367,16 @@ fn responseAt(uptime_ms: u64) metrics.Response {
     return responseFrom(&.{.{ .metric = .monad_total_uptime_us, .value = uptime_ms * 1000 }});
 }
 
-test "History.metricsWindowStart" {
+test "History.findMetricsWindowStart" {
     var history: History = .empty;
-    try std.testing.expectEqual(null, history.metricsWindowStart());
+    try std.testing.expectEqual(null, history.findMetricsWindowStart());
     history.push(&sampleAt(0), .{ .response = null });
-    try std.testing.expectEqual(null, history.metricsWindowStart());
+    try std.testing.expectEqual(null, history.findMetricsWindowStart());
     for (1..3) |tick| {
         const response = responseAt(10_000 + tick * 250);
         history.push(&sampleAt(tick * 250), .{ .response = &response });
     }
-    const uptime_us = history.metricsWindowStart().?.get(.monad_total_uptime_us);
+    const uptime_us = history.findMetricsWindowStart().?.get(.monad_total_uptime_us);
     try std.testing.expectEqual(10_250_000, uptime_us);
 }
 
@@ -438,7 +438,7 @@ test "History.push" {
         .{ .time_ms = 250, .usage_usec = 7000 },
     }, history.serviceSamples(.monad_bft));
     try std.testing.expectEqual(null, history.serviceSamples(.monad_rpc)[1].usage_usec);
-    try std.testing.expectEqual(response_first.metrics, history.metricsWindowStart().?.*);
+    try std.testing.expectEqual(response_first.metrics, history.findMetricsWindowStart().?.*);
     try std.testing.expectEqual(response, history.response_newest.?);
     try std.testing.expectEqual(10_250_000, history.block_change_uptime_us);
     try std.testing.expectEqual(5, history.metrics_baseline.get(.monad_execution_ledger_block_num));
@@ -470,7 +470,7 @@ test "History.push when the history is full" {
         try std.testing.expectEqual(tick * 250, disk_stat_sample.time_ms);
     }
     try std.testing.expectEqual(17 * 250, history.serviceSamples(.monad_txgen)[0].time_ms);
-    const uptime_us = history.metricsWindowStart().?.get(.monad_total_uptime_us);
+    const uptime_us = history.findMetricsWindowStart().?.get(.monad_total_uptime_us);
     try std.testing.expectEqual((10_000 + 17 * 250) * 1000, uptime_us);
 }
 
@@ -607,7 +607,7 @@ test "History.push when the node restarts" {
         });
         history.push(&sampleAt(250 + case.elapsed_ms), .{ .response = &response });
 
-        const window_start = history.metricsWindowStart().?;
+        const window_start = history.findMetricsWindowStart().?;
         const baseline = &history.metrics_baseline;
         const timeout_baseline = baseline.get(.monad_state_consensus_events_local_timeout);
         if (case.is_restart) {
@@ -669,6 +669,6 @@ test "History.push when the response is missing" {
     }
     // The block change compares with the last good response, of any age.
     try std.testing.expectEqual(10_500_000, history.block_change_uptime_us);
-    const uptime_us = history.metricsWindowStart().?.get(.monad_total_uptime_us);
+    const uptime_us = history.findMetricsWindowStart().?.get(.monad_total_uptime_us);
     try std.testing.expectEqual(10_000_000, uptime_us);
 }
