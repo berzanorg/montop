@@ -41,13 +41,13 @@ pub const DeviceNumber = struct { major: u32, minor: u32 };
 /// A generic function, or one with no parameters, never matches.
 /// The function `init` is not compared.
 /// A name that is a function in neither IO is not compared.
-pub fn differentFunction(comptime A: type, comptime B: type) ?[:0]const u8 {
+pub fn findDifferentFunction(comptime A: type, comptime B: type) ?[:0]const u8 {
     // The second call finds the functions that only `B` has.
-    return differentFunctionOf(A, B) orelse differentFunctionOf(B, A);
+    return findDifferentFunctionOf(A, B) orelse findDifferentFunctionOf(B, A);
 }
 
 /// This returns the name of a public function of `A` with no match in `B`, or `null`.
-fn differentFunctionOf(comptime A: type, comptime B: type) ?[:0]const u8 {
+fn findDifferentFunctionOf(comptime A: type, comptime B: type) ?[:0]const u8 {
     inline for (comptime @typeInfo(A).@"struct".decl_names) |name| {
         // Each IO makes itself in its own way, so `init` differs.
         if (comptime std.mem.eql(u8, name, "init")) continue;
@@ -57,13 +57,13 @@ fn differentFunctionOf(comptime A: type, comptime B: type) ?[:0]const u8 {
         if (!@hasDecl(B, name)) return name;
         const b = @typeInfo(@TypeOf(@field(B, name)));
         if (b != .@"fn") return name;
-        if (!sameFunction(A, a.@"fn", B, b.@"fn")) return name;
+        if (!isSameFunction(A, a.@"fn", B, b.@"fn")) return name;
     }
     return null;
 }
 
 /// This says if a function of `A` matches a function of `B`.
-fn sameFunction(
+fn isSameFunction(
     comptime A: type,
     comptime a: std.builtin.Type.Fn,
     comptime B: type,
@@ -88,14 +88,14 @@ fn sameFunction(
 
 const testing = std.testing;
 
-/// This checks that `differentFunction` gives `name` for `A` and `B`, both ways.
+/// This checks that `findDifferentFunction` gives `name` for `A` and `B`, both ways.
 /// It fails the build at the `.?` when there is no difference.
 fn expectDifferent(comptime name: []const u8, comptime A: type, comptime B: type) !void {
-    try testing.expectEqualStrings(name, comptime differentFunction(A, B).?);
-    try testing.expectEqualStrings(name, comptime differentFunction(B, A).?);
+    try testing.expectEqualStrings(name, comptime findDifferentFunction(A, B).?);
+    try testing.expectEqualStrings(name, comptime findDifferentFunction(B, A).?);
 }
 
-test "differentFunction" {
+test "findDifferentFunction" {
     const Real = struct {
         pub const Kind = u8;
 
@@ -121,12 +121,12 @@ test "differentFunction" {
 
         fn helper(_: *@This()) void {}
     };
-    try testing.expectEqual(null, comptime differentFunction(Real, Real));
-    try testing.expectEqual(null, comptime differentFunction(Real, Same));
-    try testing.expectEqual(null, comptime differentFunction(Same, Real));
+    try testing.expectEqual(null, comptime findDifferentFunction(Real, Real));
+    try testing.expectEqual(null, comptime findDifferentFunction(Real, Same));
+    try testing.expectEqual(null, comptime findDifferentFunction(Same, Real));
 }
 
-test "differentFunction when a function differs" {
+test "findDifferentFunction when a function differs" {
     const Close = struct {
         pub fn close(_: *@This(), _: i32) void {}
     };
@@ -164,7 +164,7 @@ test "differentFunction when a function differs" {
     }
 }
 
-test "differentFunction when a function is variadic" {
+test "findDifferentFunction when a function is variadic" {
     // A variadic function needs the C calling convention, so both use it.
     const Fixed = struct {
         pub fn close(_: *@This(), _: i32) callconv(.c) void {}
@@ -172,11 +172,11 @@ test "differentFunction when a function is variadic" {
     const Variadic = struct {
         pub fn close(_: *@This(), _: i32, ...) callconv(.c) void {}
     };
-    try testing.expectEqual(null, comptime differentFunction(Fixed, Fixed));
+    try testing.expectEqual(null, comptime findDifferentFunction(Fixed, Fixed));
     try expectDifferent("close", Fixed, Variadic);
 }
 
-test "differentFunction when a function never matches" {
+test "findDifferentFunction when a function never matches" {
     // Each type differs even from itself.
     inline for (.{
         struct {

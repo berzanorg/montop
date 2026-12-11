@@ -16,11 +16,11 @@ const Address = @import("io.zig").Address;
 const Completion = @import("io.zig").Completion;
 const CpuidRegisters = @import("io.zig").CpuidRegisters;
 const DeviceNumber = @import("io.zig").DeviceNumber;
-const differentFunction = @import("io.zig").differentFunction;
+const findDifferentFunction = @import("io.zig").findDifferentFunction;
 const io_linux = @import("io_linux.zig");
 
 comptime {
-    if (differentFunction(io_linux.IO, IO)) |name| {
+    if (findDifferentFunction(io_linux.IO, IO)) |name| {
         @compileError("io_simulated.IO and io_linux.IO differ in " ++ name);
     }
 }
@@ -301,15 +301,15 @@ const Span = struct {
 /// It returns `null` when the span overlaps one of them.
 /// The spans are sorted by start address and never overlap.
 /// So only the two neighbors of that index can overlap the span.
-fn spanInsertIndex(spans: []const Span, span: Span) ?usize {
+fn findSpanInsertIndex(spans: []const Span, span: Span) ?usize {
     assert(span.start < span.end);
-    const index = std.sort.partitionPoint(Span, spans, span.start, spanStartsBelow);
+    const index = std.sort.partitionPoint(Span, spans, span.start, isSpanStartBelow);
     if (index > 0 and span.start < spans[index - 1].end) return null;
     if (index < spans.len and spans[index].start < span.end) return null;
     return index;
 }
 
-fn spanStartsBelow(start: usize, span: Span) bool {
+fn isSpanStartBelow(start: usize, span: Span) bool {
     return span.start < start;
 }
 
@@ -392,8 +392,8 @@ pub const IO = struct {
     pub fn queueRead(io: *IO, user_data: UserData, fd: i32, buffer: []u8) void {
         assert(buffer.len > 0);
         assert(buffer.len <= std.math.maxInt(u32));
-        // The `openFileIndex` call asserts that the number is open.
-        assert(io.open_files[io.openFileIndex(fd)].? != .socket);
+        // The `calculateOpenFileIndex` call asserts that the number is open.
+        assert(io.open_files[io.calculateOpenFileIndex(fd)].? != .socket);
         @memset(buffer, junk);
         io.queue(user_data, fd, .{ .read = buffer });
     }
@@ -403,8 +403,8 @@ pub const IO = struct {
     pub fn queueConnect(io: *IO, user_data: UserData, fd: i32, address: *const Address) void {
         assert(address.family == linux.AF.INET);
         assert(std.mem.bigToNative(u32, address.addr) >> 24 == 127);
-        // The `openFileIndex` call asserts that the number is open.
-        assert(io.open_files[io.openFileIndex(fd)].? == .socket);
+        // The `calculateOpenFileIndex` call asserts that the number is open.
+        assert(io.open_files[io.calculateOpenFileIndex(fd)].? == .socket);
         // A socket connects once.
         assert(io.socket.?.server == null);
         // The socket operation has one slot, so at most one socket request is pending.
@@ -420,8 +420,8 @@ pub const IO = struct {
     /// The fake does the same.
     /// A queued request, or a done one, stays as it is.
     pub fn cancelSync(io: *IO, fd: i32) void {
-        // The `openFileIndex` call asserts that the number is open.
-        assert(io.open_files[io.openFileIndex(fd)].? == .socket);
+        // The `calculateOpenFileIndex` call asserts that the number is open.
+        assert(io.open_files[io.calculateOpenFileIndex(fd)].? == .socket);
         const running_requests = io.requests[io.completed_count..][0..io.running_count];
         for (running_requests, 0..) |*running, index| switch (running.open_file) {
             .file, .inotify => {},
@@ -457,7 +457,7 @@ pub const IO = struct {
         };
         const span: Span = .fromRequest(&request);
         // Two pending requests never share a byte.
-        const index = spanInsertIndex(io.spans[0..pending_count], span).?;
+        const index = findSpanInsertIndex(io.spans[0..pending_count], span).?;
         @memmove(io.spans[index + 1 .. pending_count + 1], io.spans[index..pending_count]);
         io.spans[index] = span;
         io.requests[pending_count] = request;
@@ -472,14 +472,14 @@ pub const IO = struct {
     pub fn submit(io: *IO) void {
         const random = io.generator.random();
         var taken_count = io.queued_count;
-        if (taken_count > 0 and io.chance(io.options.submit_partial)) {
+        if (taken_count > 0 and io.drawFault(io.options.submit_partial)) {
             taken_count = random.uintLessThan(u32, taken_count);
         }
         // The first queued requests become the last running ones without a move.
         for (io.requests[io.completed_count + io.running_count ..][0..taken_count]) |*taken| {
             // A queued request of a number that is closed and not opened again is a bug.
-            // The `openFileIndex` call asserts that the number is open.
-            taken.open_file = io.open_files[io.openFileIndex(taken.fd)].?;
+            // The `calculateOpenFileIndex` call asserts that the number is open.
+            taken.open_file = io.open_files[io.calculateOpenFileIndex(taken.fd)].?;
             switch (taken.open_file) {
                 .file => taken.ready_ms = io.drawReadyMs(io.options.read_slow),
                 .inotify => taken.ready_ms = std.math.maxInt(u64),
@@ -510,7 +510,7 @@ pub const IO = struct {
         const completed_count_before = io.completed_count;
         io.submit();
         if (io.queued_count == 0 and io.completed_count == 0) io.wait(timeout_ms);
-        if (io.chance(io.options.completion_shuffle)) {
+        if (io.drawFault(io.options.completion_shuffle)) {
             const completed_new = io.requests[completed_count_before..io.completed_count];
             io.generator.random().shuffle(Request, completed_new);
         }
@@ -529,11 +529,11 @@ pub const IO = struct {
         }
         // The `complete` call left only requests that are not ready.
         assert(wake_ms > io.clock_ms);
-        if (io.chance(io.options.wait_early)) {
+        if (io.drawFault(io.options.wait_early)) {
             wake_ms = io.clock_ms + random.uintLessThan(u64, wake_ms - io.clock_ms);
         }
-        if (io.chance(io.options.wait_late)) wake_ms += 1;
-        if (io.chance(io.options.clock_jump)) {
+        if (io.drawFault(io.options.wait_late)) wake_ms += 1;
+        if (io.drawFault(io.options.clock_jump)) {
             wake_ms += random.intRangeAtMost(u64, constants.tick_ms, 10 * std.time.ms_per_s);
         }
         io.clock_ms = wake_ms;
@@ -616,7 +616,7 @@ pub const IO = struct {
         const spans = io.spans[0..pending_count];
         // Each pending span has its own start address.
         // So the start finds the span.
-        const index = std.sort.partitionPoint(Span, spans, span.start, spanStartsBelow);
+        const index = std.sort.partitionPoint(Span, spans, span.start, isSpanStartBelow);
         assert(index < spans.len);
         assert(std.meta.eql(spans[index], span));
         @memmove(spans[index .. spans.len - 1], spans[index + 1 ..]);
@@ -643,7 +643,7 @@ pub const IO = struct {
     pub fn openSocket(io: *IO) ?i32 {
         // The program keeps at most one socket open.
         assert(io.socket == null);
-        if (io.chance(io.options.socket_fail)) return null;
+        if (io.drawFault(io.options.socket_fail)) return null;
         const fd = io.insertOpenFile(.socket);
         io.socket = .{ .server = null };
         return fd;
@@ -652,7 +652,7 @@ pub const IO = struct {
     /// This closes a file or the socket, so its number is free again.
     /// Closing an inotify instance drops its events.
     pub fn close(io: *IO, fd: i32) void {
-        const index = io.openFileIndex(fd);
+        const index = io.calculateOpenFileIndex(fd);
         const taken = io.requests[0 .. io.completed_count + io.running_count];
         const queued = io.requests[taken.len..][0..io.queued_count];
         switch (io.open_files[index].?) {
@@ -682,8 +682,8 @@ pub const IO = struct {
     /// A result equal to the buffer length means the file may be longer.
     pub fn read(io: *IO, fd: i32, buffer: []u8) ?usize {
         assert(buffer.len > 0);
-        // The `openFileIndex` call asserts that the number is open.
-        const open_file = io.open_files[io.openFileIndex(fd)].?;
+        // The `calculateOpenFileIndex` call asserts that the number is open.
+        const open_file = io.open_files[io.calculateOpenFileIndex(fd)].?;
         // The program reads inotify events only through the ring.
         // It never reads the socket.
         assert(open_file == .file);
@@ -702,7 +702,7 @@ pub const IO = struct {
         if (io.options.inotify_open_fail) return null;
         const fd = io.open(path) orelse return null;
         // The descriptor was just opened.
-        const open_file = &io.open_files[io.openFileIndex(fd)].?;
+        const open_file = &io.open_files[io.calculateOpenFileIndex(fd)].?;
         io.inotify = .{
             .row = open_file.file.row,
             .events = undefined,
@@ -740,7 +740,7 @@ pub const IO = struct {
     }
 
     /// This returns the fake clock in ms.
-    pub fn clockMs(io: *IO) u64 {
+    pub fn readClockMs(io: *IO) u64 {
         return io.clock_ms;
     }
 
@@ -766,7 +766,7 @@ pub const IO = struct {
 
     /// This returns the index of a file number in `open_files`.
     /// It asserts that the file is open, so `open_files[index].?` holds.
-    fn openFileIndex(io: *const IO, fd: i32) usize {
+    fn calculateOpenFileIndex(io: *const IO, fd: i32) usize {
         assert(fd >= fd_min);
         assert(fd < fd_min + open_file_count_max);
         const index: usize = @intCast(fd - fd_min);
@@ -801,12 +801,12 @@ pub const IO = struct {
     /// This returns the time a request that the kernel takes now is done.
     /// It is now, or 1 ms to 2 ticks later when `slow` draws.
     fn drawReadyMs(io: *IO, slow: Chance) u64 {
-        if (!io.chance(slow)) return io.clock_ms;
+        if (!io.drawFault(slow)) return io.clock_ms;
         return io.clock_ms + io.generator.random().intRangeAtMost(u64, 1, 2 * constants.tick_ms);
     }
 
     /// This draws whether a fault happens.
-    fn chance(io: *IO, fault: Chance) bool {
+    fn drawFault(io: *IO, fault: Chance) bool {
         assert(fault.denominator > 0);
         assert(fault.numerator <= fault.denominator);
         return io.generator.random().uintLessThan(u32, fault.denominator) < fault.numerator;
@@ -834,7 +834,7 @@ fn testClose(io: *IO, fd: i32) void {
     io.deinit();
 }
 
-/// This is the reference check for `spanInsertIndex`.
+/// This is the reference check for `findSpanInsertIndex`.
 /// It stops at the first overlap.
 fn testSpansOverlap(spans: []const Span, span: Span) bool {
     for (spans) |other| {
@@ -876,7 +876,7 @@ fn testCancel(io: *IO, fd: i32) !void {
     try testing.expectEqual(completion, io.take().?);
 }
 
-test "spanInsertIndex" {
+test "findSpanInsertIndex" {
     const spans = [_]Span{ .{ .start = 10, .end = 20 }, .{ .start = 30, .end = 40 } };
     const cases = [_]struct { span: Span, index: ?usize }{
         .{ .span = .{ .start = 0, .end = 10 }, .index = 0 },
@@ -890,14 +890,14 @@ test "spanInsertIndex" {
         .{ .span = .{ .start = 12, .end = 15 }, .index = null },
         .{ .span = .{ .start = 5, .end = 45 }, .index = null },
     };
-    for (cases) |case| try testing.expectEqual(case.index, spanInsertIndex(&spans, case.span));
+    for (cases) |case| try testing.expectEqual(case.index, findSpanInsertIndex(&spans, case.span));
 }
 
-test "spanInsertIndex when there are no spans" {
-    try testing.expectEqual(0, spanInsertIndex(&.{}, .{ .start = 10, .end = 20 }));
+test "findSpanInsertIndex when there are no spans" {
+    try testing.expectEqual(0, findSpanInsertIndex(&.{}, .{ .start = 10, .end = 20 }));
 }
 
-test "spanInsertIndex when the spans are random" {
+test "findSpanInsertIndex when the spans are random" {
     var generator: std.Random.DefaultPrng = .init(1);
     const random = generator.random();
     var spans: [64]Span = undefined;
@@ -908,7 +908,7 @@ test "spanInsertIndex when the spans are random" {
         assert(span_count < spans.len);
         const start = random.uintLessThan(usize, 2048);
         const span: Span = .{ .start = start, .end = start + random.intRangeAtMost(usize, 1, 32) };
-        const index = spanInsertIndex(spans[0..span_count], span);
+        const index = findSpanInsertIndex(spans[0..span_count], span);
         try testing.expectEqual(testSpansOverlap(spans[0..span_count], span), index == null);
         if (index) |insert_index| {
             @memmove(spans[insert_index + 1 .. span_count + 1], spans[insert_index..span_count]);
@@ -978,7 +978,7 @@ test "IO.init when two runs share the seed" {
         second.queueRead(user_data, second_fd, second_buffer);
         first.submitAndWait(constants.tick_ms);
         second.submitAndWait(constants.tick_ms);
-        try testing.expectEqual(first.clockMs(), second.clockMs());
+        try testing.expectEqual(first.readClockMs(), second.readClockMs());
         while (first.take()) |completion| {
             try testing.expectEqual(completion, second.take());
             completion_count += 1;
@@ -1062,13 +1062,13 @@ test "IO.queueConnect" {
         const fd = io.openSocket().?;
         defer io.close(fd);
 
-        const start_ms = io.clockMs();
+        const start_ms = io.readClockMs();
         io.queueConnect(test_user_data, fd, &test_address);
         io.submit();
         // The connect is done at the submit.
         const completion: Completion = .{ .user_data = test_user_data, .result = case.result };
         try testing.expectEqual(completion, io.take().?);
-        try testing.expectEqual(start_ms, io.clockMs());
+        try testing.expectEqual(start_ms, io.readClockMs());
     }
 }
 
@@ -1079,10 +1079,10 @@ test "IO.queueConnect when the server hangs" {
     const fd = io.openSocket().?;
     defer io.close(fd);
 
-    const start_ms = io.clockMs();
+    const start_ms = io.readClockMs();
     io.queueConnect(test_user_data, fd, &test_address);
     io.submitAndWait(constants.tick_ms);
-    try testing.expectEqual(start_ms + constants.tick_ms, io.clockMs());
+    try testing.expectEqual(start_ms + constants.tick_ms, io.readClockMs());
     try testing.expectEqual(null, io.take());
     // The server the kernel took stays, so a change does not end the wait.
     io.server = .{ .connect = .accept };
@@ -1097,7 +1097,7 @@ test "IO.queueConnect when the connect is slow" {
     const fd = io.openSocket().?;
     defer io.close(fd);
 
-    const start_ms = io.clockMs();
+    const start_ms = io.readClockMs();
     io.queueConnect(test_user_data, fd, &test_address);
     io.submit();
     try testing.expectEqual(null, io.take());
@@ -1108,7 +1108,7 @@ test "IO.queueConnect when the connect is slow" {
     io.submitAndWait(constants.tick_ms);
     io.submitAndWait(constants.tick_ms);
     try testing.expectEqual(0, io.take().?.result);
-    try testing.expectEqual(ready_ms, io.clockMs());
+    try testing.expectEqual(ready_ms, io.readClockMs());
 }
 
 test "IO.queueConnect when the server changes" {
@@ -1259,7 +1259,7 @@ test "IO.submit when a read is slow" {
     var io, const fd = testOpen(&test_files, .{ .seed = 1, .read_slow = .always });
     defer testClose(&io, fd);
 
-    const start_ms = io.clockMs();
+    const start_ms = io.readClockMs();
     var buffer: [1]u8 = undefined;
     io.queueRead(.{ .operation = .file_read }, fd, &buffer);
     io.submit();
@@ -1271,20 +1271,20 @@ test "IO.submit when a read is slow" {
     io.submitAndWait(constants.tick_ms);
     io.submitAndWait(constants.tick_ms);
     try testing.expectEqual(1, io.take().?.result);
-    try testing.expectEqual(ready_ms, io.clockMs());
+    try testing.expectEqual(ready_ms, io.readClockMs());
 }
 
 test "IO.submitAndWait" {
     var io, const fd = testOpen(&test_files, .{ .seed = 1, .read_slow = .always });
     defer testClose(&io, fd);
 
-    const start_ms = io.clockMs();
+    const start_ms = io.readClockMs();
     var buffer: [1]u8 = undefined;
     io.queueRead(.{ .operation = .file_read }, fd, &buffer);
     io.submit();
     io.requests[0].ready_ms = start_ms + 10;
     io.submitAndWait(constants.tick_ms);
-    try testing.expectEqual(start_ms + 10, io.clockMs());
+    try testing.expectEqual(start_ms + 10, io.readClockMs());
     try testing.expectEqual(1, io.take().?.result);
 }
 
@@ -1292,13 +1292,13 @@ test "IO.submitAndWait when a read is ready at the timeout" {
     var io, const fd = testOpen(&test_files, .{ .seed = 1, .read_slow = .always });
     defer testClose(&io, fd);
 
-    const start_ms = io.clockMs();
+    const start_ms = io.readClockMs();
     var buffer: [1]u8 = undefined;
     io.queueRead(.{ .operation = .file_read }, fd, &buffer);
     io.submit();
     io.requests[0].ready_ms = start_ms + 20;
     io.submitAndWait(20);
-    try testing.expectEqual(start_ms + 20, io.clockMs());
+    try testing.expectEqual(start_ms + 20, io.readClockMs());
     try testing.expectEqual(1, io.take().?.result);
 }
 
@@ -1306,17 +1306,17 @@ test "IO.submitAndWait when a read is ready 1 ms after the timeout" {
     var io, const fd = testOpen(&test_files, .{ .seed = 1, .read_slow = .always });
     defer testClose(&io, fd);
 
-    const start_ms = io.clockMs();
+    const start_ms = io.readClockMs();
     var buffer: [1]u8 = undefined;
     io.queueRead(.{ .operation = .file_read }, fd, &buffer);
     io.submit();
     io.requests[0].ready_ms = start_ms + 21;
     io.submitAndWait(20);
-    try testing.expectEqual(start_ms + 20, io.clockMs());
+    try testing.expectEqual(start_ms + 20, io.readClockMs());
     try testing.expectEqual(null, io.take());
     // The next wait finishes it.
     io.submitAndWait(20);
-    try testing.expectEqual(start_ms + 21, io.clockMs());
+    try testing.expectEqual(start_ms + 21, io.readClockMs());
     try testing.expectEqual(1, io.take().?.result);
 }
 
@@ -1324,11 +1324,11 @@ test "IO.submitAndWait when a completion is ready" {
     var io, const fd = testOpen(&test_files, .{ .seed = 1 });
     defer testClose(&io, fd);
 
-    const start_ms = io.clockMs();
+    const start_ms = io.readClockMs();
     var buffer: [1]u8 = undefined;
     io.queueRead(.{ .operation = .file_read }, fd, &buffer);
     io.submitAndWait(constants.tick_ms);
-    try testing.expectEqual(start_ms, io.clockMs());
+    try testing.expectEqual(start_ms, io.readClockMs());
     try testing.expectEqual(1, io.take().?.result);
 }
 
@@ -1337,9 +1337,9 @@ test "IO.submitAndWait when nothing completes" {
     defer io.deinit();
     // These are the shortest and the longest wait allowed.
     for ([_]u64{ 1, constants.tick_ms }) |timeout_ms| {
-        const start_ms = io.clockMs();
+        const start_ms = io.readClockMs();
         io.submitAndWait(timeout_ms);
-        try testing.expectEqual(start_ms + timeout_ms, io.clockMs());
+        try testing.expectEqual(start_ms + timeout_ms, io.readClockMs());
     }
     try testing.expectEqual(null, io.take());
 }
@@ -1350,16 +1350,16 @@ test "IO.submitAndWait when the kernel takes only some" {
 
     // With one read queued, the kernel takes none.
     // The wait then returns at once.
-    const start_ms = io.clockMs();
+    const start_ms = io.readClockMs();
     var buffer: [1]u8 = undefined;
     io.queueRead(.{ .operation = .file_read }, fd, &buffer);
     io.submitAndWait(constants.tick_ms);
     try testing.expectEqual(1, io.queued_count);
     try testing.expectEqual(0, io.completed_count);
-    try testing.expectEqual(start_ms, io.clockMs());
+    try testing.expectEqual(start_ms, io.readClockMs());
     io.options.submit_partial = .never;
     io.submitAndWait(constants.tick_ms);
-    try testing.expectEqual(start_ms, io.clockMs());
+    try testing.expectEqual(start_ms, io.readClockMs());
     try testing.expectEqual(1, io.take().?.result);
 }
 
@@ -1377,10 +1377,10 @@ test "IO.submitAndWait when a fault changes the wait" {
     for (cases) |case| {
         var io = IO.init(&.{}, case.options);
         defer io.deinit();
-        const start_ms = io.clockMs();
+        const start_ms = io.readClockMs();
         io.submitAndWait(10);
-        try testing.expect(io.clockMs() - start_ms >= case.wait_ms_min);
-        try testing.expect(io.clockMs() - start_ms <= case.wait_ms_max);
+        try testing.expect(io.readClockMs() - start_ms >= case.wait_ms_min);
+        try testing.expect(io.readClockMs() - start_ms <= case.wait_ms_max);
     }
 }
 
@@ -1390,13 +1390,13 @@ test "IO.submitAndWait when the wait ends early" {
     defer testClose(&io, fd);
 
     // The wait ends before the read is ready, so the read is not done.
-    const start_ms = io.clockMs();
+    const start_ms = io.readClockMs();
     var buffer: [1]u8 = undefined;
     io.queueRead(.{ .operation = .file_read }, fd, &buffer);
     io.submit();
     io.requests[0].ready_ms = start_ms + 10;
     io.submitAndWait(constants.tick_ms);
-    try testing.expect(io.clockMs() < start_ms + 10);
+    try testing.expect(io.readClockMs() < start_ms + 10);
     try testing.expectEqual(null, io.take());
 }
 
@@ -1726,9 +1726,9 @@ test "IO.openInotify" {
 
     var buffer: [64]u8 = undefined;
     io.queueRead(.{ .operation = .inotify_read }, fd, &buffer);
-    const start_ms = io.clockMs();
+    const start_ms = io.readClockMs();
     io.submitAndWait(constants.tick_ms);
-    try testing.expectEqual(start_ms + constants.tick_ms, io.clockMs());
+    try testing.expectEqual(start_ms + constants.tick_ms, io.readClockMs());
     try testing.expectEqual(null, io.take());
     files[4].contents = "";
     io.submit();
@@ -1745,7 +1745,7 @@ test "IO.openInotify" {
     try testing.expect(io.taken_copied != null);
     files[2].contents = "";
     io.submitAndWait(constants.tick_ms);
-    try testing.expectEqual(start_ms + constants.tick_ms, io.clockMs());
+    try testing.expectEqual(start_ms + constants.tick_ms, io.readClockMs());
     try testExpectEvents(comptime testCreated("a.service"), io.take().?, &buffer);
     try testing.expectEqual(null, io.taken_copied);
     io.close(loadavg_fd);
@@ -1899,16 +1899,16 @@ test "IO.readCpuid" {
     try testing.expectEqual(zeros, io.readCpuid(leaves.len));
 }
 
-test "IO.clockMs" {
+test "IO.readClockMs" {
     var io, const fd = testOpen(&test_files, .{ .seed = 1 });
     defer testClose(&io, fd);
 
     // Only a wait moves the clock.
-    const start_ms = io.clockMs();
+    const start_ms = io.readClockMs();
     var buffer: [1]u8 = undefined;
     try testing.expectEqual(1, io.read(fd, &buffer));
     io.queueRead(.{ .operation = .file_read }, fd, &buffer);
     io.submit();
-    try testing.expectEqual(start_ms, io.clockMs());
+    try testing.expectEqual(start_ms, io.readClockMs());
     try testing.expectEqual(1, io.take().?.result);
 }

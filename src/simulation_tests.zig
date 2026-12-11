@@ -323,7 +323,7 @@ test "Sampler.sample" {
     defer sampler.deinit(&io);
 
     const first = tick(&io, &sampler);
-    try testing.expectEqual(io.clockMs(), first.time_ms);
+    try testing.expectEqual(io.readClockMs(), first.time_ms);
     try testing.expectEqual(proc_stat, first.proc_stat);
     try testing.expectEqual(453, first.thread_count);
     try testing.expectEqual(45125, first.cpu_temperature_millicelsius);
@@ -380,7 +380,7 @@ test "Sampler.sample when no read comes between two samples" {
 
     // A read gives its bytes to one sample only.
     try testing.expectEqual(proc_stat, tick(&io, &sampler).proc_stat);
-    try testing.expectEqual(null, sampler.sample(io.clockMs()).proc_stat);
+    try testing.expectEqual(null, sampler.sample(io.readClockMs()).proc_stat);
 }
 
 test "Sampler.sample when the tick wraps" {
@@ -1612,7 +1612,7 @@ test "Sampler.sample when unit reads are late" {
     try testing.expectEqual(unit_reading_late, fixture.sample().services.get(.monad_bft));
     // Sample the late completions before queueing fresh reads.
     finish(&fixture.io, &fixture.sampler);
-    const late = fixture.sampler.sample(fixture.io.clockMs());
+    const late = fixture.sampler.sample(fixture.io.readClockMs());
     try testing.expectEqual(unit_reading_late, late.services.get(.monad_bft));
     try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
 }

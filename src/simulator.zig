@@ -548,7 +548,7 @@ pub fn tick(io: *IO, sampler: *Sampler) Sample {
     sampler.queue(io);
     io.submit();
     drain(io, sampler);
-    return sampler.sample(io.clockMs());
+    return sampler.sample(io.readClockMs());
 }
 
 /// This takes every ready completion.

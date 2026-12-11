@@ -380,7 +380,7 @@ pub const IO = struct {
 
     /// This returns the time on `CLOCK_MONOTONIC` in whole ms, rounded down.
     /// Rounding down means a wait to a deadline never ends early.
-    pub fn clockMs(io: *IO) u64 {
+    pub fn readClockMs(io: *IO) u64 {
         _ = io;
         var time: linux.timespec = undefined;
         // Linux always has `CLOCK_MONOTONIC` (`kernel/time/posix-timers.c`).
@@ -692,17 +692,17 @@ test "IO.submitAndWait" {
         try testing.expectEqual(null, io.take());
         try expectNoWorker(&io);
 
-        const start_ms = io.clockMs();
+        const start_ms = io.readClockMs();
         const settime_result = linux.timerfd_settime(timer, .{}, &expiry, null);
         try testing.expectEqual(.SUCCESS, linux.errno(settime_result));
         // A try counts only if the wait starts within 1 ms of arming.
         // The timer is then at least 18 ms away.
         // An 18 ms stall between this clock read and the kernel's queue check would still spoil it.
         // User space cannot read the clock inside the syscall.
-        const before_wait_ms = io.clockMs();
+        const before_wait_ms = io.readClockMs();
         // This is the longest wait allowed.
         io.submitAndWait(constants.tick_ms);
-        const wait_ms = io.clockMs() - start_ms;
+        const wait_ms = io.readClockMs() - start_ms;
         try expectNoWorker(&io);
 
         const completion = io.take().?;
@@ -727,10 +727,10 @@ test "IO.submitAndWait when nothing completes" {
     var buffer: [8]u8 = undefined;
     io.queueRead(.{ .operation = .file_read }, fds[0], &buffer);
     try testing.expectEqual(1, io.queued_count);
-    const start_ms = io.clockMs();
+    const start_ms = io.readClockMs();
     // This is the shortest wait allowed. The wait itself submits the read.
     io.submitAndWait(1);
-    try testing.expect(io.clockMs() - start_ms >= 1);
+    try testing.expect(io.readClockMs() - start_ms >= 1);
     try expectNoWorker(&io);
     try testing.expectEqual(null, io.take());
     try testing.expectEqual(0, io.queued_count);
@@ -975,11 +975,11 @@ test "IO.readCpuid" {
     }
 }
 
-test "IO.clockMs" {
+test "IO.readClockMs" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var io = try testInit();
     defer io.deinit();
-    const first_ms = io.clockMs();
+    const first_ms = io.readClockMs();
     try testing.expect(first_ms > 0);
-    try testing.expect(io.clockMs() >= first_ms);
+    try testing.expect(io.readClockMs() >= first_ms);
 }
