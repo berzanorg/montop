@@ -74,8 +74,8 @@ pub const Node = struct {
         const now = &response.metrics;
         // A response from `metrics.parse` always has an uptime.
         const uptime_us = now.get(.monad_total_uptime_us).?;
-        const role = roleFromMetrics(now);
-        const status = statusFromMetrics(now);
+        const role = chooseRole(now);
+        const status = chooseStatus(now);
         const window: Window = .{ .start = options.window_start, .end = now };
         const session: Window = .{ .start = options.baseline, .end = now };
         var node: Node = .{
@@ -85,70 +85,75 @@ pub const Node = struct {
             .version = response.service_version,
             .uptime_us = uptime_us,
             .block_number = now.get(.monad_execution_ledger_block_num),
-            .block_age_ms = blockAgeMs(.{
+            .block_age_ms = calculateBlockAgeMs(.{
                 .uptime_us = uptime_us,
                 .block_change_uptime_us = options.block_change_uptime_us,
             }),
-            .block_time_ms = blockTimeMs(window),
-            .transactions_per_second = transactionsPerSecond(window),
-            .statesync_block_count_remaining = statesyncBlockCountRemaining(now, status),
+            .block_time_ms = calculateBlockTimeMs(window),
+            .transactions_per_second = calculateTransactionsPerSecond(window),
+            .statesync_block_count_remaining = calculateStatesyncBlockCountRemaining(now, status),
             .execution_lagging_count = now.get(.monad_state_consensus_events_rx_execution_lagging),
-            .execution_lagging_count_increase = session.growth(
+            .execution_lagging_count_increase = session.calculateGrowth(
                 .monad_state_consensus_events_rx_execution_lagging,
             ),
             .bad_state_root_count = now.get(.monad_state_consensus_events_rx_bad_state_root),
-            .bad_state_root_count_increase = session.growth(
+            .bad_state_root_count_increase = session.calculateGrowth(
                 .monad_state_consensus_events_rx_bad_state_root,
             ),
-            .round_percent_vote = roundPercent(now, .monad_state_consensus_events_created_vote),
-            .round_percent_timeout = roundPercent(
+            .round_percent_vote = calculateRoundPercent(
+                now,
+                .monad_state_consensus_events_created_vote,
+            ),
+            .round_percent_timeout = calculateRoundPercent(
                 now,
                 .monad_state_consensus_events_enter_new_round_tc,
             ),
-            .round_percent_leader = roundPercent(
+            .round_percent_leader = calculateRoundPercent(
                 now,
                 .monad_state_consensus_events_creating_proposal,
             ),
             .round_timeout_count = now.get(.monad_state_consensus_events_enter_new_round_tc),
-            .round_timeout_count_increase = session.growth(
+            .round_timeout_count_increase = session.calculateGrowth(
                 .monad_state_consensus_events_enter_new_round_tc,
             ),
             .local_timeout_count = now.get(.monad_state_consensus_events_local_timeout),
-            .local_timeout_count_increase = session.growth(
+            .local_timeout_count_increase = session.calculateGrowth(
                 .monad_state_consensus_events_local_timeout,
             ),
-            .vote_delay_ms_p50 = voteDelayMs(
+            .vote_delay_ms_p50 = getVoteDelayMs(
                 now.get(.monad_state_vote_delay_ready_after_timer_start_p50_ms),
             ),
-            .vote_delay_ms_p90 = voteDelayMs(
+            .vote_delay_ms_p90 = getVoteDelayMs(
                 now.get(.monad_state_vote_delay_ready_after_timer_start_p90_ms),
             ),
-            .vote_delay_ms_p99 = voteDelayMs(
+            .vote_delay_ms_p99 = getVoteDelayMs(
                 now.get(.monad_state_vote_delay_ready_after_timer_start_p99_ms),
             ),
             // Basis points are already hundredths of a percent.
             .stake_percent = narrow(u16, now.get(.monad_state_node_state_self_stake_bps)),
             .txpool_transaction_count = now.get(.monad_bft_txpool_pool_tracked_txs),
             .txpool_drop_count_pool_full = now.get(.monad_bft_txpool_pool_drop_pool_full),
-            .txpool_drop_count_pool_full_increase = session.growth(
+            .txpool_drop_count_pool_full_increase = session.calculateGrowth(
                 .monad_bft_txpool_pool_drop_pool_full,
             ),
-            .peer_count = count(now, .monad_peer_disc_num_peers),
-            .validator_count_upstream = count(now, .monad_peer_disc_num_upstream_validators),
-            .full_node_count_downstream = count(now, .monad_peer_disc_num_downstream_fullnodes),
-            .raptorcast_group_count = count(
+            .peer_count = getCount(now, .monad_peer_disc_num_peers),
+            .validator_count_upstream = getCount(now, .monad_peer_disc_num_upstream_validators),
+            .full_node_count_downstream = getCount(now, .monad_peer_disc_num_downstream_fullnodes),
+            .raptorcast_group_count = getCount(
                 now,
                 .monad_bft_raptorcast_secondary_client_num_current_groups,
             ),
-            .broadcast_latency_ms_p99 = broadcastLatencyMs(now, role),
+            .broadcast_latency_ms_p99 = getBroadcastLatencyMs(now, role),
             .udp_error_count_receive = now.get(.monad_dataplane_udp_total_receive_errors),
-            .udp_error_count_receive_increase = session.growth(
+            .udp_error_count_receive_increase = session.calculateGrowth(
                 .monad_dataplane_udp_total_receive_errors,
             ),
             .udp_error_count_send = now.get(.monad_dataplane_udp_total_send_errors),
-            .udp_error_count_send_increase = session.growth(.monad_dataplane_udp_total_send_errors),
+            .udp_error_count_send_increase = session.calculateGrowth(
+                .monad_dataplane_udp_total_send_errors,
+            ),
             .udp_drop_count_egress = now.get(.monad_dataplane_udp_total_egress_messages_dropped),
-            .udp_drop_count_egress_increase = session.growth(
+            .udp_drop_count_egress_increase = session.calculateGrowth(
                 .monad_dataplane_udp_total_egress_messages_dropped,
             ),
         };
@@ -174,7 +179,7 @@ pub const Node = struct {
 };
 
 /// This returns `null` unless the syncing metric is 0 or 1.
-fn syncingFromMetrics(now: *const Metrics) ?bool {
+fn getSyncing(now: *const Metrics) ?bool {
     const syncing = now.get(.monad_statesync_syncing) orelse return null;
     return switch (syncing) {
         0 => false,
@@ -183,17 +188,17 @@ fn syncingFromMetrics(now: *const Metrics) ?bool {
     };
 }
 
-fn roleFromMetrics(now: *const Metrics) @FieldType(Node, "role") {
+fn chooseRole(now: *const Metrics) @FieldType(Node, "role") {
     // A validator reads as a full node until a new round sets its stake (`monad-state/src/lib.rs`).
     const stake_bps = now.get(.monad_state_node_state_self_stake_bps) orelse return null;
     if (stake_bps > 0) return .validator;
     // The stake reads 0 while syncing (`monad-state/src/lib.rs`).
-    const syncing = syncingFromMetrics(now) orelse return null;
+    const syncing = getSyncing(now) orelse return null;
     return if (syncing) null else .full_node;
 }
 
-fn statusFromMetrics(now: *const Metrics) @FieldType(Node, "status") {
-    const syncing = syncingFromMetrics(now) orelse return null;
+fn chooseStatus(now: *const Metrics) @FieldType(Node, "status") {
+    const syncing = getSyncing(now) orelse return null;
     if (syncing) {
         // Syncing is 1 from the start, before any target (`monad-statesync-executor/src/lib.rs`).
         const target = now.get(.monad_statesync_last_target) orelse return null;
@@ -203,7 +208,10 @@ fn statusFromMetrics(now: *const Metrics) @FieldType(Node, "status") {
     return if (block_number > 0) .live else .starting;
 }
 
-fn statesyncBlockCountRemaining(now: *const Metrics, status: @FieldType(Node, "status")) ?u64 {
+fn calculateStatesyncBlockCountRemaining(
+    now: *const Metrics,
+    status: @FieldType(Node, "status"),
+) ?u64 {
     if (status != .statesync) return null;
     const target = now.get(.monad_statesync_last_target) orelse return null;
     const progress = now.get(.monad_statesync_progress_estimate) orelse return null;
@@ -216,7 +224,7 @@ const Window = struct {
     end: *const Metrics,
 
     /// This returns `null` when either end is unknown or the metric went down.
-    fn growth(window: Window, metric: Metric) ?u64 {
+    fn calculateGrowth(window: Window, metric: Metric) ?u64 {
         const window_start = window.start orelse return null;
         const start = window_start.get(metric) orelse return null;
         const end = window.end.get(metric) orelse return null;
@@ -224,33 +232,34 @@ const Window = struct {
     }
 };
 
-fn blockTimeMs(window: Window) ?u64 {
-    const elapsed_us = window.growth(.monad_total_uptime_us) orelse return null;
-    const commit_count = window.growth(.monad_execution_ledger_num_commits) orelse return null;
+fn calculateBlockTimeMs(window: Window) ?u64 {
+    const elapsed_us = window.calculateGrowth(.monad_total_uptime_us) orelse return null;
+    const commit_count =
+        window.calculateGrowth(.monad_execution_ledger_num_commits) orelse return null;
     if (elapsed_us == 0 or commit_count == 0) return null;
     const unit_us = comptime std.time.us_per_ms / std.math.pow(u64, 10, block_time_ms_scale);
     comptime assert(unit_us > 0);
     return elapsed_us / unit_us / commit_count;
 }
 
-fn transactionsPerSecond(window: Window) ?u64 {
+fn calculateTransactionsPerSecond(window: Window) ?u64 {
     const window_start = window.start orelse return null;
     return stdx.perSecond(.{
         .earlier = window_start.get(.monad_execution_ledger_num_tx_commits) orelse return null,
         .later = window.end.get(.monad_execution_ledger_num_tx_commits) orelse return null,
-        .elapsed_us = window.growth(.monad_total_uptime_us) orelse return null,
+        .elapsed_us = window.calculateGrowth(.monad_total_uptime_us) orelse return null,
         .scale = transactions_per_second_scale,
     });
 }
 
-fn blockAgeMs(options: struct { uptime_us: u64, block_change_uptime_us: ?u64 }) ?u64 {
+fn calculateBlockAgeMs(options: struct { uptime_us: u64, block_change_uptime_us: ?u64 }) ?u64 {
     const block_change_uptime_us = options.block_change_uptime_us orelse return null;
     if (block_change_uptime_us > options.uptime_us) return null;
     return (options.uptime_us - block_change_uptime_us) / std.time.us_per_ms;
 }
 
 /// This returns the metric's share of all rounds since the node started.
-fn roundPercent(now: *const Metrics, metric: Metric) ?u64 {
+fn calculateRoundPercent(now: *const Metrics, metric: Metric) ?u64 {
     const part = now.get(metric) orelse return null;
     const qc_count = now.get(.monad_state_consensus_events_enter_new_round_qc) orelse return null;
     const tc_count = now.get(.monad_state_consensus_events_enter_new_round_tc) orelse return null;
@@ -260,12 +269,12 @@ fn roundPercent(now: *const Metrics, metric: Metric) ?u64 {
     return std.math.cast(u64, @as(u128, part) * hundred_percent / whole);
 }
 
-fn voteDelayMs(delay_ms: ?u64) ?u64 {
+fn getVoteDelayMs(delay_ms: ?u64) ?u64 {
     // Monad reports 0 until it has samples (`monad-consensus-state/src/vote_delay_metrics.rs`).
     return if (delay_ms == 0) null else delay_ms;
 }
 
-fn broadcastLatencyMs(now: *const Metrics, role: @FieldType(Node, "role")) ?u64 {
+fn getBroadcastLatencyMs(now: *const Metrics, role: @FieldType(Node, "role")) ?u64 {
     const count_metric: Metric, const p99_metric: Metric = switch (role orelse return null) {
         .validator => .{
             .monad_bft_raptorcast_udp_primary_broadcast_latency_count,
@@ -283,7 +292,7 @@ fn broadcastLatencyMs(now: *const Metrics, role: @FieldType(Node, "role")) ?u64 
 }
 
 /// This returns `null` when a count does not fit the `u32` that `docs/style.md` asks for.
-fn count(now: *const Metrics, metric: Metric) ?u32 {
+fn getCount(now: *const Metrics, metric: Metric) ?u32 {
     return narrow(u32, now.get(metric));
 }
 
