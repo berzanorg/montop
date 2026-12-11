@@ -140,9 +140,9 @@ pub fn parseModel(brand: []const u8, model_buffer: *[brand_size_max]u8) ?[]const
     }
 
     var model_size: usize = 0;
-    var words = std.mem.tokenizeScalar(u8, text[vendorEnd(text)..], ' ');
+    var words = std.mem.tokenizeScalar(u8, text[findVendorEnd(text)..], ' ');
     while (words.next()) |word_marked| {
-        const word = withoutMark(word_marked);
+        const word = cutMark(word_marked);
         // This skips the word `CPU`, like in `Xeon(R) CPU E5-2680 v4`.
         if (word.len == 0 or std.mem.eql(u8, word, "CPU")) continue;
         if (isModelEnd(word)) break;
@@ -160,17 +160,17 @@ pub fn parseModel(brand: []const u8, model_buffer: *[brand_size_max]u8) ?[]const
 }
 
 /// This returns where the vendor word ends, like after `13th Gen Intel(R)`, or 0 without one.
-fn vendorEnd(text: []const u8) usize {
+fn findVendorEnd(text: []const u8) usize {
     var words = std.mem.tokenizeScalar(u8, text, ' ');
     while (words.next()) |word| {
-        const name = withoutMark(word);
+        const name = cutMark(word);
         if (std.mem.eql(u8, name, "AMD") or std.mem.eql(u8, name, "Intel")) return words.index;
     }
     return 0;
 }
 
 /// This drops a final `(R)` or `(TM)`, like in `Core(TM)`.
-fn withoutMark(word: []const u8) []const u8 {
+fn cutMark(word: []const u8) []const u8 {
     return std.mem.cutSuffix(u8, word, "(R)") orelse
         std.mem.cutSuffix(u8, word, "(TM)") orelse
         word;
@@ -280,16 +280,16 @@ pub const Cpu = struct {
         return .{
             .model = options.model,
             .count = options.count,
-            .busy_count = busyCount(samples, options.count),
-            .frequency_ghz = frequencyGhz(samples),
-            .temperature_celsius = temperatureCelsius(options.temperature_millicelsius),
+            .busy_count = calculateBusyCount(samples, options.count),
+            .frequency_ghz = calculateFrequencyGhz(samples),
+            .temperature_celsius = calculateTemperatureCelsius(options.temperature_millicelsius),
             .thread_count = options.thread_count,
         };
     }
 };
 
 /// This is the busy share of the CPU time in the window, times the CPU count.
-fn busyCount(samples: []const ?CpuSample, cpu_count: ?u32) ?u32 {
+fn calculateBusyCount(samples: []const ?CpuSample, cpu_count: ?u32) ?u32 {
     assert(samples.len <= constants.sample_count_max);
     const count = cpu_count orelse return null;
     assert(count <= cpu_count_max);
@@ -313,7 +313,7 @@ fn busyCount(samples: []const ?CpuSample, cpu_count: ?u32) ?u32 {
 
 /// This is the average reading in the window, each weighted by its CPU's busy time, rounded.
 /// It is turbostat's `Bzy_MHz`, estimated without root.
-fn frequencyGhz(samples: []const ?CpuSample) ?u32 {
+fn calculateFrequencyGhz(samples: []const ?CpuSample) ?u32 {
     assert(samples.len <= constants.sample_count_max);
     if (samples.len == 0) return null;
     const newest = samples[samples.len - 1] orelse return null;
@@ -339,13 +339,13 @@ fn frequencyGhz(samples: []const ?CpuSample) ?u32 {
 
 /// This drops the third decimal, like 45125 to 4512.
 /// Rounding would be no closer, since every reading is a multiple of 125.
-fn temperatureCelsius(temperature_millicelsius: ?u32) ?u32 {
+fn calculateTemperatureCelsius(temperature_millicelsius: ?u32) ?u32 {
     const millicelsius = temperature_millicelsius orelse return null;
     comptime assert(temperature_celsius_scale <= 3);
     return millicelsius / comptime std.math.pow(u32, 10, 3 - temperature_celsius_scale);
 }
 
-test "temperatureCelsius" {
+test "calculateTemperatureCelsius" {
     const cases = [_]struct { millicelsius: ?u32, celsius: ?u32 }{
         .{ .millicelsius = 45_125, .celsius = 4512 },
         .{ .millicelsius = 0, .celsius = 0 },
@@ -353,7 +353,7 @@ test "temperatureCelsius" {
         .{ .millicelsius = null, .celsius = null },
     };
     for (cases) |case| {
-        try std.testing.expectEqual(case.celsius, temperatureCelsius(case.millicelsius));
+        try std.testing.expectEqual(case.celsius, calculateTemperatureCelsius(case.millicelsius));
     }
 }
 
