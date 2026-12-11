@@ -6,7 +6,8 @@ Follow these rules, based on [TigerStyle](https://tigerstyle.dev) and
 ## Names
 
 - Name types and errors in `TitleCase`, like `NetworkSample` and `error.FileTooBig`.
-- Name functions in `camelCase`, like `addLongLine`.
+- Name functions in `camelCase`, verb first, like `readCpuid`, but not accessors or constructors.
+- Start with `get` to look up, `read` from the system, `find` to search, or `calculate` for math.
 - Name everything else in `snake_case`, like `line_number` and `unit_tests.zig`.
 - Capitalize only the first letter of an acronym, like `CpuTime`, except `IO`, not Zig's `std.Io`.
 - Write whole words, like `count`, except `cli`, `err`, `fd`, `io`, `max`, `min`, `ms`, and `us`.
