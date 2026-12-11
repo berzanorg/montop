@@ -118,13 +118,7 @@ const meminfo_lines = [_][]const u8{
     "Hugetlb:         8388608 kB\n",
 };
 
-fn joinLines(comptime lines: []const []const u8) []const u8 {
-    var text: []const u8 = "";
-    for (lines) |line| text = text ++ line;
-    return text;
-}
-
-const meminfo_text = joinLines(&meminfo_lines);
+const meminfo_text = stdx.joinLines(&meminfo_lines);
 
 const meminfo_node: Meminfo = .{
     .MemTotal = 31491200,
@@ -147,14 +141,14 @@ test "parseMeminfo when a key is missing or repeated" {
         const is_read = @hasField(Meminfo, std.mem.sliceTo(line, ':'));
         const expected: ?Meminfo = if (is_read) null else meminfo_node;
         const lines_missing = meminfo_lines[0..index] ++ meminfo_lines[index + 1 ..];
-        const text_missing = comptime joinLines(lines_missing);
+        const text_missing = comptime stdx.joinLines(lines_missing);
         try std.testing.expectEqual(expected, parseMeminfo(text_missing));
         try std.testing.expectEqual(expected, parseMeminfo(meminfo_text ++ line));
     }
 }
 
 test "parseMeminfo when a value is too big" {
-    const rest = comptime joinLines(meminfo_lines[1..]);
+    const rest = comptime stdx.joinLines(meminfo_lines[1..]);
     const text_max = std.fmt.comptimePrint("MemTotal: {d} kB\n", .{value_kib_max}) ++ rest;
     const text_over = std.fmt.comptimePrint("MemTotal: {d} kB\n", .{value_kib_max + 1}) ++ rest;
     var expected = meminfo_node;

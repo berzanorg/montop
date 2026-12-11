@@ -470,13 +470,7 @@ const memory_stat_lines = [_][]const u8{
     "numa_hint_faults 0\n",
 };
 
-fn joinLines(comptime lines: []const []const u8) []const u8 {
-    var text: []const u8 = "";
-    for (lines) |line| text = text ++ line;
-    return text;
-}
-
-const memory_stat_text = joinLines(&memory_stat_lines);
+const memory_stat_text = stdx.joinLines(&memory_stat_lines);
 
 const memory_stat_node: MemoryStat = .{
     .anon = 334135296,
@@ -496,7 +490,7 @@ test "parseMemoryStat when a key is missing or repeated" {
         const is_read = @hasField(MemoryStat, std.mem.sliceTo(line, ' '));
         const expected: ?MemoryStat = if (is_read) null else memory_stat_node;
         const lines_missing = memory_stat_lines[0..index] ++ memory_stat_lines[index + 1 ..];
-        const text_missing = comptime joinLines(lines_missing);
+        const text_missing = comptime stdx.joinLines(lines_missing);
         try std.testing.expectEqual(expected, parseMemoryStat(text_missing));
         try std.testing.expectEqual(expected, parseMemoryStat(memory_stat_text ++ line));
     }
@@ -504,7 +498,7 @@ test "parseMemoryStat when a key is missing or repeated" {
 
 test "parseMemoryStat when the text is cut" {
     // This is the text up to the `slab_reclaimable` line, the last one that montop reads.
-    const text_size_read = comptime joinLines(memory_stat_lines[0..11]).len;
+    const text_size_read = comptime stdx.joinLines(memory_stat_lines[0..11]).len;
     for (0..memory_stat_text.len) |size| {
         const expected: ?MemoryStat = if (size < text_size_read) null else memory_stat_node;
         try std.testing.expectEqual(expected, parseMemoryStat(memory_stat_text[0..size]));

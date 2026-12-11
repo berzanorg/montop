@@ -304,19 +304,7 @@ fn narrow(comptime T: type, value: ?u64) ?T {
     return std.math.cast(T, value orelse return null);
 }
 
-/// This is one line of the metrics text, left out when the value is `null`.
-const MetricValue = struct { metric: Metric, value: ?u64 };
-
-fn buildMetrics(values: []const MetricValue) Metrics {
-    var result: Metrics = .{ .values = .initFill(0), .present = .empty };
-    for (values) |metric_value| {
-        const value = metric_value.value orelse continue;
-        result.set(metric_value.metric, value);
-    }
-    return result;
-}
-
-const full_node_values = [_]MetricValue{
+const full_node_values = [_]metrics.MetricValue{
     .{ .metric = .monad_total_uptime_us, .value = 412328239137 },
     .{ .metric = .monad_execution_ledger_block_num, .value = 126006777 },
     .{ .metric = .monad_execution_ledger_num_commits, .value = 1362987 },
@@ -350,9 +338,9 @@ const full_node_values = [_]MetricValue{
     .{ .metric = .monad_dataplane_udp_total_egress_messages_dropped, .value = 0 },
 };
 
-fn buildResponse(values: []const MetricValue) metrics.Response {
+fn buildResponse(values: []const metrics.MetricValue) metrics.Response {
     var response: metrics.Response = .{
-        .metrics = buildMetrics(values),
+        .metrics = metrics.buildMetrics(values),
         .chain = .mainnet,
         .service_version = null,
     };

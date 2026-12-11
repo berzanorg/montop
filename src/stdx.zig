@@ -110,6 +110,13 @@ pub fn formatDecimal(
     return text_buffer[index..];
 }
 
+/// This joins lines that end in a newline into one text, at comptime.
+pub fn joinLines(comptime lines: []const []const u8) []const u8 {
+    var text: []const u8 = "";
+    for (lines) |line| text = text ++ line;
+    return text;
+}
+
 test "parseDecimal" {
     const cases = [_]struct { text: []const u8, value: u64 }{
         .{ .text = "0", .value = 0 },

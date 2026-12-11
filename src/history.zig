@@ -347,20 +347,12 @@ fn buildLinkStats(value: u64) network.LinkStats {
     };
 }
 
-/// This is one line of the metrics text, left out when the value is `null`.
-const MetricValue = struct { metric: Metric, value: ?u64 };
-
-fn buildResponse(values: []const MetricValue) metrics.Response {
-    var response: metrics.Response = .{
-        .metrics = .{ .values = .initFill(0), .present = .empty },
+fn buildResponse(values: []const metrics.MetricValue) metrics.Response {
+    return .{
+        .metrics = metrics.buildMetrics(values),
         .chain = null,
         .service_version = null,
     };
-    for (values) |metric_value| {
-        const value = metric_value.value orelse continue;
-        response.metrics.set(metric_value.metric, value);
-    }
-    return response;
 }
 
 fn buildResponseAt(uptime_ms: u64) metrics.Response {

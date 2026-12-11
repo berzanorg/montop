@@ -256,6 +256,19 @@ fn parseLabel(options: struct { labels: []const u8, name: []const u8 }) ?[]const
     return value;
 }
 
+/// This is one line of the metrics text, left out when the value is `null`.
+pub const MetricValue = struct { metric: Metric, value: ?u64 };
+
+/// This builds the metrics of a test from `values`.
+pub fn buildMetrics(values: []const MetricValue) Metrics {
+    var result: Metrics = .{ .values = .initFill(0), .present = .empty };
+    for (values) |metric_value| {
+        const value = metric_value.value orelse continue;
+        result.set(metric_value.metric, value);
+    }
+    return result;
+}
+
 fn buildResponseText(comptime body: []const u8) []const u8 {
     return std.fmt.comptimePrint("HTTP/1.1 200 OK\r\ncontent-length: {d}\r\n\r\n", .{body.len}) ++
         body;
