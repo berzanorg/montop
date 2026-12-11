@@ -121,13 +121,16 @@ pub const Node = struct {
                 .monad_state_consensus_events_local_timeout,
             ),
             .vote_delay_ms_p50 = getVoteDelayMs(
-                now.get(.monad_state_vote_delay_ready_after_timer_start_p50_ms),
+                now,
+                .monad_state_vote_delay_ready_after_timer_start_p50_ms,
             ),
             .vote_delay_ms_p90 = getVoteDelayMs(
-                now.get(.monad_state_vote_delay_ready_after_timer_start_p90_ms),
+                now,
+                .monad_state_vote_delay_ready_after_timer_start_p90_ms,
             ),
             .vote_delay_ms_p99 = getVoteDelayMs(
-                now.get(.monad_state_vote_delay_ready_after_timer_start_p99_ms),
+                now,
+                .monad_state_vote_delay_ready_after_timer_start_p99_ms,
             ),
             // Basis points are already hundredths of a percent.
             .stake_percent = narrow(u16, now.get(.monad_state_node_state_self_stake_bps)),
@@ -269,8 +272,9 @@ fn calculateRoundPercent(now: *const Metrics, metric: Metric) ?u64 {
     return std.math.cast(u64, @as(u128, part) * hundred_percent / whole);
 }
 
-fn getVoteDelayMs(delay_ms: ?u64) ?u64 {
+fn getVoteDelayMs(now: *const Metrics, metric: Metric) ?u64 {
     // Monad reports 0 until it has samples (`monad-consensus-state/src/vote_delay_metrics.rs`).
+    const delay_ms = now.get(metric) orelse return null;
     return if (delay_ms == 0) null else delay_ms;
 }
 
