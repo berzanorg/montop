@@ -129,12 +129,16 @@ pub const Options = struct {
 };
 
 /// This is what an open file number points to.
-const OpenFile = struct {
-    row: u32,
-    /// This is the file's `replace_count` when it was opened.
-    replace_count: u32,
-    /// This marks an inotify instance that watches `row`.
-    is_inotify: bool = false,
+const OpenFile = union(enum) {
+    /// This is a file of the table.
+    file: struct {
+        row: u32,
+        /// This is the file's `replace_count` when it was opened.
+        replace_count: u32,
+    },
+    /// This marks the one inotify instance.
+    /// Its state is in `IO.inotify`.
+    inotify,
 };
 
 /// This is the one inotify instance.
@@ -322,14 +326,12 @@ pub const IO = struct {
     /// An inotify instance may stay open while its read runs.
     /// Linux cancels that read when it tears down the ring (`io_uring/io_uring.c`).
     pub fn deinit(io: *IO) void {
-        for (io.open_files) |open_file| {
-            if (open_file) |file| assert(file.is_inotify);
-        }
+        for (io.open_files) |open_file| assert(open_file == null or open_file.? == .inotify);
         if (io.inotify == null) return;
         assert(io.completed_count == 0);
         assert(io.queued_count == 0);
         assert(io.running_count == 1);
-        assert(io.reads[0].open_file.is_inotify);
+        assert(io.reads[0].open_file == .inotify);
     }
 
     /// This queues a read and fills its buffer with `junk`.
@@ -382,11 +384,12 @@ pub const IO = struct {
             // `openFileIndex` asserts that the number is open.
             taken.open_file = io.open_files[io.openFileIndex(taken.fd)].?;
             taken.ready_ms = io.clock_ms;
-            if (taken.open_file.is_inotify) {
+            switch (taken.open_file) {
+                .file => if (io.chance(io.options.read_slow)) {
+                    taken.ready_ms += random.intRangeAtMost(u64, 1, 2 * constants.tick_ms);
+                },
                 // An inotify read has no clock deadline.
-                taken.ready_ms = std.math.maxInt(u64);
-            } else if (io.chance(io.options.read_slow)) {
-                taken.ready_ms += random.intRangeAtMost(u64, 1, 2 * constants.tick_ms);
+                .inotify => taken.ready_ms = std.math.maxInt(u64),
             }
         }
         io.queued_count -= taken_count;
@@ -437,24 +440,28 @@ pub const IO = struct {
         const running_reads = io.reads[io.completed_count..][0..io.running_count];
         var ready_count: u32 = 0;
         for (running_reads, 0..) |*running, index| {
-            if (running.open_file.is_inotify) {
-                // The `close` call asserts that no read of a closed instance runs.
-                const inotify = &io.inotify.?;
-                if (inotify.event_count == 0) continue;
-                running.result = inotify.read(running.buffer);
-                running.copied = null;
-            } else if (running.ready_ms > io.clock_ms) {
-                continue;
-            } else if (io.copy(running.open_file, running.buffer)) |size| {
-                // `copy` copies at most `read_size_max` bytes, so the size fits.
-                running.result = @intCast(size);
-                running.copied = .{
-                    .row = running.open_file.row,
-                    .change_count = io.files[running.open_file.row].change_count,
-                };
-            } else {
-                running.result = result_gone;
-                running.copied = null;
+            switch (running.open_file) {
+                .file => |file| {
+                    if (running.ready_ms > io.clock_ms) continue;
+                    if (io.copy(running.open_file, running.buffer)) |size| {
+                        // `copy` copies at most `read_size_max` bytes, so the size fits.
+                        running.result = @intCast(size);
+                        running.copied = .{
+                            .row = file.row,
+                            .change_count = io.files[file.row].change_count,
+                        };
+                    } else {
+                        running.result = result_gone;
+                        running.copied = null;
+                    }
+                },
+                .inotify => {
+                    // The `close` call asserts that no read of a closed instance runs.
+                    const inotify = &io.inotify.?;
+                    if (inotify.event_count == 0) continue;
+                    running.result = inotify.read(running.buffer);
+                    running.copied = null;
+                },
             }
             // This moves the read ahead of the reads that are not ready.
             // Those keep their order.
@@ -500,7 +507,9 @@ pub const IO = struct {
         for (&io.open_files, fd_min..) |*open_file, fd| {
             if (open_file.* != null) continue;
             // `init` keeps the table at most `file_count_max` rows, so the row fits in `u32`.
-            open_file.* = .{ .row = @intCast(row), .replace_count = io.files[row].replace_count };
+            open_file.* = .{
+                .file = .{ .row = @intCast(row), .replace_count = io.files[row].replace_count },
+            };
             // The number is below 259, so it fits in `i32`.
             return @intCast(fd);
         }
@@ -512,16 +521,20 @@ pub const IO = struct {
     /// Closing an inotify instance drops its events.
     pub fn close(io: *IO, fd: i32) void {
         const index = io.openFileIndex(fd);
-        if (io.open_files[index].?.is_inotify) {
-            // Linux keeps an instance while a ring read holds it.
-            // The fake does not.
-            // A done read whose completion is not taken is fine.
-            // A running file read can hold an old file of this number.
-            const pending = io.reads[io.completed_count..][0 .. io.running_count + io.queued_count];
-            for (pending[0..io.running_count]) |running| assert(!running.open_file.is_inotify);
-            for (pending[io.running_count..]) |queued| assert(queued.fd != fd);
-            assert(io.inotify != null);
-            io.inotify = null;
+        switch (io.open_files[index].?) {
+            .file => {},
+            .inotify => {
+                // Linux keeps an instance while a ring read holds it.
+                // The fake does not.
+                // A done read whose completion is not taken is fine.
+                // A running file read can hold an old file of this number.
+                const pending =
+                    io.reads[io.completed_count..][0 .. io.running_count + io.queued_count];
+                for (pending[0..io.running_count]) |running| assert(running.open_file != .inotify);
+                for (pending[io.running_count..]) |queued| assert(queued.fd != fd);
+                assert(io.inotify != null);
+                io.inotify = null;
+            },
         }
         io.open_files[index] = null;
     }
@@ -533,7 +546,7 @@ pub const IO = struct {
         // `openFileIndex` asserts that the number is open.
         const open_file = io.open_files[io.openFileIndex(fd)].?;
         // The program reads inotify events only through the ring.
-        assert(!open_file.is_inotify);
+        assert(open_file == .file);
         return io.copy(open_file, buffer);
     }
 
@@ -550,13 +563,13 @@ pub const IO = struct {
         const fd = io.open(path) orelse return null;
         // The descriptor was just opened.
         const open_file = &io.open_files[io.openFileIndex(fd)].?;
-        open_file.is_inotify = true;
         io.inotify = .{
-            .row = open_file.row,
+            .row = open_file.file.row,
             .events = undefined,
             .event_count = 0,
             .replace_counts_seen = undefined,
         };
+        open_file.* = .inotify;
         // A folder made before the watch gives no event.
         for (io.files, io.inotify.?.replace_counts_seen[0..io.files.len]) |file, *seen| {
             seen.* = if (file.contents == null) null else file.replace_count;
@@ -624,9 +637,10 @@ pub const IO = struct {
     /// This copies a file into a buffer.
     /// It returns `null` when the file is gone or replaced since it was opened.
     fn copy(io: *const IO, open_file: OpenFile, buffer: []u8) ?usize {
-        const file = io.files[open_file.row];
+        assert(open_file == .file);
+        const file = io.files[open_file.file.row];
         const contents = file.contents orelse return null;
-        if (file.replace_count != open_file.replace_count) return null;
+        if (file.replace_count != open_file.file.replace_count) return null;
         const size = @min(buffer.len, contents.len, read_size_max);
         @memcpy(buffer[0..size], contents[0..size]);
         return size;
