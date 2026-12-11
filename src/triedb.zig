@@ -95,13 +95,13 @@ pub const Triedb = struct {
 
         const elapsed_ms = window[window.len - 1].time_ms - window[0].time_ms;
         const elapsed_us = std.math.mul(u64, elapsed_ms, std.time.us_per_ms) catch return triedb;
-        triedb.reads_per_second = stdx.perSecond(.{
+        triedb.reads_per_second = stdx.calculatePerSecond(.{
             .earlier = start.read_ios,
             .later = end.read_ios,
             .elapsed_us = elapsed_us,
             .scale = 0,
         });
-        triedb.write_bytes_per_second = stdx.perSecond(.{
+        triedb.write_bytes_per_second = stdx.calculatePerSecond(.{
             .earlier = std.math.mul(u64, start.write_sectors, sector_size) catch return triedb,
             .later = std.math.mul(u64, end.write_sectors, sector_size) catch return triedb,
             .elapsed_us = elapsed_us,

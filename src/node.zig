@@ -247,7 +247,7 @@ fn calculateBlockTimeMs(window: Window) ?u64 {
 
 fn calculateTransactionsPerSecond(window: Window) ?u64 {
     const window_start = window.start orelse return null;
-    return stdx.perSecond(.{
+    return stdx.calculatePerSecond(.{
         .earlier = window_start.get(.monad_execution_ledger_num_tx_commits) orelse return null,
         .later = window.end.get(.monad_execution_ledger_num_tx_commits) orelse return null,
         .elapsed_us = window.calculateGrowth(.monad_total_uptime_us) orelse return null,

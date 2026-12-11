@@ -72,7 +72,7 @@ pub const Memory = struct {
             .size_cache = cache_kib_clamped * stdx.KiB,
             .size_free = meminfo.MemFree * stdx.KiB,
             .hugepage_size_total = meminfo.Hugetlb * stdx.KiB,
-            .hugepage_size_used = hugepageSizeUsed(.{
+            .hugepage_size_used = calculateHugepageSizeUsed(.{
                 .size_total = meminfo.Hugetlb * stdx.KiB,
                 .count_free_2mib = options.hugepage_count_free_2mib,
                 .count_free_1gib = options.hugepage_count_free_1gib,
@@ -88,7 +88,7 @@ pub const Memory = struct {
 
 /// This is the total minus the size of the free pages.
 /// It is `null` when a free count is unknown, or the free pages take more bytes than the total.
-fn hugepageSizeUsed(options: struct {
+fn calculateHugepageSizeUsed(options: struct {
     size_total: u64,
     count_free_2mib: ?u64,
     count_free_1gib: ?u64,

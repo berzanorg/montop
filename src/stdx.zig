@@ -55,7 +55,7 @@ pub fn parseKeyValue(options: struct { text: []const u8, key: []const u8 }) ?u64
     return value;
 }
 
-/// This is the largest `scale` whose `perSecond` math fits in a `u128`.
+/// This is the largest `scale` whose `calculatePerSecond` math fits in a `u128`.
 const per_second_scale_max = 13;
 
 comptime {
@@ -69,7 +69,12 @@ comptime {
 
 /// This returns a counter's growth per second times 10 to the power `scale`, rounded down.
 /// The result is `null` when the counter went down, `elapsed_us` is 0, or the rate overflows.
-pub fn perSecond(options: struct { earlier: u64, later: u64, elapsed_us: u64, scale: u8 }) ?u64 {
+pub fn calculatePerSecond(options: struct {
+    earlier: u64,
+    later: u64,
+    elapsed_us: u64,
+    scale: u8,
+}) ?u64 {
     assert(options.scale <= per_second_scale_max);
     if (options.later < options.earlier or options.elapsed_us == 0) return null;
 
@@ -281,7 +286,7 @@ test "parseKeyValue when the text is random" {
     }
 }
 
-test "perSecond" {
+test "calculatePerSecond" {
     const u64_max = std.math.maxInt(u64);
     const cases = [_]struct { earlier: u64, later: u64, elapsed_us: u64, scale: u8, value: ?u64 }{
         .{ .earlier = 1000, .later = 1007, .elapsed_us = 3_000_000, .scale = 0, .value = 2 },
@@ -298,7 +303,7 @@ test "perSecond" {
         .{ .earlier = 0, .later = u64_max, .elapsed_us = 999_999, .scale = 0, .value = null },
     };
     for (cases) |case| {
-        const value = perSecond(.{
+        const value = calculatePerSecond(.{
             .earlier = case.earlier,
             .later = case.later,
             .elapsed_us = case.elapsed_us,
@@ -308,7 +313,7 @@ test "perSecond" {
     }
 }
 
-test "perSecond when the options are random" {
+test "calculatePerSecond when the options are random" {
     var generator = std.Random.DefaultPrng.init(42);
     const random = generator.random();
     for (0..10_000) |_| {
@@ -321,7 +326,7 @@ test "perSecond when the options are random" {
         const elapsed_us = if (random.uintLessThan(u32, 16) == 0) 0 else random.int(u32);
         const scale = random.uintAtMost(u8, per_second_scale_max);
 
-        const value = perSecond(.{
+        const value = calculatePerSecond(.{
             .earlier = earlier,
             .later = later,
             .elapsed_us = elapsed_us,

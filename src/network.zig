@@ -284,7 +284,7 @@ fn calculateBytesPerSecond(
     assert(start.value <= end.value);
     assert(start.time_ms <= end.time_ms);
     const elapsed_ms = end.time_ms - start.time_ms;
-    return stdx.perSecond(.{
+    return stdx.calculatePerSecond(.{
         .earlier = start.value,
         .later = end.value,
         .elapsed_us = std.math.mul(u64, elapsed_ms, std.time.us_per_ms) catch return null,

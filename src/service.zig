@@ -150,9 +150,9 @@ pub const Service = struct {
         if (options.thread_count == 0) return null;
         return .{
             .unit = unit,
-            .cpu_busy_count = cpuBusyCount(samples),
-            .memory_size_used = memorySizeUsed(options.memory_stat),
-            .memory_size_cache = memorySizeCache(options.memory_stat),
+            .cpu_busy_count = calculateCpuBusyCount(samples),
+            .memory_size_used = calculateMemorySizeUsed(options.memory_stat),
+            .memory_size_cache = calculateMemorySizeCache(options.memory_stat),
             .thread_count = options.thread_count,
         };
     }
@@ -165,7 +165,7 @@ pub const Service = struct {
 /// `src/core/cgroup.c`).
 /// A new cgroup's CPU time starts at 0 (`cgroup_create` in `kernel/cgroup/cgroup.c`).
 /// The count is `null` when the newest sample is unknown, or no time passed in the window.
-fn cpuBusyCount(samples: []const ServiceSample) ?u32 {
+fn calculateCpuBusyCount(samples: []const ServiceSample) ?u32 {
     assert(samples.len <= constants.sample_count_max);
     for (0..samples.len -| 1) |index| assert(samples[index].time_ms <= samples[index + 1].time_ms);
     if (samples.len == 0) return null;
@@ -187,7 +187,7 @@ fn cpuBusyCount(samples: []const ServiceSample) ?u32 {
     const elapsed_ms = newest.time_ms - start.time_ms;
     const elapsed_us = std.math.mul(u64, elapsed_ms, std.time.us_per_ms) catch return null;
     // This is the CPU time used per second, in µs, with `busy_count_scale` decimals.
-    const busy_us_per_second = stdx.perSecond(.{
+    const busy_us_per_second = stdx.calculatePerSecond(.{
         .earlier = start.usage_usec,
         .later = usage_usec_newest,
         .elapsed_us = elapsed_us,
@@ -199,7 +199,7 @@ fn cpuBusyCount(samples: []const ServiceSample) ?u32 {
 
 /// This is the anonymous, shared, kernel, and socket memory, without the reclaimable slab.
 /// It is `null` when the stat is unknown or the sum overflows, which only bad text can cause.
-fn memorySizeUsed(memory_stat: ?MemoryStat) ?u64 {
+fn calculateMemorySizeUsed(memory_stat: ?MemoryStat) ?u64 {
     const stat = memory_stat orelse return null;
     // The kernel reads each counter on its own (`memcg_stat_format` in `mm/memcontrol.c`).
     // So `slab_reclaimable` can exceed `kernel`.
@@ -213,7 +213,7 @@ fn memorySizeUsed(memory_stat: ?MemoryStat) ?u64 {
 
 /// This is the file pages and reclaimable slab, without shared memory, which cannot be dropped.
 /// It is `null` when the stat is unknown or the sum overflows, which only bad text can cause.
-fn memorySizeCache(memory_stat: ?MemoryStat) ?u64 {
+fn calculateMemorySizeCache(memory_stat: ?MemoryStat) ?u64 {
     const stat = memory_stat orelse return null;
     // The kernel reads each counter on its own (`memcg_stat_format` in `mm/memcontrol.c`).
     // So `shmem` can exceed `file`.
@@ -251,15 +251,15 @@ pub const Others = struct {
             units.insert(service.unit);
             // A unit without tasks has no row (`Service.fromSamples`).
             if (service.thread_count) |thread_count| assert(thread_count > 0);
-            others.cpu_busy_count = minus(u32, .{
+            others.cpu_busy_count = subtract(u32, .{
                 .whole = others.cpu_busy_count,
                 .part = service.cpu_busy_count,
             });
-            others.memory_size_used = minus(u64, .{
+            others.memory_size_used = subtract(u64, .{
                 .whole = others.memory_size_used,
                 .part = service.memory_size_used,
             });
-            others.thread_count = minus(u32, .{
+            others.thread_count = subtract(u32, .{
                 .whole = others.thread_count,
                 .part = service.thread_count,
             });
@@ -269,7 +269,7 @@ pub const Others = struct {
 };
 
 /// This is `whole - part`, or `null` when either is unknown.
-fn minus(comptime T: type, options: struct { whole: ?T, part: ?T }) ?T {
+fn subtract(comptime T: type, options: struct { whole: ?T, part: ?T }) ?T {
     const whole = options.whole orelse return null;
     const part = options.part orelse return null;
     // The machine and the units are read at different moments, so a part can exceed the whole.
@@ -308,13 +308,14 @@ const file_name_size_max = 255;
 
 /// This is the size the kernel gives a name: its bytes and a zero, rounded up to a multiple of
 /// the header size (`round_event_name_len` in `fs/notify/inotify/inotify_user.c`).
-fn nameSizePadded(name_size: usize) usize {
+fn calculateNameSizePadded(name_size: usize) usize {
     return std.mem.alignForward(usize, name_size + 1, event_header_size);
 }
 
 comptime {
-    assert(event_buffer_size >= event_header_size + nameSizePadded(file_name_size_max));
-    const unit_event_size_max = event_header_size + nameSizePadded(directory_name_size_max);
+    assert(event_buffer_size >= event_header_size + calculateNameSizePadded(file_name_size_max));
+    const unit_event_size_max =
+        event_header_size + calculateNameSizePadded(directory_name_size_max);
     assert(event_buffer_size / unit_event_size_max == 64);
 }
 
@@ -444,7 +445,7 @@ test "parseCpuStat when the text is damaged" {
             text_buffer[random.uintLessThan(usize, text_buffer.len)] = random.int(u8);
         }
         const usage_usec = parseCpuStat(&text_buffer) orelse continue;
-        _ = cpuBusyCount(&.{
+        _ = calculateCpuBusyCount(&.{
             .{ .time_ms = 0, .usage_usec = random.int(u64) },
             .{ .time_ms = 250, .usage_usec = usage_usec },
         });
@@ -846,7 +847,8 @@ test "sort when there are few rows" {
 /// This returns one inotify event as the kernel writes it.
 fn eventBytes(comptime options: struct { mask: u32, name: []const u8 }) []const u8 {
     comptime {
-        const name_size = if (options.name.len == 0) 0 else nameSizePadded(options.name.len);
+        const name_size =
+            if (options.name.len == 0) 0 else calculateNameSizePadded(options.name.len);
         const event: linux.inotify_event = .{
             .wd = 1,
             .mask = options.mask,
