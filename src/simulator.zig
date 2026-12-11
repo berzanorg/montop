@@ -294,7 +294,7 @@ pub const Simulator = struct {
                 simulator.unit_coverage.liveness_check_count += 1;
             }
             const unit_reading = reading orelse continue;
-            const slot_first = Sampler.slotFirstForUnit(unit);
+            const slot_first = Sampler.calculateSlotFirstForUnit(unit);
             inline for (.{ "usage_usec", "memory_stat", "thread_count" }, 0..) |field, index| {
                 const slot = slot_first + index;
                 const is_current = !slots_pending_before[slot] and !slots_pending[slot];
@@ -310,7 +310,7 @@ pub const Simulator = struct {
 
     /// This is true while a read of any file of the unit is pending in the fake kernel.
     fn isUnitReadPending(simulator: *const Simulator, unit: Unit) bool {
-        const slot_first = Sampler.slotFirstForUnit(unit);
+        const slot_first = Sampler.calculateSlotFirstForUnit(unit);
         const slots_pending = simulator.io.slots_pending.getPtrConst(.file_read);
         const slots_pending_for_unit = slots_pending[slot_first..][0..CgroupFileKind.count];
         return std.mem.findScalar(bool, slots_pending_for_unit, true) != null;

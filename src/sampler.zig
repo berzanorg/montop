@@ -292,7 +292,7 @@ const FileKind = enum {
     }
 
     /// This is the sum of the counts of the kinds before it.
-    fn slotFirst(kind: FileKind) u32 {
+    fn calculateSlotFirst(kind: FileKind) u32 {
         var slot: u32 = 0;
         for (std.enums.values(FileKind)) |before| {
             if (before == kind) break;
@@ -314,11 +314,11 @@ comptime {
     assert(file_count_max <= std.math.maxInt(u16));
     // A tick queues at most one read per file, and the inotify read.
     assert(file_count_max + 1 <= constants.submission_entry_count);
-    // `completeFile` takes each slot from `slotFirst` on as a cgroup file.
-    assert(FileKind.cgroup.slotFirst() + FileKind.cgroup.count() == file_count_max);
+    // `completeFile` takes each slot from `calculateSlotFirst` on as a cgroup file.
+    assert(FileKind.cgroup.calculateSlotFirst() + FileKind.cgroup.count() == file_count_max);
 }
 
-fn cpufreqPath(
+fn formatCpufreqPath(
     path_buffer: *[sysfs_path_size_max]u8,
     cpu_number: usize,
     comptime name: []const u8,
@@ -474,7 +474,8 @@ pub fn SamplerType(comptime IO: type) type {
             comptime assert(sampler.cpu_frequency_buffers.len == FileKind.cpu_frequency.count());
             inline for (std.enums.values(FileKind)) |kind| {
                 // Neither `getFile` nor `getFiles` takes every kind.
-                const files = sampler.files[comptime kind.slotFirst()..][0..comptime kind.count()];
+                const slot_first = comptime kind.calculateSlotFirst();
+                const files = sampler.files[slot_first..][0..comptime kind.count()];
                 for (files, 0..) |*file, index| {
                     // A new kind without a buffer here fails to compile.
                     const buffer: []u8 = switch (kind) {
@@ -527,23 +528,23 @@ pub fn SamplerType(comptime IO: type) type {
         /// This returns the file of a kind with one file.
         pub fn getFile(sampler: *Sampler, comptime kind: FileKind) *File {
             comptime assert(kind.count() == 1);
-            return &sampler.files[comptime kind.slotFirst()];
+            return &sampler.files[comptime kind.calculateSlotFirst()];
         }
 
         /// This returns the files of a kind with more than one file.
         fn getFiles(sampler: *Sampler, comptime kind: FileKind) *[kind.count()]File {
             comptime assert(kind.count() > 1);
-            return sampler.files[comptime kind.slotFirst()..][0..comptime kind.count()];
+            return sampler.files[comptime kind.calculateSlotFirst()..][0..comptime kind.count()];
         }
 
         /// This returns the files of a unit, in the order of `CgroupFileKind`.
         pub fn getFilesForUnit(sampler: *Sampler, unit: Unit) *[CgroupFileKind.count]File {
-            return sampler.files[slotFirstForUnit(unit)..][0..CgroupFileKind.count];
+            return sampler.files[calculateSlotFirstForUnit(unit)..][0..CgroupFileKind.count];
         }
 
         /// This returns the slot of the unit's first file, its `cpu.stat`.
-        pub fn slotFirstForUnit(unit: Unit) usize {
-            const slot_first = comptime FileKind.cgroup.slotFirst();
+        pub fn calculateSlotFirstForUnit(unit: Unit) usize {
+            const slot_first = comptime FileKind.cgroup.calculateSlotFirst();
             const offset = @as(usize, @backingInt(unit)) * CgroupFileKind.count;
             return slot_first + offset;
         }
@@ -627,7 +628,7 @@ pub fn SamplerType(comptime IO: type) type {
             var driver_buffer: [cpu_frequency_driver.len]u8 = undefined;
             // CPU 0 stays online on the supported hosts (`arch_cpu_is_hotpluggable`).
             // So the sampler reads the driver name there.
-            const driver_path = cpufreqPath(&path_buffer, 0, "scaling_driver");
+            const driver_path = formatCpufreqPath(&path_buffer, 0, "scaling_driver");
             const driver = readFile(io, driver_path, &driver_buffer) orelse return;
             if (!std.mem.eql(u8, driver, cpu_frequency_driver)) return;
             // No queued read uses the buffer of `/proc/stat` during startup.
@@ -652,7 +653,7 @@ pub fn SamplerType(comptime IO: type) type {
                     .scaling_min_freq = scaling_min_freq,
                     .cpuinfo_min_freq = cpuinfo_min_freq,
                 };
-                file.open(io, cpufreqPath(&path_buffer, cpu_number, "scaling_cur_freq"));
+                file.open(io, formatCpufreqPath(&path_buffer, cpu_number, "scaling_cur_freq"));
             }
         }
 
@@ -660,7 +661,7 @@ pub fn SamplerType(comptime IO: type) type {
         fn readMinFrequency(io: *IO, cpu_number: usize, comptime name: []const u8) ?u32 {
             var path_buffer: [sysfs_path_size_max]u8 = undefined;
             var buffer: [cpu_frequency_size_max]u8 = undefined;
-            const path = cpufreqPath(&path_buffer, cpu_number, name);
+            const path = formatCpufreqPath(&path_buffer, cpu_number, name);
             return cpu.parseFrequency(readFile(io, path, &buffer) orelse return null);
         }
 
@@ -735,7 +736,7 @@ pub fn SamplerType(comptime IO: type) type {
                 const try_count_remaining = sampler.cgroup_open_try_counts_remaining.getPtr(unit);
                 if (try_count_remaining.* == 0) continue;
                 const files = sampler.getFilesForUnit(unit);
-                if (fileCountClosed(files) < files.len) continue;
+                if (countFilesClosed(files) < files.len) continue;
                 try_count_remaining.* -= 1;
                 for (files, cgroup_paths.get(unit), 0..) |*file, path, opened_count| {
                     file.open(io, path);
@@ -746,12 +747,12 @@ pub fn SamplerType(comptime IO: type) type {
                     // Open files need no more tries.
                     try_count_remaining.* = 0;
                 }
-                const closed_count = fileCountClosed(files);
+                const closed_count = countFilesClosed(files);
                 assert(closed_count == 0 or closed_count == files.len);
             }
         }
 
-        fn fileCountClosed(files: *const [CgroupFileKind.count]File) u32 {
+        fn countFilesClosed(files: *const [CgroupFileKind.count]File) u32 {
             var count: u32 = 0;
             for (files) |file| count += @intFromBool(file.state == .closed);
             return count;
@@ -778,11 +779,11 @@ pub fn SamplerType(comptime IO: type) type {
                 .result = completion.result,
                 .is_current = completion.user_data.generation == sampler.tick,
             });
-            const slot_first = comptime FileKind.cgroup.slotFirst();
+            const slot_first = comptime FileKind.cgroup.calculateSlotFirst();
             if (slot < slot_first) return;
             const unit = std.enums.values(Unit)[(slot - slot_first) / CgroupFileKind.count];
             const files = sampler.getFilesForUnit(unit);
-            if (completion.result > 0 and fileCountClosed(files) == 0) return;
+            if (completion.result > 0 and countFilesClosed(files) == 0) return;
             for (files) |*file| {
                 if (file.state == .idle) file.close(io);
             }
@@ -869,7 +870,7 @@ pub fn SamplerType(comptime IO: type) type {
             const cpu_stat_text = files[@backingInt(CgroupFileKind.cpu_stat)].takeText();
             const memory_stat_text = files[@backingInt(CgroupFileKind.memory_stat)].takeText();
             const pids_current_text = files[@backingInt(CgroupFileKind.pids_current)].takeText();
-            if (fileCountClosed(files) > 0) return null;
+            if (countFilesClosed(files) > 0) return null;
             return .{
                 .usage_usec = if (cpu_stat_text) |text| service.parseCpuStat(text) else null,
                 .memory_stat = if (memory_stat_text) |text| service.parseMemoryStat(text) else null,
