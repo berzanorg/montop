@@ -74,7 +74,7 @@ pub const Triedb = struct {
     }) Triedb {
         var triedb: Triedb = .{
             .disk_size_total = options.disk_size_total,
-            .disk_size_used = diskSizeUsed(.{
+            .disk_size_used = validateDiskSizeUsed(.{
                 .total = options.disk_size_total,
                 .used = options.disk_size_used,
             }),
@@ -84,14 +84,14 @@ pub const Triedb = struct {
             .write_bytes_per_second = null,
             .write_latency_us = null,
         };
-        const window = windowFromSamples(samples) orelse return triedb;
+        const window = findWindow(samples) orelse return triedb;
 
         // The window starts and ends with a known sample.
         const start = window[0].disk_stat.?;
         const end = window[window.len - 1].disk_stat.?;
-        triedb.read_latency_us = latencyUs(.read, .{ .earlier = start, .later = end });
-        triedb.read_latency_us_max = readLatencyUsMax(window);
-        triedb.write_latency_us = latencyUs(.write, .{ .earlier = start, .later = end });
+        triedb.read_latency_us = calculateLatencyUs(.read, .{ .earlier = start, .later = end });
+        triedb.read_latency_us_max = findReadLatencyUsMax(window);
+        triedb.write_latency_us = calculateLatencyUs(.write, .{ .earlier = start, .later = end });
 
         const elapsed_ms = window[window.len - 1].time_ms - window[0].time_ms;
         const elapsed_us = std.math.mul(u64, elapsed_ms, std.time.us_per_ms) catch return triedb;
@@ -112,7 +112,7 @@ pub const Triedb = struct {
 };
 
 /// This is `null` when the used size is unknown or bigger than the total.
-fn diskSizeUsed(options: struct { total: ?u64, used: ?u64 }) ?u64 {
+fn validateDiskSizeUsed(options: struct { total: ?u64, used: ?u64 }) ?u64 {
     const used = options.used orelse return null;
     const total = options.total orelse return used;
     return if (used > total) null else used;
@@ -122,7 +122,7 @@ fn diskSizeUsed(options: struct { total: ?u64, used: ?u64 }) ?u64 {
 /// The counters start at 0 when the device is added again (`block/bdev.c`).
 /// So a drop in any count starts the window again.
 /// It is `null` when there are no samples or the newest is unknown.
-fn windowFromSamples(samples: []const DiskStatSample) ?[]const DiskStatSample {
+fn findWindow(samples: []const DiskStatSample) ?[]const DiskStatSample {
     assert(samples.len <= constants.sample_count_max);
     if (samples.len == 0) return null;
     for (samples[0 .. samples.len - 1], samples[1..]) |earlier, later| {
@@ -154,14 +154,14 @@ fn isDrop(options: struct { earlier: DiskStat, later: DiskStat }) bool {
 
 /// This is the slowest latency between two neighbour samples of the window.
 /// It is `null` when no gap has a latency.
-fn readLatencyUsMax(window: []const DiskStatSample) ?u32 {
+fn findReadLatencyUsMax(window: []const DiskStatSample) ?u32 {
     assert(window.len <= constants.sample_count_max);
     assert(window.len > 0);
     var latency_us_max: ?u32 = null;
     for (window[0 .. window.len - 1], window[1..]) |earlier_sample, later_sample| {
         const earlier = earlier_sample.disk_stat orelse continue;
         const later = later_sample.disk_stat orelse continue;
-        const latency_us = latencyUs(.read, .{ .earlier = earlier, .later = later }) orelse
+        const latency_us = calculateLatencyUs(.read, .{ .earlier = earlier, .later = later }) orelse
             continue;
         latency_us_max = @max(latency_us_max orelse 0, latency_us);
     }
@@ -170,7 +170,7 @@ fn readLatencyUsMax(window: []const DiskStatSample) ?u32 {
 
 /// This is the wait growth per request that ended, in µs.
 /// It is `null` when no request ended, the wait grew by less than 10 ms, or it overflows a `u32`.
-fn latencyUs(
+fn calculateLatencyUs(
     comptime side: enum { read, write },
     options: struct { earlier: DiskStat, later: DiskStat },
 ) ?u32 {

@@ -137,12 +137,12 @@ pub const LinkStats = struct {
     }
 
     /// This is `rx_errors` plus `tx_errors`, or `null` on overflow.
-    fn errorCount(link_stats: LinkStats) ?u64 {
+    fn countErrors(link_stats: LinkStats) ?u64 {
         return std.math.add(u64, link_stats.rx_errors, link_stats.tx_errors) catch null;
     }
 
     /// This is `rx_dropped` plus `tx_dropped`, or `null` on overflow.
-    fn dropCount(link_stats: LinkStats) ?u64 {
+    fn countDrops(link_stats: LinkStats) ?u64 {
         return std.math.add(u64, link_stats.rx_dropped, link_stats.tx_dropped) catch null;
     }
 };
@@ -225,26 +225,26 @@ pub const Network = struct {
         }
         const link_stats = samples[samples.len - 1].link_stats orelse return unknown;
 
-        const error_count = link_stats.errorCount();
-        const drop_count = link_stats.dropCount();
+        const error_count = link_stats.countErrors();
+        const drop_count = link_stats.countDrops();
         const error_count_baseline = if (options.baseline) |baseline|
-            baseline.errorCount()
+            baseline.countErrors()
         else
             null;
         const drop_count_baseline = if (options.baseline) |baseline|
-            baseline.dropCount()
+            baseline.countDrops()
         else
             null;
         return .{
-            .receive_bytes_per_second = bytesPerSecond(samples, .rx_bytes),
-            .send_bytes_per_second = bytesPerSecond(samples, .tx_bytes),
+            .receive_bytes_per_second = calculateBytesPerSecond(samples, .rx_bytes),
+            .send_bytes_per_second = calculateBytesPerSecond(samples, .tx_bytes),
             .error_count = error_count,
-            .error_count_increase = countIncrease(.{
+            .error_count_increase = calculateCountIncrease(.{
                 .count = error_count,
                 .baseline = error_count_baseline,
             }),
             .drop_count = drop_count,
-            .drop_count_increase = countIncrease(.{
+            .drop_count_increase = calculateCountIncrease(.{
                 .count = drop_count,
                 .baseline = drop_count_baseline,
             }),
@@ -257,7 +257,7 @@ const Reading = struct { time_ms: u64, value: u64 };
 
 /// This is the counter's growth per second, from after its last drop to the newest sample.
 /// A drop means the counter was reset.
-fn bytesPerSecond(
+fn calculateBytesPerSecond(
     samples: []const NetworkSample,
     comptime field: std.meta.FieldEnum(LinkStats),
 ) ?u64 {
@@ -294,7 +294,7 @@ fn bytesPerSecond(
 
 /// This is the count's growth since its baseline.
 /// It is `null` when either is unknown, or the count is below the baseline.
-fn countIncrease(options: struct { count: ?u64, baseline: ?u64 }) ?u64 {
+fn calculateCountIncrease(options: struct { count: ?u64, baseline: ?u64 }) ?u64 {
     const count = options.count orelse return null;
     const baseline = options.baseline orelse return null;
     return std.math.sub(u64, count, baseline) catch null;
