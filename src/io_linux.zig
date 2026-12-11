@@ -310,7 +310,7 @@ pub const IO = struct {
     /// This watches `path` for `IN_CREATE`, or returns `null` on failure.
     /// With `IN_NONBLOCK`, a ring read of an empty queue waits by `poll` (`io_uring/poll.c`).
     /// A read gives whole events only (`inotify_read` in `fs/notify/inotify/inotify_user.c`).
-    pub fn inotifyOpen(io: *IO, path: [:0]const u8) ?i32 {
+    pub fn openInotify(io: *IO, path: [:0]const u8) ?i32 {
         assert(path.len > 0);
         const result = linux.inotify_init1(linux.IN.NONBLOCK | linux.IN.CLOEXEC);
         switch (linux.errno(result)) {
@@ -812,7 +812,7 @@ test "IO.read when the buffer is full" {
     try testing.expect(std.ascii.isDigit(buffer[0]));
 }
 
-test "IO.inotifyOpen" {
+test "IO.openInotify" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var io = try testInit();
     defer io.deinit();
@@ -824,7 +824,7 @@ test "IO.inotifyOpen" {
     var child_buffer: [96]u8 = undefined;
     const child = try std.mem.printSentinel(&child_buffer, "{s}/unit.service", .{folder}, 0);
     defer _ = linux.rmdir(child);
-    const fd = io.inotifyOpen(folder).?;
+    const fd = io.openInotify(folder).?;
     defer io.close(fd);
 
     // A buffer 1 byte short of the event gets `EINVAL` (`fs/notify/inotify/inotify_user.c`).
@@ -869,14 +869,14 @@ test "IO.inotifyOpen" {
     try testing.expectEqual(0, io.in_flight_count);
 }
 
-test "IO.inotifyOpen when the folder is missing" {
+test "IO.openInotify when the folder is missing" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var io = try testInit();
     defer io.deinit();
     // A leaked instance would take the probe's descriptor (`fs/file.c`).
     const fd_probe = io.open("/proc/loadavg").?;
     io.close(fd_probe);
-    try testing.expectEqual(null, io.inotifyOpen("/proc/montop-missing"));
+    try testing.expectEqual(null, io.openInotify("/proc/montop-missing"));
     const fd = io.open("/proc/loadavg").?;
     defer io.close(fd);
     try testing.expectEqual(fd_probe, fd);

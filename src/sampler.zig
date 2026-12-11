@@ -711,7 +711,7 @@ pub fn SamplerType(comptime IO: type) type {
         /// The inotify read goes in the same submit as the file reads.
         pub fn queue(sampler: *Sampler, io: *IO) void {
             if (sampler.cgroup_inotify.state == .closed) {
-                if (io.inotifyOpen(cgroup_system_slice_path)) |fd| {
+                if (io.openInotify(cgroup_system_slice_path)) |fd| {
                     sampler.cgroup_inotify.state = .{ .idle = .{ .fd = fd, .size = null } };
                 }
                 sampler.cgroup_open_try_counts_remaining = .initFill(cgroup_open_try_count_max);

@@ -122,7 +122,7 @@ pub const Chance = struct {
 /// No fault changes the bytes a read copies.
 pub const Options = struct {
     seed: u64,
-    /// This makes `inotifyOpen` fail.
+    /// This makes `openInotify` fail.
     /// An `open` still works.
     inotify_open_fail: bool = false,
     /// This makes `openSocket` fail, like a process with no file number left.
@@ -697,7 +697,7 @@ pub const IO = struct {
     /// The test changes the table between submits, one change per submit when order matters.
     /// The watched row must stay, so the fake never gives `IN_IGNORED`.
     /// It gives the lowest free number, as `open` does.
-    pub fn inotifyOpen(io: *IO, path: [:0]const u8) ?i32 {
+    pub fn openInotify(io: *IO, path: [:0]const u8) ?i32 {
         assert(io.inotify == null);
         if (io.options.inotify_open_fail) return null;
         const fd = io.open(path) orelse return null;
@@ -1611,7 +1611,7 @@ test "IO.close when a read is running" {
     io.submit();
     io.close(fd);
     // An inotify instance can get the number, and its close leaves the file read alone.
-    try testing.expectEqual(fd, io.inotifyOpen("/proc/stat").?);
+    try testing.expectEqual(fd, io.openInotify("/proc/stat").?);
     io.close(fd);
     io.submitAndWait(constants.tick_ms);
     io.submitAndWait(constants.tick_ms);
@@ -1711,7 +1711,7 @@ fn testInotifyRead(io: *IO, fd: i32, buffer: []u8) ?Completion {
     return io.take();
 }
 
-test "IO.inotifyOpen" {
+test "IO.openInotify" {
     var files = [_]FakeFile{
         .{ .path = "/proc/loadavg", .contents = "1" },
         .{ .path = "/", .contents = "" },
@@ -1720,9 +1720,9 @@ test "IO.inotifyOpen" {
         .{ .path = "/b.service/cpu.stat", .contents = null },
     };
     var io = IO.init(&files, .{ .seed = 1 });
-    try testing.expectEqual(null, io.inotifyOpen("/a.service"));
-    try testing.expectEqual(null, io.inotifyOpen("/other"));
-    const fd = io.inotifyOpen("/").?;
+    try testing.expectEqual(null, io.openInotify("/a.service"));
+    try testing.expectEqual(null, io.openInotify("/other"));
+    const fd = io.openInotify("/").?;
 
     var buffer: [64]u8 = undefined;
     io.queueRead(.{ .operation = .inotify_read }, fd, &buffer);
@@ -1753,7 +1753,7 @@ test "IO.inotifyOpen" {
     io.deinit();
 }
 
-test "IO.inotifyOpen when a folder is made again" {
+test "IO.openInotify when a folder is made again" {
     var files = [_]FakeFile{
         .{ .path = "/slice", .contents = "" },
         .{ .path = "/slice/abcdefghijklmno", .contents = "" },
@@ -1763,7 +1763,7 @@ test "IO.inotifyOpen when a folder is made again" {
     };
     var io = IO.init(&files, .{ .seed = 1 });
     defer io.deinit();
-    const fd = io.inotifyOpen("/slice").?;
+    const fd = io.openInotify("/slice").?;
     defer io.close(fd);
     const first = comptime testCreated("abcdefghijklmno");
     const second = comptime testCreated("abcdefghijklmnop");
@@ -1791,7 +1791,7 @@ test "IO.inotifyOpen when a folder is made again" {
     try testExpectEvents(first ++ third, testInotifyRead(&io, fd, &buffer).?, &buffer);
 }
 
-test "IO.inotifyOpen when the queue overflows" {
+test "IO.openInotify when the queue overflows" {
     var files = [_]FakeFile{
         .{ .path = "/slice", .contents = "" },
         .{ .path = "/slice/0", .contents = null },
@@ -1801,7 +1801,7 @@ test "IO.inotifyOpen when the queue overflows" {
     };
     var io = IO.init(&files, .{ .seed = 1 });
     defer io.deinit();
-    const fd = io.inotifyOpen("/slice").?;
+    const fd = io.openInotify("/slice").?;
     defer io.close(fd);
     const events_four = comptime testCreated("0") ++ testCreated("1") ++ testCreated("2") ++
         testCreated("3");
@@ -1829,7 +1829,7 @@ test "IO.inotifyOpen when the queue overflows" {
     try testExpectEvents(events_after, testInotifyRead(&io, fd, &buffer).?, &buffer);
 }
 
-test "IO.inotifyOpen when the instance is closed" {
+test "IO.openInotify when the instance is closed" {
     var files = [_]FakeFile{
         .{ .path = "/slice", .contents = "" },
         .{ .path = "/slice/a", .contents = null },
@@ -1837,7 +1837,7 @@ test "IO.inotifyOpen when the instance is closed" {
     var io = IO.init(&files, .{ .seed = 1 });
     defer io.deinit();
     var buffer: [32]u8 = undefined;
-    const fd = io.inotifyOpen("/slice").?;
+    const fd = io.openInotify("/slice").?;
     io.queueRead(.{ .operation = .inotify_read }, fd, &buffer);
     files[1].contents = "";
     io.submit();
@@ -1853,7 +1853,7 @@ test "IO.deinit when an inotify read runs" {
     var files = [_]FakeFile{.{ .path = "/slice", .contents = "" }};
     var io = IO.init(&files, .{ .seed = 1 });
     var buffer: [32]u8 = undefined;
-    const fd = io.inotifyOpen("/slice").?;
+    const fd = io.openInotify("/slice").?;
     io.queueRead(.{ .operation = .inotify_read }, fd, &buffer);
     io.submit();
     try testing.expectEqual(1, io.running_count);
