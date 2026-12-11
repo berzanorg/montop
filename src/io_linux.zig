@@ -358,7 +358,7 @@ pub const IO = struct {
 
     /// This runs the `cpuid` instruction for one leaf, with subleaf 0.
     /// It gives 0 in every register on a CPU that is not x86_64.
-    pub fn cpuid(io: *IO, leaf: u32) CpuidRegisters {
+    pub fn readCpuid(io: *IO, leaf: u32) CpuidRegisters {
         _ = io;
         // This return keeps the x86_64 assembly out of other builds.
         if (builtin.cpu.arch != .x86_64) return .{ .eax = 0, .ebx = 0, .ecx = 0, .edx = 0 };
@@ -938,21 +938,21 @@ test "IO.readDeviceNumber when the path is not a block device" {
     }
 }
 
-test "IO.cpuid" {
+test "IO.readCpuid" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var io = try testInit();
     defer io.deinit();
     if (builtin.cpu.arch == .x86_64) {
         // A 64-bit kernel needs long mode in leaf 0x80000001 (`arch/x86/kernel/verify_cpu.S`).
-        const leaf_max = io.cpuid(0x80000000).eax;
+        const leaf_max = io.readCpuid(0x80000000).eax;
         try testing.expect(leaf_max >= 0x80000001);
         // Long mode is bit 29 of `edx` (`std/zig/system/x86.zig`).
-        try testing.expect(io.cpuid(0x80000001).edx & (1 << 29) != 0);
+        try testing.expect(io.readCpuid(0x80000001).edx & (1 << 29) != 0);
         // A virtual machine may lack the brand leaves.
         if (leaf_max < 0x80000004) return;
         // The first brand leaf holds the first 16 bytes, like `AMD Ryzen 9 9955`.
         // Each register holds 4 bytes of the brand, the first in its low byte.
-        const registers = io.cpuid(0x80000002);
+        const registers = io.readCpuid(0x80000002);
         var text: [16]u8 = undefined;
         const words = [_]u32{ registers.eax, registers.ebx, registers.ecx, registers.edx };
         for (words, 0..) |word, index| {
@@ -969,7 +969,7 @@ test "IO.cpuid" {
         for ([_]u32{ 1, 0x80000000, 0x80000001, 0x80000002, 0x80000003, 0x80000004 }) |leaf| {
             try testing.expectEqual(
                 CpuidRegisters{ .eax = 0, .ebx = 0, .ecx = 0, .edx = 0 },
-                io.cpuid(leaf),
+                io.readCpuid(leaf),
             );
         }
     }

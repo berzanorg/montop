@@ -554,10 +554,10 @@ pub fn SamplerType(comptime IO: type) type {
         /// It is also `null` when the brand has no model.
         fn readCpuModel(io: *IO, cpu_model_buffer: *[cpu.brand_size_max]u8) ?[]const u8 {
             // Leaf 0x80000000 gives the highest extended leaf in `eax`.
-            if (io.cpuid(0x80000000).eax < brand_leaves[brand_leaves.len - 1]) return null;
+            if (io.readCpuid(0x80000000).eax < brand_leaves[brand_leaves.len - 1]) return null;
             var brand: [cpu.brand_size_max]u8 = undefined;
             for (brand_leaves, 0..) |leaf, leaf_index| {
-                const registers = io.cpuid(leaf);
+                const registers = io.readCpuid(leaf);
                 // Each register holds 4 bytes of the brand, the first in its low byte.
                 const words = [_]u32{ registers.eax, registers.ebx, registers.ecx, registers.edx };
                 for (words, 0..) |word, word_index| {
@@ -572,7 +572,7 @@ pub fn SamplerType(comptime IO: type) type {
         /// Linux computes it the same way (`x86_family` in `arch/x86/lib/cpu.c`).
         /// It is 0 on a CPU that is not x86_64.
         fn readCpuFamily(io: *IO) u32 {
-            const signature = io.cpuid(1).eax;
+            const signature = io.readCpuid(1).eax;
             const family = (signature >> 8) & 0xf;
             if (family != 0xf) return family;
             return family + ((signature >> 20) & 0xff);

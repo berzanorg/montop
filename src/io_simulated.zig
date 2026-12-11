@@ -1,6 +1,6 @@
 //! This file is a fake kernel for tests, with the same functions as `io_linux.zig`.
 //! It reads files from a table that the test owns and changes between calls.
-//! Its `cpuid` reads leaves from another table that the test owns.
+//! Its `readCpuid` reads leaves from another table that the test owns.
 //! Its inotify reports the folders made in the table.
 //! Its one socket connects to a fake server that the test sets.
 //! Its faults and clock come from one seed, so a run repeats exactly.
@@ -731,7 +731,7 @@ pub const IO = struct {
     /// This returns the leaf's registers from the table.
     /// A leaf not in the table gives 0 in every register.
     /// The real IO gives the same on a CPU that is not x86_64.
-    pub fn cpuid(io: *IO, leaf: u32) CpuidRegisters {
+    pub fn readCpuid(io: *IO, leaf: u32) CpuidRegisters {
         assert(io.cpuid_leaves.len <= cpuid_leaf_count_max);
         for (io.cpuid_leaves) |row| {
             if (row.leaf == leaf) return row.registers;
@@ -1879,11 +1879,11 @@ test "IO.readDeviceNumber" {
     try testing.expectEqual(null, io.readDeviceNumber("/dev/triedb2"));
 }
 
-test "IO.cpuid" {
+test "IO.readCpuid" {
     const zeros: CpuidRegisters = .{ .eax = 0, .ebx = 0, .ecx = 0, .edx = 0 };
     var io = IO.init(&.{}, .{ .seed = 1 });
     defer io.deinit();
-    try testing.expectEqual(zeros, io.cpuid(0x80000000));
+    try testing.expectEqual(zeros, io.readCpuid(0x80000000));
     // This is the most rows the table allows.
     var leaves: [cpuid_leaf_count_max]FakeCpuidLeaf = undefined;
     for (&leaves, 0..) |*leaf, index| {
@@ -1894,9 +1894,9 @@ test "IO.cpuid" {
         };
     }
     io.cpuid_leaves = &leaves;
-    try testing.expectEqual(leaves[0].registers, io.cpuid(0));
-    try testing.expectEqual(leaves[leaves.len - 1].registers, io.cpuid(leaves.len - 1));
-    try testing.expectEqual(zeros, io.cpuid(leaves.len));
+    try testing.expectEqual(leaves[0].registers, io.readCpuid(0));
+    try testing.expectEqual(leaves[leaves.len - 1].registers, io.readCpuid(leaves.len - 1));
+    try testing.expectEqual(zeros, io.readCpuid(leaves.len));
 }
 
 test "IO.clockMs" {
