@@ -604,7 +604,7 @@ pub fn SamplerType(comptime IO: type) type {
         /// The Monad services open `/dev/triedb` (`monad-execution.service` in monad-bft).
         fn openDiskStat(io: *IO, file: *File) void {
             assert(file.state == .closed);
-            const device_number = io.deviceNumber("/dev/triedb") orelse return;
+            const device_number = io.readDeviceNumber("/dev/triedb") orelse return;
             comptime assert(std.fmt.count(
                 disk_stat_path_format,
                 .{ std.math.maxInt(u32), std.math.maxInt(u32) },

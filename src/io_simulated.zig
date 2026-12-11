@@ -719,7 +719,7 @@ pub const IO = struct {
 
     /// This returns the number of a block device in the file table.
     /// A missing file, or one that is not a block device, gives `null`, like the real IO.
-    pub fn deviceNumber(io: *IO, path: [:0]const u8) ?DeviceNumber {
+    pub fn readDeviceNumber(io: *IO, path: [:0]const u8) ?DeviceNumber {
         assert(path.len > 0);
         for (io.files) |file| {
             if (!std.mem.eql(u8, file.path, path)) continue;
@@ -1860,7 +1860,7 @@ test "IO.deinit when an inotify read runs" {
     io.deinit();
 }
 
-test "IO.deviceNumber" {
+test "IO.readDeviceNumber" {
     const device_number: DeviceNumber = .{ .major = 259, .minor = 3 };
     const files = [_]FakeFile{
         .{ .path = "/dev/triedb", .contents = "", .device_number = device_number },
@@ -1869,14 +1869,14 @@ test "IO.deviceNumber" {
     };
     var io = IO.init(&files, .{ .seed = 1 });
     defer io.deinit();
-    try testing.expectEqual(device_number, io.deviceNumber("/dev/triedb"));
+    try testing.expectEqual(device_number, io.readDeviceNumber("/dev/triedb"));
     // A file that is not a block device, a removed one and a missing one give `null`.
-    try testing.expectEqual(null, io.deviceNumber("/dev/null"));
-    try testing.expectEqual(null, io.deviceNumber("/dev/gone"));
-    try testing.expectEqual(null, io.deviceNumber("/dev/other"));
+    try testing.expectEqual(null, io.readDeviceNumber("/dev/null"));
+    try testing.expectEqual(null, io.readDeviceNumber("/dev/gone"));
+    try testing.expectEqual(null, io.readDeviceNumber("/dev/other"));
     // The path must match exactly.
-    try testing.expectEqual(null, io.deviceNumber("/dev/trie"));
-    try testing.expectEqual(null, io.deviceNumber("/dev/triedb2"));
+    try testing.expectEqual(null, io.readDeviceNumber("/dev/trie"));
+    try testing.expectEqual(null, io.readDeviceNumber("/dev/triedb2"));
 }
 
 test "IO.cpuid" {

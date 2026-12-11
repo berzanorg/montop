@@ -339,7 +339,7 @@ pub const IO = struct {
     /// This returns the number of a block device, or `null` when the path is not one.
     /// It follows a symbolic link (`vfs_statx` in `fs/stat.c`).
     /// It needs no access to the device itself (`vfs_getattr` in `fs/stat.c`).
-    pub fn deviceNumber(io: *IO, path: [:0]const u8) ?DeviceNumber {
+    pub fn readDeviceNumber(io: *IO, path: [:0]const u8) ?DeviceNumber {
         _ = io;
         assert(path.len > 0);
         var statx: linux.Statx = undefined;
@@ -882,7 +882,7 @@ test "IO.openInotify when the folder is missing" {
     try testing.expectEqual(fd_probe, fd);
 }
 
-test "IO.deviceNumber" {
+test "IO.readDeviceNumber" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var io = try testInit();
     defer io.deinit();
@@ -913,7 +913,7 @@ test "IO.deviceNumber" {
         // A device number has 12 and 20 bits (`include/linux/kdev_t.h`), so each fits a `u32`.
         break .{ device_path, DeviceNumber{ .major = @intCast(major), .minor = @intCast(minor) } };
     } else return error.SkipZigTest;
-    try testing.expectEqual(device_number, io.deviceNumber(path));
+    try testing.expectEqual(device_number, io.readDeviceNumber(path));
 
     // The path `/dev/triedb` may be a symbolic link.
     var link_buffer: [64]u8 = undefined;
@@ -925,16 +925,16 @@ test "IO.deviceNumber" {
     );
     try testing.expectEqual(.SUCCESS, linux.errno(linux.symlink(path, link)));
     defer assert(linux.errno(linux.unlink(link)) == .SUCCESS);
-    try testing.expectEqual(device_number, io.deviceNumber(link));
+    try testing.expectEqual(device_number, io.readDeviceNumber(link));
 }
 
-test "IO.deviceNumber when the path is not a block device" {
+test "IO.readDeviceNumber when the path is not a block device" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var io = try testInit();
     defer io.deinit();
     // These are a character device, a folder, a plain file and a missing path.
     for ([_][:0]const u8{ "/dev/null", "/", "/proc/loadavg", "/proc/montop-missing" }) |path| {
-        try testing.expectEqual(null, io.deviceNumber(path));
+        try testing.expectEqual(null, io.readDeviceNumber(path));
     }
 }
 
