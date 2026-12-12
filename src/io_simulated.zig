@@ -26,17 +26,21 @@ comptime {
 }
 
 /// This is the most rows a file table holds.
-/// The program reads at most 177 files.
 /// A replaced file keeps its row.
-const file_count_max = 256;
+const row_count_max = 256;
 
 /// This is the most rows a CPUID table holds.
 /// The program reads leaf 1, leaf 0x80000000 and the 3 brand leaves.
 const cpuid_leaf_count_max = 5;
 
 /// This is the most files open at once.
-/// The program opens at most 186 files at once.
 const open_file_count_max = 256;
+
+comptime {
+    assert(row_count_max >= constants.file_count_max);
+    // The program opens each file, the inotify instance and the socket.
+    assert(open_file_count_max >= constants.file_count_max + 2);
+}
 
 /// This is the lowest file number.
 /// Numbers 0 to 2 are standard input, output and error.
@@ -204,7 +208,7 @@ const Inotify = struct {
     event_count: u32,
     /// This is each row's `replace_count` when the instance last saw it.
     /// It is `null` when the row was missing.
-    replace_counts_seen: [file_count_max]?u32,
+    replace_counts_seen: [row_count_max]?u32,
 
     /// This queues the event of a made folder.
     /// A full queue gets one overflow event (`fs/notify/notification.c`).
@@ -434,7 +438,7 @@ pub const IO = struct {
 
     /// This makes a fake kernel over a file table that the test owns.
     pub fn init(files: []const FakeFile, options: Options) IO {
-        assert(files.len <= file_count_max);
+        assert(files.len <= row_count_max);
         // Each path names one row, so `open` cannot miss a later one.
         for (files, 0..) |file, index| {
             for (files[index + 1 ..]) |other| assert(!std.mem.eql(u8, file.path, other.path));
@@ -774,7 +778,7 @@ pub const IO = struct {
         } else return null;
         if (io.files[row].contents == null) return null;
         return io.insertOpenFile(.{
-            // `init` keeps the table at most `file_count_max` rows, so the row fits in `u32`.
+            // `init` keeps the table at most `row_count_max` rows, so the row fits in `u32`.
             .file = .{ .row = @intCast(row), .replace_count = io.files[row].replace_count },
         });
     }
@@ -1104,8 +1108,8 @@ test "IO.init" {
 
 test "IO.init when the table has 256 rows" {
     // This is the most rows `init` allows, each with its own path.
-    var paths: [file_count_max][3:0]u8 = undefined;
-    var files: [file_count_max]FakeFile = undefined;
+    var paths: [row_count_max][3:0]u8 = undefined;
+    var files: [row_count_max]FakeFile = undefined;
     for (&paths, &files, 0..) |*path, *file, index| {
         const high: u8 = @intCast(index / 16);
         const low: u8 = @intCast(index % 16);
@@ -1114,7 +1118,7 @@ test "IO.init when the table has 256 rows" {
     }
     var io = IO.init(&files, .{ .seed = 1 });
     defer io.deinit();
-    const fd = io.open(&paths[file_count_max - 1]).?;
+    const fd = io.open(&paths[row_count_max - 1]).?;
     defer io.close(fd);
     var buffer: [1]u8 = undefined;
     try testing.expectEqual(1, io.read(fd, &buffer));

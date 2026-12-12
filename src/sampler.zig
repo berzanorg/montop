@@ -302,18 +302,14 @@ const FileKind = enum {
     }
 };
 
-/// This is the most files a tick can read.
-const file_count_max = sum: {
-    var sum: u32 = 0;
-    for (std.enums.values(FileKind)) |kind| sum += kind.count();
-    break :sum sum;
-};
+const file_count_max = constants.file_count_max;
 
 comptime {
+    var file_count: u32 = 0;
+    for (std.enums.values(FileKind)) |kind| file_count += kind.count();
+    assert(file_count == file_count_max);
     // A slot is a `u16` in `UserData`.
     assert(file_count_max <= std.math.maxInt(u16));
-    // A tick queues at most one read per file, and the inotify read.
-    assert(file_count_max + 1 <= constants.submission_entry_count);
     // `completeFile` takes each slot from `calculateSlotFirst` on as a cgroup file.
     assert(FileKind.cgroup.calculateSlotFirst() + FileKind.cgroup.count() == file_count_max);
 }

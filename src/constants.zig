@@ -20,9 +20,20 @@ comptime {
     assert(sample_count_max >= 2);
 }
 
+/// This is the most files a tick reads.
+/// It is 128 CPU frequencies, 3 cgroup files for each of 14 units, and 8 machine files.
+pub const file_count_max = 178;
+
+/// This is the most operations in use at once.
+/// It is a read of each file, the inotify read and one socket request.
+pub const operation_count_max = file_count_max + 2;
+
 /// This is the size of the submission queue.
-/// It is the smallest power of two above 188, the most operations in use at once.
 pub const submission_entry_count = 256;
+
+comptime {
+    assert(submission_entry_count == std.math.ceilPowerOfTwoAssert(u32, operation_count_max));
+}
 
 /// This is the size of the completion queue.
 /// The kernel makes it twice the submission queue by default (`io_uring/io_uring.c`).
