@@ -24,7 +24,7 @@ Follow these rules, based on [TigerStyle](https://tigerstyle.dev) and
 
 - Think first, and commit only correct work.
 - Put one thing in each commit, with its documentation and tests.
-- Run `nix flake check` before every commit.
+- Format, build, and test before every commit.
 - Sign every commit and every tag.
 - Keep the history of `main` linear, with no merge commits.
 - Tag a release with its version, like `0.1.0`.

@@ -1,9 +1,11 @@
 # Testing
 
+Enter `nix develop` to get the development tools.
+
 Run the tests, tidy included:
 
 ```console
-nix develop -c zig build test
+zig build test
 ```
 
 This runs the tests on this machine. The Linux tests in [`src/io_linux.zig`](../src/io_linux.zig)
@@ -18,17 +20,18 @@ scp zig-out/test/unit_tests_linux HOST:/tmp/ && ssh HOST /tmp/unit_tests_linux
 On a Mac, build the tests for Arm and run them in a Linux container:
 
 ```console
-nix develop -c zig build test -Dlinux-test-arch=aarch64
-container run --rm --volume "$PWD/zig-out/test:/work" busybox:1.37 /work/unit_tests_linux
+zig build test -Dlinux-test-arch=aarch64
+container system start
+container run --rm --volume "$PWD/zig-out/test:/work" busybox /work/unit_tests_linux
 ```
 
 The tests pass when the last line is `All N tests passed.`, with no test skipped.
 
-Build, test, and check the formatting before every commit:
+Before every commit:
 
-```console
-nix flake check
-```
+- Run `treefmt` to format the changed files.
+- Run `zig build` to check that montop compiles.
+- Run `zig build test` to check that the tests pass.
 
 ## Simulator
 
@@ -37,7 +40,7 @@ kernel and fake files from a seed, with no real time, and checks each sample. Th
 `zig build test` runs a few fixed seeds for a short time. For a longer run of one seed:
 
 ```console
-nix develop -c zig build simulator -- --ticks=1000 --seed=42
+zig build simulator -- --ticks=1000 --seed=42
 ```
 
 - Set the run length with `--ticks=N`. The default is 345,600 ticks, one simulated day.
