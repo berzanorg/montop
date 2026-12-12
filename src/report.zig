@@ -45,6 +45,7 @@ pub const Report = struct {
     pub fn fromHistory(history: *const History) Report {
         // Every tick pushes its sample before it builds its report.
         const sample = &history.sample_newest.?;
+        const response_newest = if (history.response_newest) |*response| response else null;
         var report: Report = .{
             .montop_version = montop_version,
             .cpu = .fromSamples(history.cpuSamples(), .{
@@ -60,11 +61,25 @@ pub const Report = struct {
             .network = .fromSamples(history.networkSamples(), .{
                 .baseline = history.link_stats_baseline,
             }),
-            .triedb = buildTriedb(history),
+            // The sizes come from the node, and the rates from the kernel.
+            .triedb = .fromSamples(history.diskStatSamples(), .{
+                .disk_size_total = if (response_newest) |now|
+                    now.metrics.get(.monad_triedb_disk_capacity_bytes)
+                else
+                    null,
+                .disk_size_used = if (response_newest) |now|
+                    now.metrics.get(.monad_triedb_disk_used_bytes)
+                else
+                    null,
+            }),
             .services = undefined,
             .service_count_running = 0,
             .others = undefined,
-            .node = buildNode(history),
+            .node = if (response_newest) |now| .fromMetrics(now, .{
+                .baseline = &history.metrics_baseline,
+                .window_start = history.findMetricsWindowStart(),
+                .block_change_uptime_us = history.block_change_uptime_us,
+            }) else null,
         };
         report.addServices(history, sample);
         report.others = .fromServices(report.servicesRunning(), .{
@@ -97,31 +112,6 @@ pub const Report = struct {
         service.sort(report.services[0..report.service_count_running]);
     }
 };
-
-/// This takes the sizes from the node and the rates from the kernel.
-fn buildTriedb(history: *const History) Triedb {
-    const metrics_newest = if (history.response_newest) |*response| &response.metrics else null;
-    return .fromSamples(history.diskStatSamples(), .{
-        .disk_size_total = if (metrics_newest) |now|
-            now.get(.monad_triedb_disk_capacity_bytes)
-        else
-            null,
-        .disk_size_used = if (metrics_newest) |now|
-            now.get(.monad_triedb_disk_used_bytes)
-        else
-            null,
-    });
-}
-
-/// This returns `null` without a response in this tick.
-fn buildNode(history: *const History) ?Node {
-    const response = if (history.response_newest) |*response| response else return null;
-    return .fromMetrics(response, .{
-        .baseline = &history.metrics_baseline,
-        .window_start = history.findMetricsWindowStart(),
-        .block_change_uptime_us = history.block_change_uptime_us,
-    });
-}
 
 const placeholders_none: [cpu.cpu_count_max]?cpu.FrequencyPlaceholders = @splat(null);
 
