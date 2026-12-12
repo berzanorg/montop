@@ -104,6 +104,30 @@ pub const IO = struct {
         entry.user_data = @bitCast(user_data);
     }
 
+    /// This queues a send on a connected socket.
+    /// The buffer must stay unchanged until the completion is taken.
+    /// io_uring sends with `MSG_NOSIGNAL` (`io_uring/net.c`).
+    /// A broken connection gives `EPIPE` without `SIGPIPE`.
+    pub fn queueSend(io: *IO, user_data: UserData, fd: i32, buffer: []const u8) void {
+        assert(buffer.len > 0);
+        assert(buffer.len <= std.math.maxInt(i32));
+        const entry = io.enqueue(user_data, fd);
+        entry.prep_send(fd, buffer, 0);
+        entry.user_data = @bitCast(user_data);
+    }
+
+    /// This queues a receive on a connected socket.
+    /// The buffer must stay unchanged until the completion is taken.
+    /// It waits by `poll` until bytes or the peer's end come (`io_uring/poll.c`).
+    /// A result of 0 means the peer closed.
+    pub fn queueReceive(io: *IO, user_data: UserData, fd: i32, buffer: []u8) void {
+        assert(buffer.len > 0);
+        assert(buffer.len <= std.math.maxInt(u32));
+        const entry = io.enqueue(user_data, fd);
+        entry.prep_recv(fd, buffer, 0);
+        entry.user_data = @bitCast(user_data);
+    }
+
     /// This cancels the operation of `fd` that waits in the kernel.
     /// A canceled operation reports `-ECANCELED`.
     /// A racing completion can keep its result (`io_poll_cancel` in `io_uring/poll.c`).
@@ -436,8 +460,8 @@ fn openPipe() ![2]i32 {
     return fds;
 }
 
-/// This writes all the bytes to a pipe.
-fn writePipe(fd: i32, bytes: []const u8) !void {
+/// This writes all the bytes to a pipe or a socket.
+fn writeBytes(fd: i32, bytes: []const u8) !void {
     const result = linux.write(fd, bytes.ptr, bytes.len);
     try testing.expectEqual(.SUCCESS, linux.errno(result));
     try testing.expectEqual(bytes.len, result);
@@ -476,6 +500,28 @@ fn testConnect(io: *IO, address: *const Address) !i32 {
     try testing.expectEqual(UserData{ .operation = .socket }, completion.user_data);
     try testing.expectEqual(0, completion.result);
     return fd;
+}
+
+/// This takes a connection that the listener holds.
+fn acceptSocket(listener: i32) !i32 {
+    const result = linux.accept4(listener, null, null, linux.SOCK.CLOEXEC);
+    try testing.expectEqual(.SUCCESS, linux.errno(result));
+    assert(result <= std.math.maxInt(i32));
+    return @intCast(result);
+}
+
+/// This closes a socket with a reset (`tcp_close` in `net/ipv4/tcp.c`).
+fn closeWithReset(io: *IO, fd: i32) !void {
+    const linger: linux.linger = .{ .onoff = 1, .linger = 0 };
+    const result = linux.setsockopt(
+        fd,
+        linux.SOL.SOCKET,
+        linux.SO.LINGER,
+        std.mem.asBytes(&linger),
+        @sizeOf(linux.linger),
+    );
+    try testing.expectEqual(.SUCCESS, linux.errno(result));
+    io.close(fd);
 }
 
 /// This is the result of an operation that failed with `errno`.
@@ -565,6 +611,143 @@ test "IO.queueConnect when nothing listens" {
     try testing.expectEqual(0, io.in_flight_count);
 }
 
+test "IO.queueSend" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const listener, const address = try openListeningSocket(&io, 1);
+    defer io.close(listener);
+    const fd = try testConnect(&io, &address);
+    defer io.close(fd);
+    const server = try acceptSocket(listener);
+    defer io.close(server);
+
+    const request = "GET /metrics HTTP/1.1\r\n\r\n";
+    io.queueSend(.{ .operation = .socket }, fd, request);
+    const completion = try testTake(&io);
+    try expectNoWorker(&io);
+    try testing.expectEqual(UserData{ .operation = .socket }, completion.user_data);
+    try testing.expectEqual(@as(i32, request.len), completion.result);
+    var buffer: [64]u8 = undefined;
+    const result = linux.read(server, &buffer, buffer.len);
+    try testing.expectEqual(.SUCCESS, linux.errno(result));
+    try testing.expectEqualStrings(request, buffer[0..result]);
+}
+
+test "IO.queueSend when the peer ends" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // A send after a close still goes.
+    // The peer answers it with a reset (`net/ipv4/tcp_minisocks.c`).
+    // A receive then gives 0 (`tcp_recvmsg_locked` in `net/ipv4/tcp.c`).
+    // After a close, the receive finds the close first.
+    // After a reset, the send already took the error.
+    const cases = [_]struct { reset: bool, send_result: i32 }{
+        .{ .reset = false, .send_result = 3 },
+        .{ .reset = true, .send_result = buildResultFailed(.CONNRESET) },
+    };
+    for (cases) |case| {
+        var io = try testInit();
+        defer io.deinit();
+        const listener, const address = try openListeningSocket(&io, 1);
+        defer io.close(listener);
+        const fd = try testConnect(&io, &address);
+        defer io.close(fd);
+        const server = try acceptSocket(listener);
+        if (case.reset) try closeWithReset(&io, server) else io.close(server);
+
+        io.queueSend(.{ .operation = .socket }, fd, "GET");
+        try testing.expectEqual(case.send_result, (try testTake(&io)).result);
+        var buffer: [8]u8 = undefined;
+        io.queueReceive(.{ .operation = .socket }, fd, &buffer);
+        try testing.expectEqual(0, (try testTake(&io)).result);
+        try expectNoWorker(&io);
+    }
+}
+
+test "IO.queueReceive" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const listener, const address = try openListeningSocket(&io, 1);
+    defer io.close(listener);
+    const fd = try testConnect(&io, &address);
+    defer io.close(fd);
+    const server = try acceptSocket(listener);
+    defer io.close(server);
+
+    var buffer: [4]u8 = undefined;
+    io.queueReceive(.{ .operation = .socket }, fd, &buffer);
+    io.submit();
+    try testing.expectEqual(null, io.take());
+    try expectNoWorker(&io);
+    try writeBytes(server, "abcde");
+    const first = try testTake(&io);
+    try testing.expectEqual(UserData{ .operation = .socket }, first.user_data);
+    try testing.expectEqual(4, first.result);
+    try testing.expectEqualStrings("abcd", &buffer);
+    // The last byte waits in the socket.
+    // So the next receive is done at the submit.
+    io.queueReceive(.{ .operation = .socket }, fd, &buffer);
+    io.submit();
+    try testing.expectEqual(1, io.take().?.result);
+    try testing.expectEqual('e', buffer[0]);
+    try expectNoWorker(&io);
+    try testing.expectEqual(0, io.in_flight_count);
+}
+
+test "IO.queueReceive when the peer ends" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const cases = [_]struct { reset: bool, result: i32 }{
+        .{ .reset = false, .result = 0 },
+        .{ .reset = true, .result = buildResultFailed(.CONNRESET) },
+    };
+    for (cases) |case| {
+        var io = try testInit();
+        defer io.deinit();
+        const listener, const address = try openListeningSocket(&io, 1);
+        defer io.close(listener);
+        const fd = try testConnect(&io, &address);
+        defer io.close(fd);
+        const server = try acceptSocket(listener);
+
+        var buffer: [8]u8 = undefined;
+        {
+            errdefer io.close(server);
+            io.queueReceive(.{ .operation = .socket }, fd, &buffer);
+            io.submit();
+            try testing.expectEqual(null, io.take());
+        }
+        if (case.reset) try closeWithReset(&io, server) else io.close(server);
+        try testing.expectEqual(case.result, (try testTake(&io)).result);
+        try expectNoWorker(&io);
+    }
+}
+
+test "IO.cancelSync" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const listener, const address = try openListeningSocket(&io, 1);
+    defer io.close(listener);
+    const fd = try testConnect(&io, &address);
+    defer io.close(fd);
+    const server = try acceptSocket(listener);
+    defer io.close(server);
+
+    var buffer: [8]u8 = undefined;
+    io.queueReceive(.{ .operation = .socket }, fd, &buffer);
+    io.submit();
+    try testing.expectEqual(null, io.take());
+    io.cancelSync(fd);
+    // The completion is posted when the call returns.
+    const completion = io.take().?;
+    try expectNoWorker(&io);
+    try testing.expectEqual(UserData{ .operation = .socket }, completion.user_data);
+    try testing.expectEqual(buildResultFailed(.CANCELED), completion.result);
+    try testing.expectEqual(null, io.take());
+    try testing.expectEqual(0, io.in_flight_count);
+}
+
 test "IO.cancelSync when the connect waits" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var io = try testInit();
@@ -636,7 +819,7 @@ test "IO.submit" {
     const fds = try openPipe();
     defer io.close(fds[0]);
     defer io.close(fds[1]);
-    try writePipe(fds[1], "abc");
+    try writeBytes(fds[1], "abc");
 
     var buffer: [8]u8 = undefined;
     io.queueRead(.{ .operation = .file_read, .slot = 7, .generation = 9 }, fds[0], &buffer);

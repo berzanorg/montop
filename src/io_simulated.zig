@@ -2,7 +2,7 @@
 //! It reads files from a table that the test owns and changes between calls.
 //! Its `readCpuid` reads leaves from another table that the test owns.
 //! Its inotify reports the folders made in the table.
-//! Its one socket connects to a fake server that the test sets.
+//! Its one socket talks to a fake server that the test sets.
 //! Its faults and clock come from one seed, so a run repeats exactly.
 
 const std = @import("std");
@@ -58,6 +58,9 @@ const result_too_small = -@as(i32, @backingInt(linux.E.INVAL));
 /// This is the result of a connect that the server refuses.
 const result_refused = -@as(i32, @backingInt(linux.E.CONNREFUSED));
 
+/// This is the result of the first send or receive after a reset (`net/ipv4/tcp_input.c`).
+const result_reset = -@as(i32, @backingInt(linux.E.CONNRESET));
+
 /// This is the result of a request that `cancelSync` ended.
 const result_canceled = -@as(i32, @backingInt(linux.E.CANCELED));
 
@@ -69,7 +72,7 @@ pub const inotify_event_count_max = 4;
 /// A value made from bytes the read did not write shows this byte.
 const junk = 0xaa;
 
-/// This is the most bytes one read copies.
+/// This is the most bytes one read or receive copies.
 /// It is `MAX_RW_COUNT` with 4 KiB pages.
 /// Linux cuts every read to it (`include/linux/fs.h`, `lib/iov_iter.c`).
 const read_size_max = (1 << 31) - 4096;
@@ -96,10 +99,26 @@ pub const FakeCpuidLeaf = struct { leaf: u32, registers: CpuidRegisters };
 /// It is copied when the kernel takes a connect, so a change applies to the next connection.
 pub const FakeServer = struct {
     connect: Connect = .accept,
+    /// These bytes are the reply to each send.
+    /// The bytes need not be HTTP.
+    /// A server with no bytes never replies.
+    response: []const u8 = "",
+    /// This is the most bytes one receive gives.
+    /// By default a receive gives every byte that fits.
+    piece_size_max: u32 = std.math.maxInt(u32),
+    /// This ends the connection once the server sent `size` bytes in all.
+    end: ?End = null,
 
     /// This is what the server does with a connect.
     /// A server whose queue is full lets the connect wait.
     pub const Connect = enum { accept, refuse, hang };
+
+    /// This is how and when the server ends the connection.
+    /// The end arrives with the last bytes.
+    /// After a close, a send still goes.
+    /// Then a receive gives 0.
+    /// After a reset, the next send or receive gives `ECONNRESET`.
+    pub const End = struct { size: u64, reset: bool };
 };
 
 /// This is the version of a file that a ring read copied.
@@ -136,6 +155,9 @@ pub const Options = struct {
     /// It is drawn per connect.
     /// It does not delay a connect to a server that hangs.
     connect_slow: Chance = .never,
+    /// This makes the reply to a send arrive 1 ms to 2 ticks later, like a busy server.
+    /// It is drawn per send.
+    reply_slow: Chance = .never,
     /// This makes the kernel take only the first queued requests, like when it has no memory.
     /// It is drawn per submit.
     submit_partial: Chance = .never,
@@ -259,9 +281,9 @@ const Request = struct {
     /// (`io_assign_file` in `io_uring/io_uring.c`).
     open_file: OpenFile,
     /// This is the time a file read or a connect is done.
+    /// For a receive, it is the time its bytes arrive.
     /// It is set when the kernel takes the request.
-    /// An inotify read, or a connect to a server that hangs, has no clock deadline.
-    /// Then it is the largest time.
+    /// Without a clock deadline, it is the largest time.
     ready_ms: u64,
     /// This is set when the request is done.
     result: i32,
@@ -272,13 +294,75 @@ const Request = struct {
     const Kind = union(enum) {
         read: []u8,
         connect: *const Address,
+        send: []const u8,
+        receive: []u8,
     };
 };
 
-/// This is the one socket.
+/// This is the one socket and its connection to the fake server.
 const Socket = struct {
     /// This is the server as it was when the kernel took the connect, or `null` before.
     server: ?FakeServer,
+    /// This counts the bytes the server sent in its replies.
+    replied_size: u64,
+    /// This counts the bytes that receives gave.
+    received_size: u64,
+    /// This is the time the last reply arrives.
+    arrival_ms: u64,
+    /// This is set when a send or a receive reported the server's end.
+    /// The program closes the socket then.
+    is_end_reported: bool,
+
+    /// This says if the server's end arrived.
+    fn isEnded(socket: *const Socket, clock_ms: u64) bool {
+        const end = socket.server.?.end orelse return false;
+        return socket.replied_size == end.size and clock_ms >= socket.arrival_ms;
+    }
+
+    /// This returns the result of a send of `size` bytes.
+    /// Its reply arrives at `arrival_ms`.
+    /// A send is always whole.
+    fn send(socket: *Socket, size: i32, clock_ms: u64, arrival_ms: u64) i32 {
+        assert(size > 0);
+        assert(arrival_ms >= clock_ms);
+        // The program receives the whole reply before it sends again.
+        assert(socket.received_size == socket.replied_size);
+        const server = socket.server.?;
+        if (socket.isEnded(clock_ms)) {
+            if (!server.end.?.reset) return size;
+            socket.is_end_reported = true;
+            return result_reset;
+        }
+        var reply_size: u64 = server.response.len;
+        if (server.end) |end| reply_size = @min(reply_size, end.size - socket.replied_size);
+        socket.replied_size += reply_size;
+        socket.arrival_ms = arrival_ms;
+        return size;
+    }
+
+    /// This returns the result of a receive, or `null` while it waits.
+    /// It copies the arrived bytes that no receive gave yet.
+    fn receive(socket: *Socket, buffer: []u8, clock_ms: u64) ?i32 {
+        const server = socket.server.?;
+        // A piece of 0 bytes would read as the server's close.
+        assert(server.piece_size_max > 0);
+        const is_arrived = clock_ms >= socket.arrival_ms;
+        const waiting_size = if (is_arrived) socket.replied_size - socket.received_size else 0;
+        if (waiting_size == 0) {
+            if (!socket.isEnded(clock_ms)) return null;
+            socket.is_end_reported = true;
+            return if (server.end.?.reset) result_reset else 0;
+        }
+        const size = @min(buffer.len, waiting_size, server.piece_size_max, read_size_max);
+        // A reply starts at offset 0 of `response`.
+        // The `send` call asserts that the last reply was received.
+        const start = socket.received_size % server.response.len;
+        assert(start + size <= server.response.len);
+        @memcpy(buffer[0..size], server.response[start..][0..size]);
+        socket.received_size += size;
+        comptime assert(read_size_max <= std.math.maxInt(i32));
+        return @intCast(size);
+    }
 };
 
 /// This is the range `[start, end)` of a pending request's bytes.
@@ -289,8 +373,9 @@ const Span = struct {
 
     fn fromRequest(request: *const Request) Span {
         const bytes: []const u8 = switch (request.kind) {
-            .read => |buffer| buffer,
+            .read, .receive => |buffer| buffer,
             .connect => |address| std.mem.asBytes(address),
+            .send => |buffer| buffer,
         };
         assert(bytes.len > 0);
         return .{ .start = @intFromPtr(bytes.ptr), .end = @intFromPtr(bytes.ptr) + bytes.len };
@@ -413,6 +498,33 @@ pub const IO = struct {
         io.queue(user_data, fd, .{ .connect = address });
     }
 
+    /// This queues a send on the connected socket.
+    pub fn queueSend(io: *IO, user_data: UserData, fd: i32, buffer: []const u8) void {
+        assert(buffer.len > 0);
+        assert(buffer.len <= std.math.maxInt(i32));
+        // The `calculateOpenFileIndex` call asserts that the number is open.
+        assert(io.open_files[io.calculateOpenFileIndex(fd)].? == .socket);
+        assert(io.socket.?.server.?.connect == .accept);
+        assert(!io.socket.?.is_end_reported);
+        assert(user_data.operation == .socket);
+        assert(user_data.slot == 0);
+        io.queue(user_data, fd, .{ .send = buffer });
+    }
+
+    /// This queues a receive on the connected socket and fills its buffer with `junk`.
+    pub fn queueReceive(io: *IO, user_data: UserData, fd: i32, buffer: []u8) void {
+        assert(buffer.len > 0);
+        assert(buffer.len <= std.math.maxInt(u32));
+        // The `calculateOpenFileIndex` call asserts that the number is open.
+        assert(io.open_files[io.calculateOpenFileIndex(fd)].? == .socket);
+        assert(io.socket.?.server.?.connect == .accept);
+        assert(!io.socket.?.is_end_reported);
+        assert(user_data.operation == .socket);
+        assert(user_data.slot == 0);
+        @memset(buffer, junk);
+        io.queue(user_data, fd, .{ .receive = buffer });
+    }
+
     /// This cancels the running request of the socket.
     /// That request ends with `-ECANCELED`.
     /// Linux posts that completion by task work before the call returns
@@ -484,14 +596,28 @@ pub const IO = struct {
                 .file => taken.ready_ms = io.drawReadyMs(io.options.read_slow),
                 .inotify => taken.ready_ms = std.math.maxInt(u64),
                 .socket => {
-                    assert(taken.kind == .connect);
                     const socket = &io.socket.?;
-                    assert(socket.server == null);
-                    socket.server = io.server;
-                    taken.ready_ms = switch (io.server.connect) {
-                        .accept, .refuse => io.drawReadyMs(io.options.connect_slow),
-                        .hang => std.math.maxInt(u64),
-                    };
+                    switch (taken.kind) {
+                        // The `queueRead` call asserts that a read never lands on the socket.
+                        .read => unreachable,
+                        .connect => {
+                            assert(socket.server == null);
+                            socket.server = io.server;
+                            taken.ready_ms = switch (io.server.connect) {
+                                .accept, .refuse => io.drawReadyMs(io.options.connect_slow),
+                                .hang => std.math.maxInt(u64),
+                            };
+                        },
+                        .send => taken.ready_ms = io.clock_ms,
+                        .receive => if (socket.received_size < socket.replied_size) {
+                            taken.ready_ms = socket.arrival_ms;
+                        } else {
+                            // The end arrives with the last bytes.
+                            const never_ms = std.math.maxInt(u64);
+                            assert(socket.isEnded(io.clock_ms) == socket.isEnded(never_ms));
+                            taken.ready_ms = never_ms;
+                        },
+                    }
                 },
             }
         }
@@ -577,13 +703,28 @@ pub const IO = struct {
                 running.result = inotify.read(running.kind.read);
             },
             .socket => {
-                if (running.ready_ms > io.clock_ms) return false;
                 // The `close` call asserts that no request of a closed socket runs.
-                switch (io.socket.?.server.?.connect) {
-                    .accept => running.result = 0,
-                    .refuse => running.result = result_refused,
-                    // A connect to a server that hangs is never ready.
-                    .hang => unreachable,
+                const socket = &io.socket.?;
+                switch (running.kind) {
+                    // The `queueRead` call asserts that a read never lands on the socket.
+                    .read => unreachable,
+                    .connect => {
+                        if (running.ready_ms > io.clock_ms) return false;
+                        running.result = switch (socket.server.?.connect) {
+                            .accept => 0,
+                            .refuse => result_refused,
+                            // A connect to a server that hangs is never ready.
+                            .hang => unreachable,
+                        };
+                    },
+                    .send => |buffer| {
+                        const arrival_ms = io.drawReadyMs(io.options.reply_slow);
+                        // The `queueSend` call asserts that the size fits.
+                        running.result = socket.send(@intCast(buffer.len), io.clock_ms, arrival_ms);
+                    },
+                    .receive => |buffer| {
+                        running.result = socket.receive(buffer, io.clock_ms) orelse return false;
+                    },
                 }
             },
         }
@@ -645,7 +786,13 @@ pub const IO = struct {
         assert(io.socket == null);
         if (io.drawFault(io.options.socket_fail)) return null;
         const fd = io.insertOpenFile(.socket);
-        io.socket = .{ .server = null };
+        io.socket = .{
+            .server = null,
+            .replied_size = 0,
+            .received_size = 0,
+            .arrival_ms = 0,
+            .is_end_reported = false,
+        };
         return fd;
     }
 
@@ -867,6 +1014,27 @@ fn testConnect(io: *IO) !i32 {
     io.submit();
     try testing.expectEqual(Completion{ .user_data = test_user_data, .result = 0 }, io.take().?);
     return fd;
+}
+
+/// This is the request that the tests send.
+const test_request = "GET";
+
+/// This is the result of a whole send of the request.
+const test_request_size: i32 = test_request.len;
+
+/// This sends the request and returns the result.
+fn testSend(io: *IO, fd: i32) i32 {
+    io.queueSend(test_user_data, fd, test_request);
+    io.submit();
+    return io.take().?.result;
+}
+
+/// This receives once, or returns `null` while the receive waits.
+fn testReceive(io: *IO, fd: i32, buffer: []u8) ?i32 {
+    io.queueReceive(test_user_data, fd, buffer);
+    io.submit();
+    const completion = io.take() orelse return null;
+    return completion.result;
 }
 
 /// This cancels the waiting request of the socket and checks its completion.
@@ -1127,6 +1295,206 @@ test "IO.queueConnect when the server changes" {
     io.options.submit_partial = .never;
     io.submit();
     try testing.expectEqual(0, io.take().?.result);
+}
+
+test "IO.queueSend" {
+    var io = IO.init(&.{}, .{ .seed = 1 });
+    defer io.deinit();
+    io.server = .{ .response = "ab" };
+    const fd = try testConnect(&io);
+    defer io.close(fd);
+
+    // The send is whole and done at the submit.
+    // Each request gets one response.
+    var buffer: [8]u8 = undefined;
+    for (0..2) |_| {
+        try testing.expectEqual(test_request_size, testSend(&io, fd));
+        try testing.expectEqual(2, testReceive(&io, fd, &buffer));
+        try testing.expectEqualStrings("ab", buffer[0..2]);
+    }
+}
+
+test "IO.queueSend when the server ends" {
+    // The server ends at once, or after its first reply.
+    // A send after a close still goes.
+    // Then a receive gives 0.
+    const cases = [_]struct { size: u64, reset: bool, result: i32 }{
+        .{ .size = 0, .reset = false, .result = test_request_size },
+        .{ .size = 0, .reset = true, .result = result_reset },
+        .{ .size = 2, .reset = false, .result = test_request_size },
+        .{ .size = 2, .reset = true, .result = result_reset },
+    };
+    for (cases) |case| {
+        var io = IO.init(&.{}, .{ .seed = 1 });
+        defer io.deinit();
+        io.server = .{ .response = "ab", .end = .{ .size = case.size, .reset = case.reset } };
+        const fd = try testConnect(&io);
+        defer io.close(fd);
+
+        var buffer: [8]u8 = undefined;
+        if (case.size > 0) {
+            try testing.expectEqual(test_request_size, testSend(&io, fd));
+            try testing.expectEqual(2, testReceive(&io, fd, &buffer));
+        }
+        try testing.expectEqual(case.result, testSend(&io, fd));
+        if (!case.reset) try testing.expectEqual(0, testReceive(&io, fd, &buffer));
+        try testing.expect(io.socket.?.is_end_reported);
+    }
+}
+
+test "IO.queueReceive" {
+    var io = IO.init(&.{}, .{ .seed = 1 });
+    defer io.deinit();
+    io.server = .{ .response = "abc" };
+    const fd = try testConnect(&io);
+    defer io.close(fd);
+    try testing.expectEqual(test_request_size, testSend(&io, fd));
+
+    // The buffer holds junk until the receive is done.
+    var buffer: [8]u8 = undefined;
+    io.queueReceive(test_user_data, fd, &buffer);
+    try testing.expectEqualSlices(u8, &@as([8]u8, @splat(junk)), &buffer);
+    io.submit();
+    try testing.expectEqual(Completion{ .user_data = test_user_data, .result = 3 }, io.take().?);
+    try testing.expectEqualSlices(u8, "abc" ++ @as([5]u8, @splat(junk)), &buffer);
+    // With no new request, the next receive waits.
+    try testing.expectEqual(null, testReceive(&io, fd, &buffer));
+    try testing.expectEqualSlices(u8, &@as([8]u8, @splat(junk)), &buffer);
+    try testCancel(&io, fd);
+}
+
+test "IO.queueReceive when the server sends pieces" {
+    // A piece of 1 KiB leaves 1 byte of this response.
+    // Its bytes differ.
+    // So a piece from the wrong place fails.
+    var response: [1025]u8 = undefined;
+    for (&response, 0..) |*byte, index| byte.* = std.ascii.lowercase[index % 26];
+    const cases = [_]struct { piece_size_max: u32, buffer_size: usize, sizes: [2]u16 }{
+        .{ .piece_size_max = 1, .buffer_size = 2048, .sizes = .{ 1, 1 } },
+        .{ .piece_size_max = 2, .buffer_size = 2048, .sizes = .{ 2, 2 } },
+        .{ .piece_size_max = 1025, .buffer_size = 1024, .sizes = .{ 1024, 1 } },
+        .{ .piece_size_max = 1024, .buffer_size = 2048, .sizes = .{ 1024, 1 } },
+        .{ .piece_size_max = 1024, .buffer_size = 100, .sizes = .{ 100, 100 } },
+    };
+    for (cases) |case| {
+        var io = IO.init(&.{}, .{ .seed = 1 });
+        defer io.deinit();
+        io.server = .{ .response = &response, .piece_size_max = case.piece_size_max };
+        const fd = try testConnect(&io);
+        defer io.close(fd);
+        try testing.expectEqual(test_request_size, testSend(&io, fd));
+
+        var buffer: [2048]u8 = undefined;
+        var offset: usize = 0;
+        for (case.sizes) |size| {
+            const result: i32 = size;
+            try testing.expectEqual(result, testReceive(&io, fd, buffer[0..case.buffer_size]));
+            try testing.expectEqualSlices(u8, response[offset..][0..size], buffer[0..size]);
+            offset += size;
+        }
+    }
+}
+
+test "IO.queueReceive when the server ends" {
+    // The response has 5 bytes.
+    // The first receive gives `size` bytes, unless `size` is 0.
+    // The next receive gives `result`.
+    const cases = [_]struct { end: ?FakeServer.End, size: u8, result: ?i32 }{
+        .{ .end = .{ .size = 0, .reset = false }, .size = 0, .result = 0 },
+        .{ .end = .{ .size = 4, .reset = false }, .size = 4, .result = 0 },
+        .{ .end = .{ .size = 5, .reset = false }, .size = 5, .result = 0 },
+        .{ .end = .{ .size = 6, .reset = false }, .size = 5, .result = null },
+        .{ .end = .{ .size = 4, .reset = true }, .size = 4, .result = result_reset },
+        .{ .end = null, .size = 5, .result = null },
+    };
+    for (cases) |case| {
+        var io = IO.init(&.{}, .{ .seed = 1 });
+        defer io.deinit();
+        io.server = .{ .response = "abcde", .end = case.end };
+        const fd = try testConnect(&io);
+        defer io.close(fd);
+        try testing.expectEqual(test_request_size, testSend(&io, fd));
+
+        var buffer: [8]u8 = undefined;
+        if (case.size > 0) {
+            try testing.expectEqual(@as(?i32, case.size), testReceive(&io, fd, &buffer));
+            try testing.expectEqualStrings("abcde"[0..case.size], buffer[0..case.size]);
+        }
+        const result = testReceive(&io, fd, &buffer);
+        try testing.expectEqual(case.result, result);
+        if (result == null) try testCancel(&io, fd);
+    }
+}
+
+test "IO.queueReceive when the server ends in the second response" {
+    var io = IO.init(&.{}, .{ .seed = 1 });
+    defer io.deinit();
+    io.server = .{ .response = "abcde", .end = .{ .size = 6, .reset = false } };
+    const fd = try testConnect(&io);
+    defer io.close(fd);
+
+    var buffer: [8]u8 = undefined;
+    try testing.expectEqual(test_request_size, testSend(&io, fd));
+    try testing.expectEqual(5, testReceive(&io, fd, &buffer));
+    try testing.expectEqualStrings("abcde", buffer[0..5]);
+    try testing.expectEqual(test_request_size, testSend(&io, fd));
+    try testing.expectEqual(1, testReceive(&io, fd, &buffer));
+    try testing.expectEqualStrings("a", buffer[0..1]);
+    try testing.expectEqual(0, testReceive(&io, fd, &buffer));
+}
+
+test "IO.queueReceive when the reply is slow" {
+    // The reply arrives at the submit, at the end of the first wait, or 1 ms after it.
+    const cases = [_]struct { delay_ms: u64, wait_count: u32 }{
+        .{ .delay_ms = 0, .wait_count = 0 },
+        .{ .delay_ms = 20, .wait_count = 1 },
+        .{ .delay_ms = 21, .wait_count = 2 },
+    };
+    for (cases) |case| {
+        var io = IO.init(&.{}, .{ .seed = 1, .reply_slow = .always });
+        defer io.deinit();
+        // The server ends with its reply.
+        // So the end is late too.
+        io.server = .{ .response = "ab", .end = .{ .size = 2, .reset = false } };
+        const fd = try testConnect(&io);
+        defer io.close(fd);
+        const start_ms = io.readClockMs();
+        try testing.expectEqual(test_request_size, testSend(&io, fd));
+        const arrival_ms = io.socket.?.arrival_ms;
+        try testing.expect(arrival_ms >= start_ms + 1);
+        try testing.expect(arrival_ms <= start_ms + 2 * constants.tick_ms);
+
+        io.socket.?.arrival_ms = start_ms + case.delay_ms;
+        var buffer: [8]u8 = undefined;
+        io.queueReceive(test_user_data, fd, &buffer);
+        io.submit();
+        for (0..case.wait_count) |_| {
+            try testing.expectEqual(null, io.take());
+            try testing.expectEqualSlices(u8, &@as([8]u8, @splat(junk)), &buffer);
+            io.submitAndWait(20);
+        }
+        try testing.expectEqual(start_ms + case.delay_ms, io.readClockMs());
+        try testing.expectEqual(2, io.take().?.result);
+        try testing.expectEqualStrings("ab", buffer[0..2]);
+        try testing.expectEqual(0, testReceive(&io, fd, &buffer));
+    }
+}
+
+test "IO.queueReceive when the server is silent" {
+    var io = IO.init(&.{}, .{ .seed = 1 });
+    defer io.deinit();
+    io.server = .{ .response = "" };
+    const fd = try testConnect(&io);
+    defer io.close(fd);
+    try testing.expectEqual(test_request_size, testSend(&io, fd));
+
+    const start_ms = io.readClockMs();
+    var buffer: [8]u8 = undefined;
+    io.queueReceive(test_user_data, fd, &buffer);
+    io.submitAndWait(constants.tick_ms);
+    try testing.expectEqual(start_ms + constants.tick_ms, io.readClockMs());
+    try testing.expectEqual(null, io.take());
+    try testCancel(&io, fd);
 }
 
 test "IO.cancelSync" {
@@ -1621,7 +1989,12 @@ test "IO.close when a read is running" {
 test "IO.close when the socket is connected" {
     var io = IO.init(&test_files, .{ .seed = 1 });
     defer io.deinit();
+    io.server = .{ .response = "ab", .end = .{ .size = 2, .reset = false } };
     const fd = try testConnect(&io);
+    var buffer: [8]u8 = undefined;
+    try testing.expectEqual(test_request_size, testSend(&io, fd));
+    try testing.expectEqual(2, testReceive(&io, fd, &buffer));
+    try testing.expectEqual(0, testReceive(&io, fd, &buffer));
 
     // The number is free again, and another socket may open.
     io.close(fd);
@@ -1632,6 +2005,9 @@ test "IO.close when the socket is connected" {
     const fd_next = try testConnect(&io);
     defer io.close(fd_next);
     try testing.expectEqual(fd + 1, fd_next);
+    // The new connection starts with no bytes and no end.
+    try testing.expectEqual(test_request_size, testSend(&io, fd_next));
+    try testing.expectEqual(2, testReceive(&io, fd_next, &buffer));
 }
 
 test "IO.read" {
