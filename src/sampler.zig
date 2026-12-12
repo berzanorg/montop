@@ -833,7 +833,7 @@ pub fn SamplerType(comptime IO: type) type {
                 .cpu_model = sampler.cpu_model,
                 .frequency_placeholders = &sampler.frequency_placeholders,
                 .proc_stat = if (proc_stat_text) |text| cpu.parseProcStat(text) else null,
-                .thread_count = if (loadavg_text) |text| cpu.parseThreadCount(text) else null,
+                .thread_count = if (loadavg_text) |text| cpu.parseLoadavg(text) else null,
                 .cpu_frequencies_khz = cpu_frequencies_khz,
                 .cpu_temperature_millicelsius = if (cpu_temperature_text) |text|
                     cpu.parseTemperature(text)
@@ -871,7 +871,7 @@ pub fn SamplerType(comptime IO: type) type {
                 .usage_usec = if (cpu_stat_text) |text| service.parseCpuStat(text) else null,
                 .memory_stat = if (memory_stat_text) |text| service.parseMemoryStat(text) else null,
                 .thread_count = if (pids_current_text) |text|
-                    service.parseThreadCount(text)
+                    service.parsePidsCurrent(text)
                 else
                     null,
             };

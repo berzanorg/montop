@@ -98,7 +98,7 @@ fn parseTimeTicks(fields_text: []const u8) ?struct { busy: u64, total: u64 } {
 
 /// This returns the machine's thread count, like 453 in `6.19 6.26 6.26 7/453 281372`.
 /// The kernel writes this line in `fs/proc/loadavg.c`.
-pub fn parseThreadCount(text: []const u8) ?u32 {
+pub fn parseLoadavg(text: []const u8) ?u32 {
     const line = std.mem.cutSuffix(u8, text, "\n") orelse return null;
     var fields = std.mem.splitScalar(u8, line, ' ');
     var field_list: [5][]const u8 = undefined;
@@ -515,14 +515,14 @@ test "parseProcStat when the CPU count is at its limit" {
     }
 }
 
-test "parseThreadCount" {
+test "parseLoadavg" {
     const cases = [_]struct { text: []const u8, thread_count: u32 }{
         .{ .text = "6.19 6.26 6.26 7/453 281372\n", .thread_count = 453 },
         .{ .text = "0.00 0.00 0.00 0/1 1\n", .thread_count = 1 },
         .{ .text = "0.52 0.58 0.59 3/4294967295 56789\n", .thread_count = 4294967295 },
     };
     for (cases) |case| {
-        try std.testing.expectEqual(case.thread_count, parseThreadCount(case.text));
+        try std.testing.expectEqual(case.thread_count, parseLoadavg(case.text));
     }
 
     for ([_][]const u8{
@@ -535,7 +535,7 @@ test "parseThreadCount" {
         "6.19 6.26 6.26 7/ 281372\n",
         "",
     }) |text| {
-        try std.testing.expectEqual(null, parseThreadCount(text));
+        try std.testing.expectEqual(null, parseLoadavg(text));
     }
 }
 

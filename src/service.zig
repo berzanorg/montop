@@ -106,22 +106,22 @@ pub fn parseMemoryStat(text: []const u8) ?MemoryStat {
 
 /// This returns the task count of `pids.current` (`kernel/cgroup/pids.c`).
 /// It is `null` unless the text is a `u32` and a newline.
-pub fn parseThreadCount(text: []const u8) ?u32 {
+pub fn parsePidsCurrent(text: []const u8) ?u32 {
     return std.math.cast(u32, stdx.parseDecimalLine(text) orelse return null);
 }
 
-test "parseThreadCount" {
+test "parsePidsCurrent" {
     const cases = [_]struct { text: []const u8, thread_count: u32 }{
         .{ .text = "29\n", .thread_count = 29 },
         .{ .text = "0\n", .thread_count = 0 },
         .{ .text = "4294967295\n", .thread_count = std.math.maxInt(u32) },
     };
     for (cases) |case| {
-        try std.testing.expectEqual(case.thread_count, parseThreadCount(case.text));
+        try std.testing.expectEqual(case.thread_count, parsePidsCurrent(case.text));
     }
 
     for ([_][]const u8{ "4294967296\n", "-1\n", "29", "" }) |text| {
-        try std.testing.expectEqual(null, parseThreadCount(text));
+        try std.testing.expectEqual(null, parsePidsCurrent(text));
     }
 }
 
