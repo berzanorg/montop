@@ -102,6 +102,8 @@ pub const FakeCpuidLeaf = struct { leaf: u32, registers: CpuidRegisters };
 /// This is the server that the socket connects to.
 /// It is copied when the kernel takes a connect, so a change applies to the next connection.
 pub const FakeServer = struct {
+    /// This is the port the server listens on, so a connect to another port is refused.
+    port: u16 = 9143,
     connect: Connect = .accept,
     /// These bytes are the reply to each send.
     /// The bytes need not be HTTP.
@@ -604,10 +606,14 @@ pub const IO = struct {
                     switch (taken.kind) {
                         // The `queueRead` call asserts that a read never lands on the socket.
                         .read => unreachable,
-                        .connect => {
+                        .connect => |address| {
                             assert(socket.server == null);
                             socket.server = io.server;
-                            taken.ready_ms = switch (io.server.connect) {
+                            const server = &socket.server.?;
+                            if (std.mem.bigToNative(u16, address.port) != server.port) {
+                                server.connect = .refuse;
+                            }
+                            taken.ready_ms = switch (server.connect) {
                                 .accept, .refuse => io.drawReadyMs(io.options.connect_slow),
                                 .hang => std.math.maxInt(u64),
                             };
@@ -1005,7 +1011,7 @@ fn removeRandomSpan(random: std.Random, spans: []Span) usize {
 /// This is the user data of the socket requests in these tests.
 const test_user_data: UserData = .{ .operation = .socket };
 
-/// This is a loopback address with any port.
+/// This is a loopback address with the fake server's default port.
 const test_address: Address = .{
     .port = std.mem.nativeToBig(u16, 9143),
     .addr = std.mem.nativeToBig(u32, 0x7f000001),
@@ -1241,6 +1247,28 @@ test "IO.queueConnect" {
         const completion: Completion = .{ .user_data = test_user_data, .result = case.result };
         try testing.expectEqual(completion, io.take().?);
         try testing.expectEqual(start_ms, io.readClockMs());
+    }
+}
+
+test "IO.queueConnect when the port differs" {
+    // The server listens on 9143 only, so even a server that hangs refuses another port.
+    const cases = [_]struct { port: u16, connect: FakeServer.Connect, result: i32 }{
+        .{ .port = 9142, .connect = .accept, .result = result_refused },
+        .{ .port = 9143, .connect = .accept, .result = 0 },
+        .{ .port = 9144, .connect = .accept, .result = result_refused },
+        .{ .port = 9144, .connect = .hang, .result = result_refused },
+    };
+    for (cases) |case| {
+        var io = IO.init(&.{}, .{ .seed = 1 });
+        defer io.deinit();
+        io.server = .{ .port = case.port, .connect = case.connect };
+        const fd = io.openSocket().?;
+        defer io.close(fd);
+
+        io.queueConnect(test_user_data, fd, &test_address);
+        io.submit();
+        const completion: Completion = .{ .user_data = test_user_data, .result = case.result };
+        try testing.expectEqual(completion, io.take().?);
     }
 }
 

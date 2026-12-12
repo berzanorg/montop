@@ -2,10 +2,10 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const constants = @import("constants.zig");
 const stdx = @import("stdx.zig");
 
-/// This is three times the 85 KB response of monad-bft 0.16.5.
-const response_size_max = 256 * stdx.KiB;
+const response_size_max = constants.response_size_max;
 
 /// This keeps every value below 2^53, so a JSON number holds it exactly.
 const metric_digit_count_max = 15;
@@ -269,7 +269,8 @@ pub fn buildMetrics(values: []const MetricValue) Metrics {
     return result;
 }
 
-fn buildResponseText(comptime body: []const u8) []const u8 {
+/// This builds the text of a test response with a correct content length.
+pub fn buildResponseText(comptime body: []const u8) []const u8 {
     return std.fmt.comptimePrint("HTTP/1.1 200 OK\r\ncontent-length: {d}\r\n\r\n", .{body.len}) ++
         body;
 }

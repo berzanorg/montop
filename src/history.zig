@@ -15,11 +15,6 @@ const Unit = service.Unit;
 
 const sample_count_max = constants.sample_count_max;
 
-/// This is how far the node's uptime may fall behind montop's clock between two good responses.
-/// More means the node restarted in between.
-/// A response arrives up to a tick after the node read its uptime, so 1 s leaves room.
-const uptime_lag_ms_max = 1_000;
-
 /// This is one unit's readings in one tick, with `null` for an unknown value.
 pub const UnitReading = struct {
     usage_usec: ?u64,
@@ -290,7 +285,7 @@ fn isRestart(response_previous: *const ResponseSeen, options: struct {
     if (options.uptime_us < uptime_us_previous) return true;
     const uptime_ms_growth = (options.uptime_us - uptime_us_previous) / std.time.us_per_ms;
     const elapsed_ms = options.time_ms - response_previous.time_ms;
-    return elapsed_ms -| uptime_ms_growth > uptime_lag_ms_max;
+    return elapsed_ms -| uptime_ms_growth > constants.uptime_lag_ms_max;
 }
 
 /// This is true when both block numbers are known and differ.

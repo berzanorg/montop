@@ -10,6 +10,7 @@ const io_simulated = @import("io_simulated.zig");
 const IO = io_simulated.IO;
 const FakeFile = io_simulated.FakeFile;
 const FakeCpuidLeaf = io_simulated.FakeCpuidLeaf;
+const FakeServer = io_simulated.FakeServer;
 const DeviceNumber = @import("io.zig").DeviceNumber;
 const proc_stat_size_max = @import("sampler.zig").proc_stat_size_max;
 const loadavg_size_max = @import("sampler.zig").loadavg_size_max;
@@ -27,6 +28,9 @@ const Unit = service.Unit;
 const Sample = @import("history.zig").Sample;
 const UnitReading = @import("history.zig").UnitReading;
 const Sampler = @import("sampler.zig").SamplerType(IO);
+const metrics = @import("metrics.zig");
+const Connection = @import("connection.zig").ConnectionType(IO);
+const receive_count_max = @import("connection.zig").receive_count_max;
 const Simulator = @import("simulator.zig").Simulator;
 const UnitCoverage = @import("simulator.zig").UnitCoverage;
 const tick = @import("simulator.zig").tick;
@@ -1657,5 +1661,381 @@ test "Sampler.sample when the memory.stat file fills the buffer" {
 
         const reading = fixture.sample().services.get(.monad_bft).?;
         try testing.expectEqual(case.memory_stat, reading.memory_stat);
+    }
+}
+
+const metrics_port = (FakeServer{}).port;
+
+/// This is a body with the uptime, which every response needs, and one more value.
+const metrics_body =
+    \\monad_total_uptime_us 412328239137
+    \\monad_execution_ledger_block_num 126006777
+    \\
+;
+
+const metrics_response_text = metrics.buildResponseText(metrics_body);
+
+const response_text_not_found = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
+
+/// This is the header of `fillResponseText`, with six digits for any content length.
+const response_header_format = "HTTP/1.1 200 OK\r\ncontent-length: {d: >6}\r\n\r\n";
+
+const response_header_size = std.fmt.comptimePrint(response_header_format, .{0}).len;
+
+/// This fills the buffer with a whole response: a line of `x`, then `metrics_body`.
+fn fillResponseText(buffer: []u8) []const u8 {
+    const body_size = buffer.len - response_header_size;
+    assert(body_size < 1_000_000);
+    const header = buffer[0..response_header_size];
+    _ = std.fmt.bufPrint(header, response_header_format, .{body_size}) catch unreachable;
+    _ = fillText(buffer[response_header_size..], body_size, metrics_body);
+    return buffer;
+}
+
+/// This checks that a response holds the values of `metrics_body`.
+fn expectMetrics(response: ?metrics.Response) !void {
+    try testing.expect(response != null);
+    const response_metrics = response.?.metrics;
+    try testing.expectEqual(412328239137, response_metrics.get(.monad_total_uptime_us));
+    try testing.expectEqual(126006777, response_metrics.get(.monad_execution_ledger_block_num));
+}
+
+/// This keeps the connection and its buffers at the same address throughout a test.
+const ConnectionFixture = struct {
+    io: IO,
+    connection: Connection,
+
+    /// This makes a fake kernel whose server sends `metrics_response_text`.
+    fn init(fixture: *ConnectionFixture, options: io_simulated.Options) void {
+        fixture.io = IO.init(&.{}, options);
+        fixture.io.server = .{ .response = metrics_response_text };
+        fixture.connection.init(metrics_port);
+    }
+
+    /// This cancels the operation in flight, so the socket can close.
+    fn deinit(fixture: *ConnectionFixture) void {
+        const io = &fixture.io;
+        io.options.submit_partial = .never;
+        fixture.complete();
+        switch (fixture.connection.state) {
+            .closed, .idle => {},
+            .connecting, .sending, .receiving, .closing => {
+                fixture.connection.queue(io, io.readClockMs());
+                fixture.complete();
+            },
+        }
+        fixture.connection.deinit(io);
+        io.deinit();
+    }
+
+    /// This runs one tick as the loop will: wait, complete, take, then queue.
+    fn request(fixture: *ConnectionFixture) ?metrics.Response {
+        const io = &fixture.io;
+        io.submitAndWait(constants.tick_ms);
+        fixture.complete();
+        const time_ms = io.readClockMs();
+        const response = fixture.connection.take(time_ms);
+        fixture.connection.queue(io, time_ms);
+        fixture.complete();
+        return response;
+    }
+
+    /// This submits, and completes until no completion is ready.
+    fn complete(fixture: *ConnectionFixture) void {
+        // At most a connect, a send and `receive_count_max` receives complete, then none is ready.
+        for (0..receive_count_max + 3) |_| {
+            fixture.io.submit();
+            const completion = fixture.io.take() orelse return;
+            fixture.connection.complete(&fixture.io, completion);
+        }
+        unreachable;
+    }
+};
+
+test "Connection.init" {
+    const cases = [_]struct { port: u16, request: []const u8 }{
+        .{ .port = 1, .request = "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n" },
+        .{ .port = 9143, .request = "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:9143\r\n\r\n" },
+        .{ .port = 65535, .request = "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:65535\r\n\r\n" },
+    };
+    var connection: Connection = undefined;
+    for (cases) |case| {
+        connection.init(case.port);
+        const request = connection.request_buffer[0..connection.request_size];
+        try testing.expectEqualStrings(case.request, request);
+        try testing.expectEqual(case.port, std.mem.bigToNative(u16, connection.address.port));
+        try testing.expectEqual(0x7f000001, std.mem.bigToNative(u32, connection.address.addr));
+    }
+    // The largest port fills the buffer.
+    try testing.expectEqual(connection.request_buffer.len, connection.request_size);
+}
+
+test "Connection.deinit" {
+    var fixture: ConnectionFixture = undefined;
+    fixture.init(.{ .seed = 1 });
+    try testing.expectEqual(null, fixture.request());
+    try testing.expect(fixture.connection.state == .idle);
+    fixture.connection.deinit(&fixture.io);
+    try testing.expectEqual(null, fixture.io.socket);
+    // A closed connection has no socket to close.
+    fixture.connection.init(metrics_port);
+    fixture.connection.deinit(&fixture.io);
+    fixture.io.deinit();
+}
+
+test "Connection.take" {
+    var fixture: ConnectionFixture = undefined;
+    fixture.init(.{ .seed = 1 });
+    defer fixture.deinit();
+
+    // The response of the last tick is taken once.
+    try testing.expectEqual(null, fixture.request());
+    const time_ms = fixture.io.readClockMs();
+    try expectMetrics(fixture.connection.take(time_ms));
+    try testing.expectEqual(null, fixture.connection.take(time_ms));
+}
+
+test "Connection.take when the response is old" {
+    // A response is taken up to 3 ticks after its request.
+    const cases = [_]struct { age_ms: u64, is_taken: bool }{
+        .{ .age_ms = 3 * constants.tick_ms, .is_taken = true },
+        .{ .age_ms = 3 * constants.tick_ms + 1, .is_taken = false },
+    };
+    for (cases) |case| {
+        var fixture: ConnectionFixture = undefined;
+        fixture.init(.{ .seed = 1 });
+        defer fixture.deinit();
+
+        try testing.expectEqual(null, fixture.request());
+        const response = fixture.connection.take(fixture.io.readClockMs() + case.age_ms);
+        try testing.expectEqual(case.is_taken, response != null);
+        // The socket stays open for the next request.
+        try testing.expect(fixture.connection.state == .idle);
+        try testing.expectEqual(null, fixture.request());
+        try expectMetrics(fixture.request());
+    }
+}
+
+test "Connection.queue" {
+    var fixture: ConnectionFixture = undefined;
+    fixture.init(.{ .seed = 1 });
+    defer fixture.deinit();
+
+    // The first tick connects, and each later tick sends on the same socket.
+    try testing.expectEqual(null, fixture.request());
+    const state = fixture.connection.state;
+    try testing.expect(state == .idle);
+    for (0..2) |_| {
+        try expectMetrics(fixture.request());
+        try testing.expectEqual(state, fixture.connection.state);
+    }
+    try testing.expectEqual(3 * metrics_response_text.len, fixture.io.socket.?.replied_size);
+}
+
+test "Connection.queue when the socket cannot open" {
+    var fixture: ConnectionFixture = undefined;
+    fixture.init(.{ .seed = 1, .socket_fail = .always });
+    defer fixture.deinit();
+
+    try testing.expectEqual(null, fixture.request());
+    try testing.expect(fixture.connection.state == .closed);
+    // The next tick tries again.
+    fixture.io.options.socket_fail = .never;
+    try testing.expectEqual(null, fixture.request());
+    try expectMetrics(fixture.request());
+}
+
+test "Connection.queue when the request is late" {
+    // The connect waits, or the server never answers.
+    const cases = [_]struct { server: FakeServer, state: std.meta.Tag(Connection.State) }{
+        .{ .server = .{ .connect = .hang }, .state = .connecting },
+        .{ .server = .{ .response = "" }, .state = .receiving },
+    };
+    for (cases) |case| {
+        var fixture: ConnectionFixture = undefined;
+        fixture.init(.{ .seed = 1 });
+        defer fixture.deinit();
+        fixture.io.server = case.server;
+
+        try testing.expectEqual(null, fixture.request());
+        try testing.expectEqual(case.state, std.meta.activeTag(fixture.connection.state));
+        // The next tick cancels the request, and its completion closes the socket.
+        try testing.expectEqual(null, fixture.request());
+        try testing.expect(fixture.connection.state == .closed);
+        try testing.expectEqual(null, fixture.io.socket);
+        // The tick after connects again.
+        fixture.io.server = .{ .response = metrics_response_text };
+        try testing.expectEqual(null, fixture.request());
+        try expectMetrics(fixture.request());
+    }
+}
+
+test "Connection.queue when the kernel has not taken the request" {
+    // The cancel finds the connect, or the send, still queued.
+    for ([_]bool{ false, true }) |is_connected| {
+        var fixture: ConnectionFixture = undefined;
+        fixture.init(.{ .seed = 1 });
+        defer fixture.deinit();
+        const io = &fixture.io;
+        const connection = &fixture.connection;
+
+        const time_ms = io.readClockMs();
+        connection.queue(io, time_ms);
+        if (is_connected) {
+            io.submit();
+            connection.complete(io, io.take().?);
+        }
+        // With one request queued, the kernel takes none.
+        io.options.submit_partial = .always;
+        fixture.complete();
+        try testing.expectEqual(1, io.queued_count);
+        // Each tick cancels again, and finds nothing.
+        for (0..2) |_| {
+            connection.queue(io, time_ms);
+            try testing.expect(connection.state == .closing);
+            try testing.expectEqual(1, io.queued_count);
+        }
+        // The request is done once the kernel takes it, and its completion closes the socket.
+        io.options.submit_partial = .never;
+        fixture.complete();
+        try testing.expect(connection.state == .closed);
+        try testing.expectEqual(null, io.socket);
+        try testing.expectEqual(null, fixture.request());
+        try expectMetrics(fixture.request());
+    }
+}
+
+test "Connection.queue when the faults are random" {
+    // A value needs several draws without a fault, so rare faults leave many values.
+    const rare: io_simulated.Chance = .{ .numerator = 1, .denominator = 10 };
+    // Only the first two servers give a value.
+    const servers = [_]FakeServer{
+        .{ .response = metrics_response_text },
+        .{ .response = metrics_response_text, .piece_size_max = 7 },
+        .{ .connect = .refuse },
+        .{ .connect = .hang },
+        .{ .response = "" },
+        .{ .response = metrics_response_text, .end = .{ .size = 10, .reset = true } },
+        .{ .response = response_text_not_found },
+    };
+    for (seeds) |seed| {
+        var fixture: ConnectionFixture = undefined;
+        fixture.init(.{
+            .seed = seed,
+            .socket_fail = rare,
+            .connect_slow = rare,
+            .reply_slow = rare,
+            .submit_partial = rare,
+            .wait_early = rare,
+            .wait_late = rare,
+            .clock_jump = rare,
+        });
+        defer fixture.deinit();
+
+        // A new server takes effect at the next connect.
+        var generator: std.Random.DefaultPrng = .init(seed);
+        var value_count: u32 = 0;
+        for (0..tick_count) |_| {
+            fixture.io.server = servers[generator.random().uintLessThan(usize, servers.len)];
+            const response = fixture.request() orelse continue;
+            try expectMetrics(response);
+            value_count += 1;
+        }
+        try testing.expect(value_count > 0);
+        try testing.expect(value_count < tick_count);
+    }
+}
+
+test "Connection.complete" {
+    var fixture: ConnectionFixture = undefined;
+    fixture.init(.{ .seed = 1 });
+    defer fixture.deinit();
+
+    // The response comes in 3 pieces.
+    fixture.io.server.piece_size_max = metrics_response_text.len / 3 + 1;
+    try testing.expectEqual(null, fixture.request());
+    try expectMetrics(fixture.request());
+}
+
+test "Connection.complete when the response has 256 pieces" {
+    comptime assert(receive_count_max == 256);
+    // Pieces of 1,024 bytes fill the largest response in 256 pieces, and of 1,023 in 257.
+    const cases = [_]struct { piece_size_max: u32, is_whole: bool }{
+        .{ .piece_size_max = 1024, .is_whole = true },
+        .{ .piece_size_max = 1023, .is_whole = false },
+    };
+    var text_buffer: [constants.response_size_max]u8 = undefined;
+    const text = fillResponseText(&text_buffer);
+    for (cases) |case| {
+        var fixture: ConnectionFixture = undefined;
+        fixture.init(.{ .seed = 1 });
+        defer fixture.deinit();
+        fixture.io.server = .{ .response = text, .piece_size_max = case.piece_size_max };
+
+        try testing.expectEqual(null, fixture.request());
+        try testing.expectEqual(case.is_whole, fixture.connection.state == .idle);
+        try testing.expectEqual(!case.is_whole, fixture.connection.state == .closed);
+        try testing.expectEqual(case.is_whole, fixture.request() != null);
+    }
+}
+
+test "Connection.complete when the server fails" {
+    const ok = "HTTP/1.1 200 OK\r\n";
+    const text = metrics_response_text;
+    // The server ends at once, or after 10 bytes of the response, by a close or a reset.
+    const close_at_once: FakeServer.End = .{ .size = 0, .reset = false };
+    const reset_at_once: FakeServer.End = .{ .size = 0, .reset = true };
+    const close_early: FakeServer.End = .{ .size = 10, .reset = false };
+    const reset_early: FakeServer.End = .{ .size = 10, .reset = true };
+    const content_length_size_max = constants.response_size_max - response_header_size;
+    // This content length is 1 byte over what fits.
+    const header_too_big =
+        std.fmt.comptimePrint(response_header_format, .{content_length_size_max + 1});
+    const body_no_uptime = "monad_execution_ledger_block_num 9\n";
+    for ([_]FakeServer{
+        .{ .connect = .refuse },
+        .{ .port = metrics_port + 1 },
+        .{ .response = text, .end = close_at_once },
+        .{ .response = text, .end = reset_at_once },
+        .{ .response = text, .end = close_early },
+        .{ .response = text, .end = reset_early },
+        .{ .response = "x" },
+        .{ .response = response_text_not_found },
+        .{ .response = ok ++ "\r\n" ++ metrics_body },
+        .{ .response = ok ++ "content-length: x\r\n\r\n" ++ metrics_body },
+        .{ .response = header_too_big },
+        .{ .response = metrics.buildResponseText(body_no_uptime) },
+    }) |server| {
+        var fixture: ConnectionFixture = undefined;
+        fixture.init(.{ .seed = 1 });
+        defer fixture.deinit();
+        fixture.io.server = server;
+
+        try testing.expectEqual(null, fixture.request());
+        try testing.expect(fixture.connection.state == .closed);
+        try testing.expectEqual(null, fixture.io.socket);
+        // A good server gives a value from the next connect.
+        fixture.io.server = .{ .response = metrics_response_text };
+        try testing.expectEqual(null, fixture.request());
+        try expectMetrics(fixture.request());
+    }
+}
+
+test "Connection.complete when the server closes an idle connection" {
+    // The server ends after its first response, by a close or a reset.
+    for ([_]bool{ false, true }) |reset| {
+        var fixture: ConnectionFixture = undefined;
+        fixture.init(.{ .seed = 1 });
+        defer fixture.deinit();
+        const end: FakeServer.End = .{ .size = metrics_response_text.len, .reset = reset };
+        fixture.io.server = .{ .response = metrics_response_text, .end = end };
+
+        try testing.expectEqual(null, fixture.request());
+        // The next request finds the end, so the socket closes.
+        try expectMetrics(fixture.request());
+        try testing.expect(fixture.connection.state == .closed);
+        // The tick after connects again.
+        try testing.expectEqual(null, fixture.request());
+        try expectMetrics(fixture.request());
     }
 }
