@@ -269,6 +269,19 @@ pub fn buildMetrics(values: []const MetricValue) Metrics {
     return result;
 }
 
+/// This builds a test response from `values`, with the uptime that every response has.
+pub fn buildResponse(values: []const MetricValue) Response {
+    var result: Response = .{
+        .metrics = buildMetrics(values),
+        .chain = .mainnet,
+        .service_version = null,
+    };
+    if (!result.metrics.present.contains(.monad_total_uptime_us)) {
+        result.metrics.set(.monad_total_uptime_us, 1);
+    }
+    return result;
+}
+
 /// This builds the text of a test response with a correct content length.
 pub fn buildResponseText(comptime body: []const u8) []const u8 {
     return std.fmt.comptimePrint("HTTP/1.1 200 OK\r\ncontent-length: {d}\r\n\r\n", .{body.len}) ++

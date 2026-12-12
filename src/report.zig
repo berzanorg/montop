@@ -225,27 +225,18 @@ fn buildSampleKnown(tick: u32) Sample {
 }
 
 fn buildResponseKnown(tick: u32) metrics.Response {
-    var response: metrics.Response = .{
-        .metrics = .{ .values = .initFill(0), .present = .empty },
-        .chain = .mainnet,
-        .service_version = null,
-    };
-    const values = [_]struct { metrics.Metric, u64 }{
-        .{ .monad_total_uptime_us, 10_000_000 + 250_000 * tick },
+    // The jump after tick 0 shows if the block time starts at the baseline.
+    const commit_count: u64 = if (tick == 0) 0 else 100 + tick;
+    return metrics.buildResponse(&.{
+        .{ .metric = .monad_total_uptime_us, .value = 10_000_000 + 250_000 * tick },
         // The block number last changes in tick 12.
-        .{ .monad_execution_ledger_block_num, 100 + @as(u64, @min(tick, 12)) },
-        // The jump after tick 0 shows if the block time starts at the baseline.
-        .{ .monad_execution_ledger_num_commits, if (tick == 0) 0 else 100 + tick },
-        .{ .monad_state_consensus_events_local_timeout, 3 + 2 * tick },
+        .{ .metric = .monad_execution_ledger_block_num, .value = 100 + @as(u64, @min(tick, 12)) },
+        .{ .metric = .monad_execution_ledger_num_commits, .value = commit_count },
+        .{ .metric = .monad_state_consensus_events_local_timeout, .value = 3 + 2 * tick },
         // The sizes grow, so an older response gives other values.
-        .{ .monad_triedb_disk_capacity_bytes, 1000 + tick },
-        .{ .monad_triedb_disk_used_bytes, 400 + tick },
-    };
-    for (values) |metric_value| {
-        const metric, const value = metric_value;
-        response.metrics.set(metric, value);
-    }
-    return response;
+        .{ .metric = .monad_triedb_disk_capacity_bytes, .value = 1000 + tick },
+        .{ .metric = .monad_triedb_disk_used_bytes, .value = 400 + tick },
+    });
 }
 
 test "Report.fromHistory" {

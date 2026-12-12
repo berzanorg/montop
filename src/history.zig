@@ -342,16 +342,10 @@ fn buildLinkStats(value: u64) network.LinkStats {
     };
 }
 
-fn buildResponse(values: []const metrics.MetricValue) metrics.Response {
-    return .{
-        .metrics = metrics.buildMetrics(values),
-        .chain = null,
-        .service_version = null,
-    };
-}
-
 fn buildResponseAt(uptime_ms: u64) metrics.Response {
-    return buildResponse(&.{.{ .metric = .monad_total_uptime_us, .value = uptime_ms * 1000 }});
+    return metrics.buildResponse(&.{
+        .{ .metric = .monad_total_uptime_us, .value = uptime_ms * std.time.us_per_ms },
+    });
 }
 
 test "History.findMetricsWindowStart" {
@@ -388,7 +382,7 @@ test "History.push" {
         .memory_stat = null,
         .thread_count = 29,
     });
-    const response_first = buildResponse(&.{
+    const response_first = metrics.buildResponse(&.{
         .{ .metric = .monad_total_uptime_us, .value = 10_000_000 },
         .{ .metric = .monad_execution_ledger_block_num, .value = 5 },
     });
@@ -398,7 +392,7 @@ test "History.push" {
     sample.proc_stat = buildProcStat(110);
     sample.cpu_frequencies_khz[0] = 4_000_000;
     sample.link_stats = buildLinkStats(2000);
-    const response = buildResponse(&.{
+    const response = metrics.buildResponse(&.{
         .{ .metric = .monad_total_uptime_us, .value = 10_250_000 },
         .{ .metric = .monad_execution_ledger_block_num, .value = 6 },
     });
@@ -560,7 +554,7 @@ test "History.push when a metric count goes down" {
     for (cases) |case| {
         var history: History = .empty;
         for (case.values, 0..) |value, tick| {
-            const response = buildResponse(&.{
+            const response = metrics.buildResponse(&.{
                 .{ .metric = .monad_total_uptime_us, .value = (10_000 + tick * 250) * 1000 },
                 .{ .metric = metric, .value = value },
             });
@@ -583,14 +577,14 @@ test "History.push when the node restarts" {
     for (cases) |case| {
         var history: History = .empty;
         for ([_]u64{ 10_000, 10_250 }, [_]u64{ 5, 6 }, 0..) |uptime_ms, block_number, tick| {
-            const response = buildResponse(&.{
+            const response = metrics.buildResponse(&.{
                 .{ .metric = .monad_total_uptime_us, .value = uptime_ms * 1000 },
                 .{ .metric = .monad_execution_ledger_block_num, .value = block_number },
                 .{ .metric = .monad_state_consensus_events_local_timeout, .value = 7 },
             });
             history.push(&buildSample(tick * 250), .{ .response = &response });
         }
-        const response = buildResponse(&.{
+        const response = metrics.buildResponse(&.{
             .{ .metric = .monad_total_uptime_us, .value = case.uptime_ms * 1000 },
             // A new block number on a restart tick is not a block change.
             .{ .metric = .monad_execution_ledger_block_num, .value = 7 },
@@ -627,7 +621,7 @@ test "History.push when the block number changes" {
     for (cases) |case| {
         var history: History = .empty;
         for (case.block_numbers, 0..) |value, tick| {
-            const response = buildResponse(&.{
+            const response = metrics.buildResponse(&.{
                 .{ .metric = .monad_total_uptime_us, .value = (10_000 + tick * 250) * 1000 },
                 .{ .metric = block_number, .value = value },
             });
@@ -645,7 +639,7 @@ test "History.push when the response is missing" {
     var history: History = .empty;
     const block_number: Metric = .monad_execution_ledger_block_num;
     for ([_]?u64{ 5, null, 6 }, 0..) |value, tick| {
-        const response = buildResponse(&.{
+        const response = metrics.buildResponse(&.{
             .{ .metric = .monad_total_uptime_us, .value = (10_000 + tick * 250) * 1000 },
             .{ .metric = block_number, .value = value },
         });

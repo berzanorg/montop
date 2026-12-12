@@ -338,19 +338,6 @@ const full_node_values = [_]metrics.MetricValue{
     .{ .metric = .monad_dataplane_udp_total_egress_messages_dropped, .value = 0 },
 };
 
-fn buildResponse(values: []const metrics.MetricValue) metrics.Response {
-    var response: metrics.Response = .{
-        .metrics = metrics.buildMetrics(values),
-        .chain = .mainnet,
-        .service_version = null,
-    };
-    // This adds the uptime that every response has, when a test leaves it out.
-    if (!response.metrics.present.contains(.monad_total_uptime_us)) {
-        response.metrics.set(.monad_total_uptime_us, 1);
-    }
-    return response;
-}
-
 fn buildNode(response: *const metrics.Response) Node {
     return .fromMetrics(response, .{
         .baseline = &response.metrics,
@@ -360,7 +347,7 @@ fn buildNode(response: *const metrics.Response) Node {
 }
 
 test "Node.fromMetrics" {
-    const response = buildResponse(&full_node_values);
+    const response = metrics.buildResponse(&full_node_values);
     var baseline = response.metrics;
     baseline.values.set(.monad_state_consensus_events_rx_execution_lagging, 1448);
     baseline.values.set(.monad_state_consensus_events_local_timeout, 2030);
@@ -418,7 +405,7 @@ test "Node.fromMetrics" {
 }
 
 test "Node.fromMetrics when the node is a validator" {
-    const response = buildResponse(&.{
+    const response = metrics.buildResponse(&.{
         .{ .metric = .monad_statesync_syncing, .value = 0 },
         .{ .metric = .monad_state_node_state_self_stake_bps, .value = 120 },
         .{ .metric = .monad_state_consensus_events_enter_new_round_qc, .value = 90 },
@@ -463,7 +450,7 @@ test "Node.fromMetrics when the role changes" {
         .{ .stake = null, .syncing = 0, .role = null },
     };
     for (cases) |case| {
-        const response = buildResponse(&.{
+        const response = metrics.buildResponse(&.{
             .{ .metric = .monad_state_node_state_self_stake_bps, .value = case.stake },
             .{ .metric = .monad_statesync_syncing, .value = case.syncing },
         });
@@ -488,7 +475,7 @@ test "Node.fromMetrics when the status changes" {
         .{ .syncing = null, .target = null, .block = 7, .status = null },
     };
     for (cases) |case| {
-        const response = buildResponse(&.{
+        const response = metrics.buildResponse(&.{
             .{ .metric = .monad_statesync_syncing, .value = case.syncing },
             .{ .metric = .monad_statesync_last_target, .value = case.target },
             .{ .metric = .monad_execution_ledger_block_num, .value = case.block },
@@ -515,7 +502,7 @@ test "Node.fromMetrics when statesync runs" {
         .{ .target = 500, .progress = 600, .status = .statesync, .block_count_remaining = null },
     };
     for (cases) |case| {
-        const response = buildResponse(&.{
+        const response = metrics.buildResponse(&.{
             .{ .metric = .monad_statesync_syncing, .value = 1 },
             .{ .metric = .monad_statesync_last_target, .value = case.target },
             .{ .metric = .monad_statesync_progress_estimate, .value = case.progress },
@@ -530,7 +517,7 @@ test "Node.fromMetrics when statesync runs" {
 }
 
 test "Node.fromMetrics when a counter goes down" {
-    const response = buildResponse(&full_node_values);
+    const response = metrics.buildResponse(&full_node_values);
     var baseline = response.metrics;
     baseline.values.set(.monad_state_consensus_events_rx_execution_lagging, 1452);
     baseline.present.remove(.monad_state_consensus_events_local_timeout);
@@ -546,7 +533,7 @@ test "Node.fromMetrics when a counter goes down" {
 }
 
 test "Node.fromMetrics when the window is missing" {
-    const response = buildResponse(&full_node_values);
+    const response = metrics.buildResponse(&full_node_values);
     const node = buildNode(&response);
     try std.testing.expectEqual(null, node.block_time_ms);
     try std.testing.expectEqual(null, node.transactions_per_second);
@@ -555,7 +542,7 @@ test "Node.fromMetrics when the window is missing" {
 }
 
 test "Node.fromMetrics when no time has passed" {
-    const response = buildResponse(&full_node_values);
+    const response = metrics.buildResponse(&full_node_values);
     var window_start = response.metrics;
     window_start.values.set(.monad_execution_ledger_num_commits, 1362987 - 10);
     const node = Node.fromMetrics(&response, .{
@@ -569,7 +556,7 @@ test "Node.fromMetrics when no time has passed" {
 }
 
 test "Node.fromMetrics when the node has just started" {
-    const response = buildResponse(&.{
+    const response = metrics.buildResponse(&.{
         .{ .metric = .monad_statesync_syncing, .value = 1 },
         .{ .metric = .monad_statesync_last_target, .value = 0 },
         .{ .metric = .monad_state_consensus_events_enter_new_round_qc, .value = 0 },
@@ -586,7 +573,7 @@ test "Node.fromMetrics when the node has just started" {
 }
 
 test "Node.fromMetrics when the broadcast has no samples" {
-    var response = buildResponse(&full_node_values);
+    var response = metrics.buildResponse(&full_node_values);
     response.metrics.values.set(.monad_bft_raptorcast_udp_secondary_broadcast_latency_count, 0);
     const node = buildNode(&response);
     try std.testing.expectEqual(.full_node, node.role);
@@ -594,7 +581,7 @@ test "Node.fromMetrics when the broadcast has no samples" {
 }
 
 test "Node.fromMetrics when a value is too big" {
-    var response = buildResponse(&full_node_values);
+    var response = metrics.buildResponse(&full_node_values);
     response.metrics.values.set(.monad_peer_disc_num_peers, 1 << 32);
     response.metrics.values.set(.monad_state_node_state_self_stake_bps, 1 << 16);
     const node = buildNode(&response);
