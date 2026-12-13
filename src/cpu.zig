@@ -126,22 +126,21 @@ pub fn parseFrequency(text: []const u8) ?u32 {
     return std.math.cast(u32, stdx.parseDecimalLine(text) orelse return null);
 }
 
-/// This shortens the CPUID brand, like `AMD Ryzen 9 9955HX 16-Core Processor` to `Ryzen 9 9955HX`.
+/// This shortens an AMD brand, like `AMD Ryzen 9 9955HX 16-Core Processor` to `Ryzen 9 9955HX`.
+/// It keeps AMD's spelling, so a new family shows as AMD writes it.
 /// The result points into `model_buffer`.
-/// It is `null` when a byte is not printable or no word is left.
+/// It is `null` for another vendor, a byte that is not printable, or no word left.
 pub fn parseModel(brand: []const u8, model_buffer: *[brand_size_max]u8) ?[]const u8 {
     assert(brand.len <= brand_size_max);
-    const text = std.mem.trim(u8, std.mem.sliceTo(brand, 0), " ");
+    const text = std.mem.sliceTo(brand, 0);
     for (text) |character| {
         if (!std.ascii.isPrint(character)) return null;
     }
+    const model_text = std.mem.cutPrefix(u8, text, "AMD ") orelse return null;
 
     var model_size: usize = 0;
-    var words = std.mem.tokenizeScalar(u8, text[findVendorEnd(text)..], ' ');
-    while (words.next()) |word_marked| {
-        const word = cutMark(word_marked);
-        // This skips the word `CPU`, like in `Xeon(R) CPU E5-2680 v4`.
-        if (word.len == 0 or std.mem.eql(u8, word, "CPU")) continue;
+    var words = std.mem.tokenizeScalar(u8, model_text, ' ');
+    while (words.next()) |word| {
         if (isModelEnd(word)) break;
         if (model_size > 0) {
             model_buffer[model_size] = ' ';
@@ -149,34 +148,17 @@ pub fn parseModel(brand: []const u8, model_buffer: *[brand_size_max]u8) ?[]const
         }
         @memcpy(model_buffer[model_size..][0..word.len], word);
         model_size += word.len;
-        assert(model_size <= text.len);
+        assert(model_size <= model_text.len);
     }
     var model: []const u8 = model_buffer[0..model_size];
     if (std.mem.startsWith(u8, model, "Ryzen Threadripper")) model = model["Ryzen ".len..];
     return if (model.len == 0) null else model;
 }
 
-/// This returns where the vendor word ends, like after `13th Gen Intel(R)`, or 0 without one.
-fn findVendorEnd(text: []const u8) usize {
-    var words = std.mem.tokenizeScalar(u8, text, ' ');
-    while (words.next()) |word| {
-        const name = cutMark(word);
-        if (std.mem.eql(u8, name, "AMD") or std.mem.eql(u8, name, "Intel")) return words.index;
-    }
-    return 0;
-}
-
-/// This drops a final `(R)` or `(TM)`, like in `Core(TM)`.
-fn cutMark(word: []const u8) []const u8 {
-    return std.mem.cutSuffix(u8, word, "(R)") orelse
-        std.mem.cutSuffix(u8, word, "(TM)") orelse
-        word;
-}
-
-/// This is true for a word that ends the model name, like `Processor`, `w/`, or `16-Core`.
+/// This is true for a word that ends the model name, like `16-Core`, `Processor`, `w/`, or `with`.
 fn isModelEnd(word: []const u8) bool {
     if (std.mem.find(u8, word, "-Core") != null) return true;
-    for ([_][]const u8{ "with", "w/", "Processor", "@" }) |end| {
+    for ([_][]const u8{ "Processor", "w/", "with" }) |end| {
         if (std.mem.eql(u8, word, end)) return true;
     }
     return false;
@@ -572,23 +554,14 @@ test "parseFrequency" {
 test "parseModel" {
     const cases = [_]struct { brand: []const u8, model: []const u8 }{
         .{ .brand = "AMD Ryzen 9 9955HX 16-Core Processor            ", .model = "Ryzen 9 9955HX" },
+        .{ .brand = "AMD Ryzen 9 9950X 16-Core Processor\x00\x00\x00", .model = "Ryzen 9 9950X" },
+        .{ .brand = "AMD EPYC 9654 96-Core Processor", .model = "EPYC 9654" },
         .{
             .brand = "AMD Ryzen Threadripper PRO 7985WX 64-Cores",
             .model = "Threadripper PRO 7985WX",
         },
-        .{ .brand = "AMD EPYC 9575F 64-Core Processor", .model = "EPYC 9575F" },
-        .{ .brand = "AMD Ryzen 7 2700X Eight-Core Processor", .model = "Ryzen 7 2700X" },
-        .{ .brand = "AMD Ryzen 7 7840HS w/ Radeon 780M Graphics", .model = "Ryzen 7 7840HS" },
-        .{ .brand = "AMD Ryzen 5 3600 6-Core Processor\x00\x00\x00", .model = "Ryzen 5 3600" },
-        .{
-            .brand = "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
-            .model = "Xeon Platinum 8375C",
-        },
-        .{ .brand = "Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz", .model = "Xeon E5-2680 v4" },
-        .{ .brand = "      Intel(R) Xeon(R) CPU E5520  @ 2.27GHz", .model = "Xeon E5520" },
-        .{ .brand = "13th Gen Intel(R) Core(TM) i9-13900K", .model = "Core i9-13900K" },
-        .{ .brand = "Intel(R) Core(TM) Ultra 9 285K", .model = "Core Ultra 9 285K" },
-        .{ .brand = "AMD Ryzen (TM) 9 9955HX", .model = "Ryzen 9 9955HX" },
+        .{ .brand = "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S", .model = "RYZEN AI MAX+ 395" },
+        .{ .brand = "AMD Ryzen 5 5600G with Radeon Graphics", .model = "Ryzen 5 5600G" },
     };
     var model_buffer: [brand_size_max]u8 = undefined;
     for (cases) |case| {
@@ -597,7 +570,13 @@ test "parseModel" {
         try std.testing.expectEqualStrings(case.model, model);
     }
 
-    for ([_][]const u8{ "\x00\x00\x00\x00", "AMD Ryzen 9\x01", "AMD Processor" }) |brand| {
+    for ([_][]const u8{
+        "\x00\x00\x00\x00",
+        "AMD Ryzen 9\x01",
+        "AMD Processor",
+        "AMD",
+        "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
+    }) |brand| {
         try std.testing.expectEqual(null, parseModel(brand, &model_buffer));
     }
 }

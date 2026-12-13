@@ -548,7 +548,7 @@ pub fn SamplerType(comptime IO: type) type {
         /// This reads the CPU model from the CPUID brand.
         /// Linux reads the brand the same way (`get_model_name` in `arch/x86/kernel/cpu/common.c`).
         /// It is `null` without the brand leaves, like on a CPU that is not x86_64.
-        /// It is also `null` when the brand has no model.
+        /// It is also `null` when the brand is not from AMD or has no model.
         fn readCpuModel(io: *IO, cpu_model_buffer: *[cpu.brand_size_max]u8) ?[]const u8 {
             // Leaf 0x80000000 gives the highest extended leaf in `eax`.
             if (io.readCpuid(0x80000000).eax < brand_leaves[brand_leaves.len - 1]) return null;

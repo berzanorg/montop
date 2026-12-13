@@ -640,7 +640,7 @@ test "Sampler.init" {
     // This brand fills all 48 bytes.
     // Its model is only its last byte.
     // The case fails if the sampler loses that byte.
-    const brand_last: [cpu.brand_size_max]u8 = spaces[1..].* ++ "X".*;
+    const brand_last: [cpu.brand_size_max]u8 = "AMD".* ++ spaces[4..].* ++ "X".*;
     // This checks the byte order.
     // The low byte of `eax` holds the `A` of `AMD `.
     try testing.expectEqual(0x20444d41, buildCpuidLeaves(0x80000004, brand)[1].registers.eax);
@@ -649,11 +649,11 @@ test "Sampler.init" {
         .{ .leaf_max = 0x80000003, .brand = brand, .cpu_model = null },
         .{ .leaf_max = 0x80000008, .brand = brand, .cpu_model = "Ryzen 9 9955HX" },
         .{ .leaf_max = 0x80000004, .brand = &brand_last, .cpu_model = "X" },
-        // Intel pads its brand with leading spaces.
+        // Another vendor gives no model.
         .{
             .leaf_max = 0x80000004,
-            .brand = "      Intel(R) Xeon(R) CPU E5520  @ 2.27GHz",
-            .cpu_model = "Xeon E5520",
+            .brand = "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
+            .cpu_model = null,
         },
         .{ .leaf_max = 0x80000004, .brand = "", .cpu_model = null },
         .{ .leaf_max = 0x80000004, .brand = &spaces, .cpu_model = null },
