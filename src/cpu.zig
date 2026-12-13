@@ -5,8 +5,8 @@ const assert = std.debug.assert;
 const constants = @import("constants.zig");
 const stdx = @import("stdx.zig");
 
-/// This fits 64 cores with 2 threads each, like a Threadripper PRO 7985WX.
-pub const cpu_count_max = 128;
+/// This is 64 cores of 2 threads, like a Threadripper PRO 7985WX.
+pub const cpu_count_max = 64 * 2;
 
 /// This makes 210 mean 2.10 busy CPUs.
 pub const busy_count_scale = 2;
@@ -18,8 +18,8 @@ pub const frequency_ghz_scale = 2;
 /// The sensor counts in steps of 0.125 °C (`get_raw_temp` in `drivers/hwmon/k10temp.c`).
 pub const temperature_celsius_scale = 2;
 
-/// This is the longest CPUID brand, 3 leaves of 16 bytes (`arch/x86/kernel/cpu/common.c`).
-pub const brand_size_max = 48;
+/// This is 3 CPUID brand leaves of 16 bytes (`arch/x86/kernel/cpu/common.c`).
+pub const brand_size_max = 3 * 16;
 
 /// This is the `cpu` line and the `cpuN` lines of one `/proc/stat` read (`fs/proc/stat.c`).
 pub const ProcStat = struct {
@@ -279,7 +279,7 @@ fn calculateBusyCount(samples: []const ?CpuSample, cpu_count: ?u32) ?u32 {
     const busy_count_max: u32 = count * comptime std.math.pow(u32, 10, busy_count_scale);
     // The kernel's iowait can go down (`man 5 proc`), so the share can pass 1.
     const busy_count = @min(busy * busy_count_max / total, busy_count_max);
-    // The clamp keeps this at most `busy_count_max`, which is a `u32`.
+    assert(busy_count <= busy_count_max);
     return @intCast(busy_count);
 }
 
@@ -299,8 +299,9 @@ fn calculateFrequencyGhz(samples: []const ?CpuSample) ?u32 {
     const step_khz = khz_per_ghz / comptime std.math.pow(u128, 10, frequency_ghz_scale);
     const divisor = time_ticks * step_khz;
     // Adding half the divisor rounds to the nearest step.
-    // The asserts keep the result at most 429497, which fits a `u32`.
-    return @intCast((khz_time_ticks + divisor / 2) / divisor);
+    const frequency_ghz = (khz_time_ticks + divisor / 2) / divisor;
+    assert(frequency_ghz <= (std.math.maxInt(u32) + step_khz / 2) / step_khz);
+    return @intCast(frequency_ghz);
 }
 
 /// This drops the third decimal, like 45125 to 4512.
