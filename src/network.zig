@@ -319,6 +319,7 @@ test "parseRoute when several default routes exist" {
         interface_name: []const u8,
     }{
         .{ .metric_eth0 = "200", .metric_eth1 = "100", .interface_name = "eth1" },
+        .{ .metric_eth0 = "100", .metric_eth1 = "200", .interface_name = "eth0" },
         .{ .metric_eth0 = "100", .metric_eth1 = "100", .interface_name = "eth0" },
         .{ .metric_eth0 = "-1", .metric_eth1 = "4294", .interface_name = "eth1" },
         .{ .metric_eth0 = "-2147483648", .metric_eth1 = "2147483647", .interface_name = "eth1" },
@@ -357,9 +358,11 @@ test "parseRoute when a line is bad" {
         "eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\t0",
         "abcdefghijklmnop\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0",
         "\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0",
+        "eth\x000\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0",
         "eth/0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0",
         "eth:0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0",
         "eth 0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0",
+        "eth\xA00\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0",
         ".\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0",
         "..\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0",
         "eth0\t0000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0",
@@ -584,7 +587,7 @@ test "Network.fromSamples when a rate is unknown" {
     }
 }
 
-test "Network.fromSamples when a count is unknown" {
+test "Network.fromSamples when a count or increase is unknown" {
     const cases = [_]struct {
         link_stats: ?LinkStats,
         baseline: ?LinkStats,
@@ -612,6 +615,17 @@ test "Network.fromSamples when a count is unknown" {
             .baseline = buildLinkStats(.{ .rx_dropped = 2 }),
             .error_count = null,
             .drop_count = 1,
+        },
+        .{
+            .link_stats = buildLinkStats(.{ .rx_errors = 3, .tx_dropped = 4 }),
+            .baseline = buildLinkStats(.{
+                .rx_errors = std.math.maxInt(u64),
+                .tx_errors = 1,
+                .rx_dropped = std.math.maxInt(u64),
+                .tx_dropped = 1,
+            }),
+            .error_count = 3,
+            .drop_count = 4,
         },
     };
     for (cases) |case| {
