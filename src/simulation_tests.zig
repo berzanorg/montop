@@ -584,7 +584,7 @@ test "Sampler.sample when the interface name is the longest" {
     sampler.init(&io);
     defer sampler.deinit(&io);
 
-    try testing.expectEqual(10, tick(&io, &sampler).link_stats.?.tx_packets);
+    try testing.expectEqual(9, tick(&io, &sampler).link_stats.?.tx_bytes);
 }
 
 test "Sampler.sample when the file is gone" {

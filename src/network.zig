@@ -118,8 +118,6 @@ fn parseMetric(text: []const u8) ?u32 {
 /// Its `rx_dropped` also counts `rx_missed_errors`.
 /// The kernel adds the two in `dev_seq_printf_stats` (`net/core/net-procfs.c`).
 pub const LinkStats = struct {
-    rx_packets: u64,
-    tx_packets: u64,
     rx_bytes: u64,
     tx_bytes: u64,
     rx_errors: u64,
@@ -128,7 +126,7 @@ pub const LinkStats = struct {
     tx_dropped: u64,
 
     comptime {
-        assert(@sizeOf(LinkStats) == 64);
+        assert(@sizeOf(LinkStats) == 48);
     }
 };
 
@@ -170,11 +168,9 @@ pub fn parseNetDev(options: struct { text: []const u8, interface_name: []const u
         if (fields.next() != null) return null;
         return .{
             .rx_bytes = number_list[0],
-            .rx_packets = number_list[1],
             .rx_errors = number_list[2],
             .rx_dropped = number_list[3],
             .tx_bytes = number_list[8],
-            .tx_packets = number_list[9],
             .tx_errors = number_list[10],
             .tx_dropped = number_list[11],
         };
@@ -435,8 +431,6 @@ fn parseNetDevNode(text: []const u8) ?LinkStats {
 test "parseNetDev" {
     const text = net_dev_header ++ net_dev_line_lo ++ net_dev_line_node;
     try std.testing.expectEqual(LinkStats{
-        .rx_packets = 2157729945,
-        .tx_packets = 1974264683,
         .rx_bytes = 1809333898628,
         .tx_bytes = 1646441478023,
         .rx_errors = 3,
@@ -461,7 +455,7 @@ test "parseNetDev when the name is the longest" {
     comptime assert(name.len == interface_name_size_max);
     const text = name ++ ": 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n";
     const link_stats = parseNetDev(.{ .text = text, .interface_name = name });
-    try std.testing.expectEqual(10, link_stats.?.tx_packets);
+    try std.testing.expectEqual(9, link_stats.?.tx_bytes);
 }
 
 test "parseNetDev when the text is cut" {

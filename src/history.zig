@@ -43,7 +43,7 @@ pub const Sample = struct {
     services: std.enums.EnumArray(Unit, ?UnitReading),
 
     comptime {
-        assert(@sizeOf(Sample) == 4608);
+        assert(@sizeOf(Sample) == 4592);
     }
 };
 
@@ -79,7 +79,7 @@ pub const History = struct {
     link_stats_baseline: ?network.LinkStats,
 
     comptime {
-        assert(@sizeOf(History) == 16120);
+        assert(@sizeOf(History) == 15864);
     }
 
     pub const empty: History = .{
@@ -331,8 +331,6 @@ fn buildProcStat(time_ticks_busy: u64) cpu.ProcStat {
 
 fn buildLinkStats(value: u64) network.LinkStats {
     return .{
-        .rx_packets = value,
-        .tx_packets = value,
         .rx_bytes = value,
         .tx_bytes = value,
         .rx_errors = value,

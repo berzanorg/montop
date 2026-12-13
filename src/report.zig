@@ -185,8 +185,6 @@ fn buildSampleKnown(tick: u32) Sample {
     sample.hugepage_count_free_2mib = 1;
     sample.hugepage_count_free_1gib = 0;
     sample.link_stats = .{
-        .rx_packets = 0,
-        .tx_packets = 0,
         .rx_bytes = 1000 * tick,
         .tx_bytes = 2000 * tick,
         .rx_errors = 5 + tick,
