@@ -125,13 +125,13 @@ pub const Response = struct {
     }
 };
 
-pub const ParseResult = union(enum) {
+const ParseResult = union(enum) {
     incomplete,
     complete: Response,
     invalid: InvalidReason,
 };
 
-pub const InvalidReason = enum {
+const InvalidReason = enum {
     /// This is a bad status line or content length.
     header,
     /// This is a response, or a header, too big for the buffer.
