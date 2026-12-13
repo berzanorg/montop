@@ -195,7 +195,7 @@ pub const History = struct {
         const link_stats = sample.link_stats orelse return;
         if (history.link_stats_previous) |link_stats_previous| {
             if (isDrop(.{ .earlier = link_stats_previous, .later = link_stats })) {
-                // The counters were reset to 0 while montop watched.
+                // A drop means the counters were reset to 0.
                 history.link_stats_baseline = std.mem.zeroes(network.LinkStats);
             }
         } else {
@@ -224,7 +224,7 @@ pub const History = struct {
             const is_restart = isRestart(.{
                 .time_ms_previous = time_ms_previous,
                 .time_ms = options.time_ms,
-                // Every good response has an uptime, so this is the previous response's.
+                // The last known uptime is the previous response's.
                 .uptime_us_previous = history.metrics_previous.get(.monad_total_uptime_us).?,
                 .uptime_us = uptime_us,
             });
@@ -249,14 +249,13 @@ pub const History = struct {
         history.block_change_uptime_us = null;
     }
 
-    /// This takes each metric's first value as its baseline, and 0 after a reset.
+    /// This updates each metric's baseline and last known value.
     fn pushBaseline(history: *History, now: *const Metrics) void {
-        // A metric has a baseline exactly when it has a last known value.
         assert(history.metrics_baseline.present.eql(history.metrics_previous.present));
         for (std.enums.values(Metric)) |metric| {
             const value = now.get(metric) orelse continue;
             if (history.metrics_previous.get(metric)) |value_previous| {
-                // A count lower than its last known value was reset to 0 while montop watched.
+                // A count lower than its last known value was reset to 0.
                 if (value < value_previous) history.metrics_baseline.set(metric, 0);
             } else {
                 history.metrics_baseline.set(metric, value);
@@ -278,7 +277,7 @@ fn isDrop(options: struct { earlier: network.LinkStats, later: network.LinkStats
     return false;
 }
 
-/// This is true when the uptime went down, or grew too little for montop's elapsed time.
+/// This is true when the uptime went down, or grew too little for the time passed.
 fn isRestart(options: struct {
     time_ms_previous: u64,
     time_ms: u64,
@@ -427,7 +426,7 @@ test "History.push when the history is full" {
         sample.proc_stat = buildProcStat(tick);
         sample.link_stats = buildLinkStats(tick);
         const response = buildResponseAt(10_000 + tick * 250);
-        // The last tick has no response, so its slot must not keep the shifted one.
+        // The last tick has no response, so its slot must not keep the copy that the shift left.
         history.push(&sample, .{ .response = if (tick == 29) null else &response });
     }
     try std.testing.expectEqual(13, history.sample_count);
@@ -510,7 +509,7 @@ test "History.push when a link counter goes down" {
             sample.time_ms = 500;
             @field(sample.link_stats.?, name) = value;
             history.push(&sample, .{ .response = null });
-            // A drop below the previous reading resets to 0, even above the first reading.
+            // A drop resets the baseline to 0, even when the value stays above the first reading.
             const baseline = if (value < 2000) buildLinkStats(0) else buildLinkStats(1000);
             try std.testing.expectEqual(baseline, history.link_stats_baseline);
         }
@@ -541,7 +540,7 @@ test "History.push when a metric count goes down" {
         .{ .values = &.{ 50, null, 40 }, .baseline = 0 },
         .{ .values = &.{ 50, null, 60 }, .baseline = 50 },
         .{ .values = &.{ null, 70 }, .baseline = 70 },
-        // The reset to 60 stays above the baseline, and the previous response lacks the count.
+        // The last known value of 100 outlives the gap, so 60 counts as a reset.
         .{ .values = &.{ 50, 100, null, 60 }, .baseline = 0 },
     };
     for (cases) |case| {
