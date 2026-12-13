@@ -1,7 +1,6 @@
-//! This file holds every syscall the program makes.
+//! This file holds every syscall and `cpuid` instruction the program runs.
 //! Each tick's reads and socket operations go through one io_uring ring.
 //! Plain syscalls run only at startup and on rare events.
-//! This file also runs the `cpuid` instruction.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -28,7 +27,7 @@ pub const InitError = error{
     SystemResources,
 };
 
-/// This is the ring with its two counts.
+/// Each queued buffer or address must stay unchanged until its completion is taken.
 pub const IO = struct {
     ring: linux.IoUring,
     /// This counts operations written but not yet taken by the kernel.
@@ -36,14 +35,12 @@ pub const IO = struct {
     /// This counts operations the kernel took whose completion is not read yet.
     in_flight_count: u32,
 
-    /// This makes the ring.
     pub fn init() InitError!IO {
         var ring = linux.IoUring.init(
             submission_entry_count,
             linux.IORING_SETUP_SUBMIT_ALL,
         ) catch |err| return switch (err) {
-            // A kernel without io_uring gives `ENOSYS`.
-            // A kernel older than `SUBMIT_ALL` gives `EINVAL`.
+            // A kernel lacking io_uring (`ENOSYS`) or `SUBMIT_ALL` (`EINVAL`) is not supported.
             // An errno std does not know counts the same.
             error.SystemOutdated, error.ArgumentsInvalid, error.Unexpected => error.NotSupported,
             error.PermissionDenied => error.PermissionDenied,
@@ -55,8 +52,7 @@ pub const IO = struct {
             // A security module can deny the mapping (`security_mmap_file` in `mm/util.c`).
             error.AccessDenied,
             => error.SystemResources,
-            // This file and std choose the entry count, the parameters and the mapping.
-            // So these are bugs.
+            // These are bugs, as this file and std choose the entry count, parameters and mapping.
             error.EntriesZero,
             error.EntriesNotPowerOfTwo,
             error.ParamsOutsideAccessibleAddressSpace,
@@ -65,8 +61,7 @@ pub const IO = struct {
             => unreachable,
         };
         errdefer ring.deinit();
-        // Linux 6.8 has both features (`io_uring/io_uring.c`).
-        // The wait needs `EXT_ARG`.
+        // Linux 6.8 has the wait's `EXT_ARG` and the full queue's `NODROP` (`io_uring/io_uring.c`).
         // With `NODROP` a completion that finds the queue full waits in kernel memory.
         // The queue holds 512 and never fills, since at most 256 operations exist.
         const features = linux.IORING_FEAT_EXT_ARG | linux.IORING_FEAT_NODROP;
@@ -76,14 +71,12 @@ pub const IO = struct {
         return .{ .ring = ring, .queued_count = 0, .in_flight_count = 0 };
     }
 
-    /// This is only for the tests.
-    /// The program exits without it.
+    /// Only the tests call this, as the program exits without it.
     pub fn deinit(io: *IO) void {
         io.ring.deinit();
     }
 
     /// This queues a read from offset 0, so a `/proc` file starts over (`fs/seq_file.c`).
-    /// The buffer must stay unchanged until the completion is taken.
     pub fn queueRead(io: *IO, user_data: UserData, fd: i32, buffer: []u8) void {
         assert(buffer.len > 0);
         assert(buffer.len <= std.math.maxInt(u32));
@@ -94,7 +87,6 @@ pub const IO = struct {
     }
 
     /// This queues a connect of a socket from `openSocket`.
-    /// The address must stay unchanged until the completion is taken.
     pub fn queueConnect(io: *IO, user_data: UserData, fd: i32, address: *const Address) void {
         assert(address.family == linux.AF.INET);
         assert(std.mem.bigToNative(u32, address.addr) >> 24 == 127);
@@ -105,7 +97,6 @@ pub const IO = struct {
     }
 
     /// This queues a send on a connected socket.
-    /// The buffer must stay unchanged until the completion is taken.
     /// io_uring sends with `MSG_NOSIGNAL` (`io_uring/net.c`).
     /// A broken connection gives `EPIPE` without `SIGPIPE`.
     pub fn queueSend(io: *IO, user_data: UserData, fd: i32, buffer: []const u8) void {
@@ -117,7 +108,6 @@ pub const IO = struct {
     }
 
     /// This queues a receive on a connected socket.
-    /// The buffer must stay unchanged until the completion is taken.
     /// It waits by `poll` until bytes or the peer's end come (`io_uring/poll.c`).
     /// A result of 0 means the peer closed.
     pub fn queueReceive(io: *IO, user_data: UserData, fd: i32, buffer: []u8) void {
@@ -128,8 +118,7 @@ pub const IO = struct {
         entry.user_data = @bitCast(user_data);
     }
 
-    /// This cancels the operation of `fd` that waits in the kernel.
-    /// A canceled operation reports `-ECANCELED`.
+    /// This makes the waiting operation of `fd` report `-ECANCELED`.
     /// A racing completion can keep its result (`io_poll_cancel` in `io_uring/poll.c`).
     /// The completion is posted by task work before the call returns (`io_uring/poll.c`).
     /// An operation the kernel has not taken, or one already done, stays as it is.
@@ -158,7 +147,6 @@ pub const IO = struct {
     }
 
     /// This takes a submission entry and counts it as queued.
-    /// The caller fills the entry.
     /// Untaken completions still count against the queue limit.
     fn enqueue(io: *IO, user_data: UserData, fd: i32) *linux.io_uring_sqe {
         assert(user_data.padding == 0);
@@ -176,7 +164,7 @@ pub const IO = struct {
         if (io.queued_count == 0) return;
         const taken_count = io.ring.submit() catch |err| switch (err) {
             // Each of these means the kernel took nothing (`io_uring/io_uring.c`).
-            // `Unexpected` is `ENOMEM` from the first submit (`io_uring/tctx.c`).
+            // Std's `Unexpected` here is `ENOMEM` from the first submit (`io_uring/tctx.c`).
             error.SystemResources,
             error.CompletionQueueOvercommitted,
             error.SignalInterrupt,
@@ -194,8 +182,7 @@ pub const IO = struct {
         io.countTaken(taken_count);
     }
 
-    /// This passes the queued operations to the kernel and waits for one completion or the
-    /// timeout.
+    /// This passes the queued operations to the kernel and waits for one completion or a timeout.
     /// It returns early on a signal, or when the kernel took only some entries.
     pub fn submitAndWait(io: *IO, timeout_ms: u64) void {
         assert(io.ring.fd >= 0);
@@ -205,7 +192,6 @@ pub const IO = struct {
         assert(submit_count == io.queued_count);
 
         // The timeout counts from now on `CLOCK_MONOTONIC` (`io_uring/io_uring.c`).
-        // It is under 1 s, so `sec` is 0.
         comptime assert(constants.tick_ms < std.time.ms_per_s);
         const timeout: linux.kernel_timespec = .{
             .sec = 0,
@@ -234,8 +220,7 @@ pub const IO = struct {
             // This file makes the ring and the argument, so any other errno is a bug.
             else => unreachable,
         }
-        // This is the count the kernel took.
-        // A timeout or signal after it is not reported.
+        // This counts what the kernel took, even when a timeout or signal came after.
         assert(result <= submit_count);
         io.countTaken(@intCast(result));
     }
@@ -248,7 +233,7 @@ pub const IO = struct {
         assert(io.queued_count == io.ring.sq_ready());
     }
 
-    /// This takes one completion, or returns `null` when none is ready. It never calls the kernel.
+    /// This takes one ready completion without calling the kernel, or returns `null`.
     pub fn take(io: *IO) ?Completion {
         if (io.ring.cq_ready() == 0) return null;
         assert(io.in_flight_count > 0);
@@ -275,8 +260,7 @@ pub const IO = struct {
         const result = linux.open(path, flags, 0);
         switch (linux.errno(result)) {
             .SUCCESS => {},
-            // The path comes from the program, so `EFAULT` is a bug.
-            // The call takes no directory file number, so `EBADF` is a bug.
+            // The program gives the path and no `dirfd`, so `EFAULT` and `EBADF` are bugs.
             // A file system can give `EINVAL` (`fs/kernfs/file.c`), so that one is `null`.
             .FAULT, .BADF => unreachable,
             else => return null,
@@ -286,9 +270,7 @@ pub const IO = struct {
     }
 
     /// This makes a TCP socket for IPv4, or returns `null` when it cannot.
-    /// It needs no `SOCK_NONBLOCK`.
-    /// A ring operation first tries without blocking.
-    /// Then it waits by `poll` (`io_uring/net.c`).
+    /// It needs no `SOCK_NONBLOCK`, as a ring operation polls when it must wait (`io_uring/net.c`).
     pub fn openSocket(io: *IO) ?i32 {
         _ = io;
         const result = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
@@ -347,8 +329,7 @@ pub const IO = struct {
         const watch_result = linux.inotify_add_watch(fd, path, linux.IN.CREATE);
         switch (linux.errno(watch_result)) {
             .SUCCESS => return fd,
-            // The path pointer is valid.
-            // The instance is open.
+            // The path pointer and the instance are both valid.
             .FAULT, .BADF => unreachable,
             // Watch setup can fail the security check
             // (`inotify_find_inode` in `fs/notify/inotify/inotify_user.c`).
@@ -369,8 +350,7 @@ pub const IO = struct {
         const result = linux.statx(linux.AT.FDCWD, path, 0, .{ .TYPE = true }, &statx);
         switch (linux.errno(result)) {
             .SUCCESS => {},
-            // The path comes from the program, so `EFAULT` is a bug.
-            // The call takes `AT_FDCWD`, so `EBADF` is a bug.
+            // The program gives the path and `AT_FDCWD`, so `EFAULT` and `EBADF` are bugs.
             .FAULT, .BADF => unreachable,
             else => return null,
         }
@@ -470,8 +450,7 @@ fn writeBytes(fd: i32, bytes: []const u8) !void {
 fn openBoundSocket(io: *IO) !struct { i32, Address } {
     const fd = io.openSocket().?;
     errdefer io.close(fd);
-    // Port 0 asks the kernel for a free port.
-    // Then `getsockname` tells which.
+    // The free port the kernel picks for port 0 is read by `getsockname`.
     var address: Address = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
     const bind_result = linux.bind(fd, @ptrCast(&address), @sizeOf(Address));
     try testing.expectEqual(.SUCCESS, linux.errno(bind_result));
@@ -539,8 +518,7 @@ test "IO.queueRead" {
         var buffer: [32 * 1024]u8 = undefined;
         io.queueRead(.{ .operation = .file_read }, fd, &buffer);
         io.submit();
-        // A `/proc` read does not wait for data, so its first try in the submit ends it
-        // (`io_uring/rw.c`).
+        // A `/proc` read does not wait for data, so the submit ends it (`io_uring/rw.c`).
         const completion = io.take().?;
         try expectNoWorker(&io);
         try testing.expect(completion.result > 0);
@@ -684,8 +662,7 @@ test "IO.queueReceive" {
     try testing.expectEqual(UserData{ .operation = .socket }, first.user_data);
     try testing.expectEqual(4, first.result);
     try testing.expectEqualStrings("abcd", &buffer);
-    // The last byte waits in the socket.
-    // So the next receive is done at the submit.
+    // The last byte waits in the socket, so the next receive is done at the submit.
     io.queueReceive(.{ .operation = .socket }, fd, &buffer);
     io.submit();
     try testing.expectEqual(1, io.take().?.result);
@@ -863,8 +840,7 @@ test "IO.submitAndWait" {
         .it_value = .{ .sec = 0, .nsec = expiry_ms * std.time.ns_per_ms },
     };
 
-    // A try shows the timer ending the wait early.
-    // A scheduling delay can spoil a try, so a few are allowed.
+    // One of a few tries must show the timer ending the wait early, as a delay can spoil a try.
     const try_count_max = 3;
     var try_count: u32 = 0;
     while (try_count < try_count_max) : (try_count += 1) {
@@ -889,8 +865,7 @@ test "IO.submitAndWait" {
         try expectNoWorker(&io);
 
         const completion = io.take().?;
-        // A timer read gives the expiry count as a `u64` in the CPU's byte order
-        // (`fs/timerfd.c`).
+        // A timer read gives the expiry count as a `u64` in native byte order (`fs/timerfd.c`).
         try testing.expectEqual(8, completion.result);
         try testing.expectEqual(1, std.mem.readInt(u64, &buffer, builtin.cpu.arch.endian()));
         try testing.expect(wait_ms >= expiry_ms);
@@ -911,7 +886,7 @@ test "IO.submitAndWait when nothing completes" {
     io.queueRead(.{ .operation = .file_read }, fds[0], &buffer);
     try testing.expectEqual(1, io.queued_count);
     const start_ms = io.readClockMs();
-    // This is the shortest wait allowed. The wait itself submits the read.
+    // The shortest wait allowed also submits the read.
     io.submitAndWait(1);
     try testing.expect(io.readClockMs() - start_ms >= 1);
     try expectNoWorker(&io);
@@ -976,8 +951,7 @@ test "IO.read" {
     const size = io.read(fd, &buffer).?;
     try testing.expect(size < buffer.len);
     try testing.expect(std.mem.endsWith(u8, buffer[0..size], "\n"));
-    // The second read starts at offset 0 again.
-    // Its length can differ, since the counts in the file change.
+    // The second read starts over at offset 0, so its length follows the changed counts.
     const size_again = io.read(fd, &buffer).?;
     try testing.expect(std.ascii.isDigit(buffer[0]));
     try testing.expect(std.mem.endsWith(u8, buffer[0..size_again], "\n"));
@@ -1152,9 +1126,7 @@ test "IO.readCpuid" {
         for (words, 0..) |word, index| {
             std.mem.writeInt(u32, text[index * 4 ..][0..4], word, .little);
         }
-        // A short brand ends with zeros.
-        // Some Intel brands start with spaces.
-        // These 16 bytes may be only spaces.
+        // The brand is printable up to its first zero, even when Intel's leading spaces fill it.
         for (std.mem.sliceTo(&text, 0)) |character| {
             try testing.expect(std.ascii.isPrint(character));
         }
