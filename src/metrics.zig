@@ -322,6 +322,20 @@ const response_body =
 const response = buildResponseText(response_body);
 
 test "parse" {
+    const result = parse(response).complete;
+    for (std.enums.values(Metric)) |metric| {
+        try std.testing.expect(result.metrics.get(metric) != null);
+    }
+    try std.testing.expectEqual(412328239137, result.metrics.get(.monad_total_uptime_us));
+    try std.testing.expectEqual(126006777, result.metrics.get(.monad_execution_ledger_block_num));
+    try std.testing.expectEqual(1365629614592, result.metrics.get(.monad_triedb_disk_used_bytes));
+    try std.testing.expectEqual(.mainnet, result.chain);
+    const version: Version = .{ .major = 0, .minor = 16, .patch = 5 };
+    try std.testing.expectEqual(version, result.service_version);
+    try std.testing.expectEqual(result, parse(response ++ "monad_total_uptime_us 2\n").complete);
+}
+
+test "parse when the response is incomplete or invalid" {
     const ok = "HTTP/1.1 200 OK\r\n";
     for ([_][]const u8{
         "",
@@ -356,9 +370,6 @@ test "parse" {
     for (cases) |case| {
         try std.testing.expectEqual(ParseResult{ .invalid = case.invalid }, parse(case.text));
     }
-
-    const text = comptime buildResponseText(name ++ " 1\n") ++ ok;
-    try std.testing.expectEqual(1, parse(text).complete.metrics.get(.monad_total_uptime_us));
 }
 
 test "parse when a value is bad" {
@@ -450,19 +461,6 @@ test "parse when the header never ends" {
     @memcpy(text_buffer[0..status_line_start.len], status_line_start);
     try std.testing.expectEqual(.incomplete, parse(text_buffer[0 .. response_size_max - 1]));
     try std.testing.expectEqual(ParseResult{ .invalid = .response_size }, parse(&text_buffer));
-}
-
-test "parse when the response is whole" {
-    const result = parse(response).complete;
-    for (std.enums.values(Metric)) |metric| {
-        try std.testing.expect(result.metrics.get(metric) != null);
-    }
-    try std.testing.expectEqual(412328239137, result.metrics.get(.monad_total_uptime_us));
-    try std.testing.expectEqual(126006777, result.metrics.get(.monad_execution_ledger_block_num));
-    try std.testing.expectEqual(1365629614592, result.metrics.get(.monad_triedb_disk_used_bytes));
-    try std.testing.expectEqual(.mainnet, result.chain);
-    const version: Version = .{ .major = 0, .minor = 16, .patch = 5 };
-    try std.testing.expectEqual(version, result.service_version);
 }
 
 test "parse when the response is cut" {
