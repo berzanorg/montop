@@ -44,7 +44,6 @@ pub const Unit = enum {
 /// This is the number of units, which bounds every loop over the rows.
 pub const service_count = std.enums.values(Unit).len;
 
-/// These are the tag names with dashes for underscores, like `monad-bft`.
 const unit_names: std.EnumArray(Unit, []const u8) = names: {
     var names: std.EnumArray(Unit, []const u8) = undefined;
     for (std.enums.values(Unit)) |unit| {
@@ -56,7 +55,6 @@ const unit_names: std.EnumArray(Unit, []const u8) = names: {
     break :names names;
 };
 
-/// This is the size of the longest cgroup directory name, `monad-exec-events-uploader.service`.
 const directory_name_size_max = size: {
     var unit_name_size_max = 0;
     for (unit_names.values) |unit_name| {
@@ -102,7 +100,6 @@ pub fn parsePidsCurrent(text: []const u8) ?u32 {
     return std.math.cast(u32, stdx.parseDecimalLine(text) orelse return null);
 }
 
-/// This is one reading of a unit's CPU time.
 pub const ServiceSample = struct { time_ms: u64, usage_usec: ?u64 };
 
 /// This holds one row of the services panel, with `null` for an unknown value.
@@ -136,8 +133,7 @@ pub const Service = struct {
 };
 
 /// This is how many CPUs the unit kept busy, from its CPU time in the window.
-/// A drop in the CPU time starts the window again.
-/// A drop means the unit started again in a new cgroup.
+/// A drop in the CPU time starts the window again, as the unit restarted in a new cgroup.
 /// Systemd deletes the empty cgroup of a stopped unit (`unit_prune_cgroup` in systemd's
 /// `src/core/cgroup.c`).
 /// A new cgroup's CPU time starts at 0 (`cgroup_create` in `kernel/cgroup/cgroup.c`).
@@ -162,7 +158,6 @@ fn calculateCpuBusyCount(samples: []const ServiceSample) ?u32 {
 
     const elapsed_ms = newest.time_ms - start_time_ms;
     const elapsed_us = std.math.mul(u64, elapsed_ms, std.time.us_per_ms) catch return null;
-    // This is the CPU time used per second, in µs, with `busy_count_scale` decimals.
     const busy_us_per_second = stdx.calculatePerSecond(.{
         .earlier = start_usage_usec,
         .later = usage_usec_newest,
@@ -177,8 +172,7 @@ fn calculateCpuBusyCount(samples: []const ServiceSample) ?u32 {
 /// It is `null` when the stat is unknown or the sum overflows, which only bad text can cause.
 fn calculateMemorySizeUsed(memory_stat: ?MemoryStat) ?u64 {
     const stat = memory_stat orelse return null;
-    // The kernel reads each counter on its own (`memcg_stat_format` in `mm/memcontrol.c`).
-    // So `slab_reclaimable` can exceed `kernel`.
+    // Each counter is read alone, so `slab_reclaimable` can exceed `kernel` (`mm/memcontrol.c`).
     const kernel = stat.kernel -| stat.slab_reclaimable;
     var size = stat.anon;
     for ([_]u64{ stat.shmem, kernel, stat.sock }) |part| {
@@ -191,8 +185,7 @@ fn calculateMemorySizeUsed(memory_stat: ?MemoryStat) ?u64 {
 /// It is `null` when the stat is unknown or the sum overflows, which only bad text can cause.
 fn calculateMemorySizeCache(memory_stat: ?MemoryStat) ?u64 {
     const stat = memory_stat orelse return null;
-    // The kernel reads each counter on its own (`memcg_stat_format` in `mm/memcontrol.c`).
-    // So `shmem` can exceed `file`.
+    // Each counter is read alone, so `shmem` can exceed `file` (`mm/memcontrol.c`).
     const file = stat.file -| stat.shmem;
     return std.math.add(u64, file, stat.slab_reclaimable) catch null;
 }
@@ -209,7 +202,6 @@ pub const Others = struct {
         assert(@sizeOf(Others) == 32);
     }
 
-    /// This subtracts each row from the machine's values in `options`.
     pub fn fromServices(services: []const Service, options: struct {
         cpu_busy_count: ?u32,
         memory_size_used: ?u64,
@@ -244,7 +236,6 @@ pub const Others = struct {
     }
 };
 
-/// This is `whole - part`, or `null` when either is unknown.
 fn subtract(comptime T: type, options: struct { whole: ?T, part: ?T }) ?T {
     const whole = options.whole orelse return null;
     const part = options.part orelse return null;
@@ -253,27 +244,24 @@ fn subtract(comptime T: type, options: struct { whole: ?T, part: ?T }) ?T {
 }
 
 /// This sorts the rows by CPU use, most first, unknown last.
-/// The rows come in `Unit` order, and rows with the same use keep it.
+/// Rows with the same use keep their `Unit` order.
 pub fn sort(services: []Service) void {
     assert(services.len <= service_count);
     for (0..services.len -| 1) |index| {
         assert(@backingInt(services[index].unit) < @backingInt(services[index + 1].unit));
     }
-    // Insertion sort is stable, and fast enough for at most `service_count` rows.
+    // A stable insertion sort is fast enough for at most `service_count` rows.
     std.sort.insertion(Service, services, {}, isBusier);
 }
 
-/// This is true when `service` uses more CPU than `other`, with unknown as the least.
 fn isBusier(_: void, service: Service, other: Service) bool {
     const cpu_busy_count = service.cpu_busy_count orelse return false;
     const cpu_busy_count_other = other.cpu_busy_count orelse return true;
     return cpu_busy_count > cpu_busy_count_other;
 }
 
-/// This is the size of the inotify read buffer.
-/// It holds the longest event, so a read never fails with `EINVAL`
+/// This holds the longest inotify event, so a read never fails with `EINVAL`
 /// (`fs/notify/inotify/inotify_user.c`).
-/// It also holds 64 events of the longest unit name.
 /// More events wait for the next read.
 pub const event_buffer_size = 4 * stdx.KiB;
 
@@ -300,7 +288,6 @@ const event_count_max = event_buffer_size / event_header_size;
 
 /// This holds the result of one read of inotify events on `system.slice`.
 pub const UnitEvents = struct {
-    /// These units had their cgroup directory created.
     units: std.EnumSet(Unit),
     /// This is true when an event has no name or the bytes are bad, so every unit needs a check.
     rescan: bool,
@@ -308,9 +295,9 @@ pub const UnitEvents = struct {
 
 /// This returns the units whose cgroup directory was created.
 /// An event without a name, like `IN_Q_OVERFLOW` or `IN_IGNORED`, sets `rescan`.
-/// The kernel writes only whole events, each name padded with zeros
-/// (`fs/notify/inotify/inotify_user.c`).
-/// So only the bounds are checked, and a bad name matches no unit.
+/// The kernel writes only whole events with zero-padded names (`fs/notify/inotify/inotify_user.c`).
+/// So only the bounds are checked.
+/// A bad name matches no unit.
 pub fn parseUnitEvents(events: []const u8) UnitEvents {
     assert(events.len <= event_buffer_size);
     var unit_events: UnitEvents = .{ .units = .empty, .rescan = false };
@@ -334,8 +321,7 @@ pub fn parseUnitEvents(events: []const u8) UnitEvents {
             unit_events.rescan = true;
             continue;
         }
-        // The watch has only `IN_CREATE`, and Linux sends only the events of its mask.
-        // So each event with a name is a creation (`fsnotify` in `fs/notify/fsnotify.c`).
+        // A named event is a creation, as the watch has only `IN_CREATE` (`fs/notify/fsnotify.c`).
         if (event.mask & linux.IN.ISDIR == 0) continue;
         const unit = Unit.fromDirectoryName(std.mem.sliceTo(name_field, 0)) orelse continue;
         unit_events.units.insert(unit);
@@ -436,7 +422,7 @@ test "parseCpuStat when the text is damaged" {
     }
 }
 
-/// These lines come from a node's `memory.stat` of `monad-bft`, with some lines that montop skips.
+/// These lines come from a node's `memory.stat` of `monad-bft`, with lines that the parser skips.
 const memory_stat_lines = [_][]const u8{
     "anon 334135296\n",
     "file 863453184\n",
@@ -481,7 +467,7 @@ test "parseMemoryStat when a key is missing or repeated" {
 }
 
 test "parseMemoryStat when the text is cut" {
-    // This is the text up to the `slab_reclaimable` line, the last one that montop reads.
+    // This is the text up to the `slab_reclaimable` line, the last one that the parser reads.
     const text_size_read = comptime stdx.joinLines(memory_stat_lines[0..11]).len;
     for (0..memory_stat_text.len) |size| {
         const expected: ?MemoryStat = if (size < text_size_read) null else memory_stat_node;
@@ -604,7 +590,6 @@ test "Service.fromSamples when the CPU time is unknown" {
 }
 
 test "Service.fromSamples when the CPU time goes down" {
-    // The samples are 250 ms apart.
     const cases = [_]struct { usage_usec: []const ?u64, cpu_busy_count: ?u32 }{
         // Each gap after the drop has its own rate, so a window that starts one sample off fails.
         .{ .usage_usec = &.{ 900_000, 960_000, 10_000, 100_000, 130_000 }, .cpu_busy_count = 24 },
