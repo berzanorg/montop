@@ -1,4 +1,4 @@
-//! This turns one metrics response into the values montop shows.
+//! This turns the node's metrics response into `Node`.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -16,10 +16,9 @@ pub const transactions_per_second_scale = 1;
 /// This makes 9963 mean 99.63 %.
 pub const percent_scale = 2;
 
-/// A field is `null` when it is unknown, too big for its type, or not for this role.
-/// Each `_count` is a total since the node started.
-/// Each `_increase` is its growth since montop started.
-/// After a node restart it is the growth since the node started.
+/// This holds the node's values, `null` when unknown, too big for its type, or for the other role.
+/// Each `_count` with an `_increase` is a total since the node started.
+/// Each `_increase` is its count's growth since it was first read or last reset.
 pub const Node = struct {
     role: ?Role,
     status: ?Status,
@@ -184,7 +183,6 @@ pub const Node = struct {
     }
 };
 
-/// This returns `null` unless the syncing metric is 0 or 1.
 fn getSyncing(now: *const Metrics) ?bool {
     const syncing = now.get(.monad_statesync_syncing) orelse return null;
     return switch (syncing) {
@@ -221,7 +219,7 @@ fn calculateStatesyncBlockCountRemaining(now: *const Metrics, status: ?Node.Stat
     return std.math.sub(u64, target, progress) catch null;
 }
 
-/// This is an older response and the newest one, to see how much the metrics grew.
+/// This pairs older metrics with the newest, to see how much each metric grew.
 const Window = struct {
     start: ?*const Metrics,
     end: *const Metrics,
@@ -276,7 +274,7 @@ fn calculateRoundPercent(now: *const Metrics, metric: Metric) ?u64 {
 }
 
 fn getVoteDelayMs(now: *const Metrics, metric: Metric) ?u64 {
-    // Monad reports 0 until it has samples (`monad-consensus-state/src/vote_delay_metrics.rs`).
+    // Monad reports 0 with no recent samples (`monad-consensus-state/src/vote_delay_metrics.rs`).
     const delay_ms = now.get(metric) orelse return null;
     return if (delay_ms == 0) null else delay_ms;
 }
@@ -439,7 +437,6 @@ test "Node.fromMetrics when the node is a validator" {
 }
 
 test "Node.fromMetrics when the stake or syncing differs" {
-    // A `null` metric is missing from the response.
     const cases = [_]struct {
         stake: ?u64,
         syncing: ?u64,
@@ -463,7 +460,6 @@ test "Node.fromMetrics when the stake or syncing differs" {
 }
 
 test "Node.fromMetrics when statesync is not running" {
-    // A `null` metric is missing from the response.
     const cases = [_]struct {
         syncing: ?u64,
         target: ?u64,
@@ -490,7 +486,6 @@ test "Node.fromMetrics when statesync is not running" {
 }
 
 test "Node.fromMetrics when statesync runs" {
-    // A `null` metric is missing from the response.
     const cases = [_]struct {
         target: ?u64,
         progress: ?u64,
