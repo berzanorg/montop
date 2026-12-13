@@ -268,53 +268,52 @@ pub const Cpu = struct {
     }
 };
 
-/// This is the busy share of the CPU time in the window, times the CPU count.
-fn calculateBusyCount(samples: []const ?CpuSample, cpu_count: ?u32) ?u32 {
+/// This returns the oldest known sample and the newest, which the rates are measured between.
+/// It is `null` when the newest is unknown or no older sample is known.
+fn findWindow(samples: []const ?CpuSample) ?struct { oldest: CpuSample, newest: CpuSample } {
     assert(samples.len <= constants.sample_count_max);
-    const count = cpu_count orelse return null;
-    assert(count <= cpu_count_max);
-
     if (samples.len == 0) return null;
     const newest = samples[samples.len - 1] orelse return null;
     for (samples[0 .. samples.len - 1]) |sample| {
-        const oldest = sample orelse continue;
-        if (newest.time_ticks_busy < oldest.time_ticks_busy) return null;
-        if (newest.time_ticks_total <= oldest.time_ticks_total) return null;
-        const busy: u128 = newest.time_ticks_busy - oldest.time_ticks_busy;
-        const total: u128 = newest.time_ticks_total - oldest.time_ticks_total;
-        const busy_count_max: u32 = count * comptime std.math.pow(u32, 10, busy_count_scale);
-        // The kernel's iowait can go down (`man 5 proc`), so the share can pass 1.
-        const busy_count = @min(busy * busy_count_max / total, busy_count_max);
-        // The clamp keeps this at most `busy_count_max`, which is a `u32`.
-        return @intCast(busy_count);
+        if (sample) |oldest| return .{ .oldest = oldest, .newest = newest };
     }
     return null;
+}
+
+/// This is the busy share of the CPU time in the window, times the CPU count.
+fn calculateBusyCount(samples: []const ?CpuSample, cpu_count: ?u32) ?u32 {
+    const count = cpu_count orelse return null;
+    assert(count <= cpu_count_max);
+    const window = findWindow(samples) orelse return null;
+    if (window.newest.time_ticks_busy < window.oldest.time_ticks_busy) return null;
+    if (window.newest.time_ticks_total <= window.oldest.time_ticks_total) return null;
+    const busy: u128 = window.newest.time_ticks_busy - window.oldest.time_ticks_busy;
+    const total: u128 = window.newest.time_ticks_total - window.oldest.time_ticks_total;
+    const busy_count_max: u32 = count * comptime std.math.pow(u32, 10, busy_count_scale);
+    // The kernel's iowait can go down (`man 5 proc`), so the share can pass 1.
+    const busy_count = @min(busy * busy_count_max / total, busy_count_max);
+    // The clamp keeps this at most `busy_count_max`, which is a `u32`.
+    return @intCast(busy_count);
 }
 
 /// This is the average reading in the window, each weighted by its CPU's busy time, rounded.
 /// It is turbostat's `Bzy_MHz`, estimated without root.
 fn calculateFrequencyGhz(samples: []const ?CpuSample) ?u32 {
-    assert(samples.len <= constants.sample_count_max);
-    if (samples.len == 0) return null;
-    const newest = samples[samples.len - 1] orelse return null;
-    for (samples[0 .. samples.len - 1]) |sample| {
-        const oldest = sample orelse continue;
-        const time_ticks: u128 =
-            newest.frequency_sums.time_ticks -% oldest.frequency_sums.time_ticks;
-        if (time_ticks == 0) return null;
-        const khz_time_ticks: u128 =
-            newest.frequency_sums.khz_time_ticks -% oldest.frequency_sums.khz_time_ticks;
-        // Each counted reading is from 1 kHz to `maxInt(u32)` kHz, so the average is too.
-        assert(khz_time_ticks >= time_ticks);
-        assert(khz_time_ticks <= time_ticks * std.math.maxInt(u32));
-        const khz_per_ghz = 1_000_000;
-        const step_khz = khz_per_ghz / comptime std.math.pow(u128, 10, frequency_ghz_scale);
-        const divisor = time_ticks * step_khz;
-        // Adding half the divisor rounds to the nearest step.
-        // The asserts keep the result at most 429497, which fits a `u32`.
-        return @intCast((khz_time_ticks + divisor / 2) / divisor);
-    }
-    return null;
+    const window = findWindow(samples) orelse return null;
+    const sums_oldest = window.oldest.frequency_sums;
+    const sums_newest = window.newest.frequency_sums;
+    const time_ticks: u128 = sums_newest.time_ticks -% sums_oldest.time_ticks;
+    if (time_ticks == 0) return null;
+    const khz_time_ticks: u128 = sums_newest.khz_time_ticks -% sums_oldest.khz_time_ticks;
+    // Each counted reading is from 1 kHz to `maxInt(u32)` kHz, so the average is too.
+    assert(khz_time_ticks >= time_ticks);
+    assert(khz_time_ticks <= time_ticks * std.math.maxInt(u32));
+    const khz_per_ghz = 1_000_000;
+    const step_khz = khz_per_ghz / comptime std.math.pow(u128, 10, frequency_ghz_scale);
+    const divisor = time_ticks * step_khz;
+    // Adding half the divisor rounds to the nearest step.
+    // The asserts keep the result at most 429497, which fits a `u32`.
+    return @intCast((khz_time_ticks + divisor / 2) / divisor);
 }
 
 /// This drops the third decimal, like 45125 to 4512.
