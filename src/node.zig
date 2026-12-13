@@ -21,8 +21,8 @@ pub const percent_scale = 2;
 /// Each `_increase` is its growth since montop started.
 /// After a node restart it is the growth since the node started.
 pub const Node = struct {
-    role: ?enum { full_node, validator },
-    status: ?enum { starting, statesync, live },
+    role: ?Role,
+    status: ?Status,
     chain: ?metrics.Chain,
     version: ?metrics.Version,
     uptime_us: u64,
@@ -60,6 +60,9 @@ pub const Node = struct {
     udp_error_count_send_increase: ?u64,
     udp_drop_count_egress: ?u64,
     udp_drop_count_egress_increase: ?u64,
+
+    const Role = enum { full_node, validator };
+    const Status = enum { starting, statesync, live };
 
     comptime {
         assert(@sizeOf(Node) == 528);
@@ -191,7 +194,7 @@ fn getSyncing(now: *const Metrics) ?bool {
     };
 }
 
-fn chooseRole(now: *const Metrics) @FieldType(Node, "role") {
+fn chooseRole(now: *const Metrics) ?Node.Role {
     // A validator reads as a full node until a new round sets its stake (`monad-state/src/lib.rs`).
     const stake_bps = now.get(.monad_state_node_state_self_stake_bps) orelse return null;
     if (stake_bps > 0) return .validator;
@@ -200,7 +203,7 @@ fn chooseRole(now: *const Metrics) @FieldType(Node, "role") {
     return if (syncing) null else .full_node;
 }
 
-fn chooseStatus(now: *const Metrics) @FieldType(Node, "status") {
+fn chooseStatus(now: *const Metrics) ?Node.Status {
     const syncing = getSyncing(now) orelse return null;
     if (syncing) {
         // Syncing is 1 from the start, before any target (`monad-statesync-executor/src/lib.rs`).
@@ -213,7 +216,7 @@ fn chooseStatus(now: *const Metrics) @FieldType(Node, "status") {
 
 fn calculateStatesyncBlockCountRemaining(
     now: *const Metrics,
-    status: @FieldType(Node, "status"),
+    status: ?Node.Status,
 ) ?u64 {
     if (status != .statesync) return null;
     const target = now.get(.monad_statesync_last_target) orelse return null;
@@ -278,7 +281,7 @@ fn getVoteDelayMs(now: *const Metrics, metric: Metric) ?u64 {
     return if (delay_ms == 0) null else delay_ms;
 }
 
-fn getBroadcastLatencyMs(now: *const Metrics, role: @FieldType(Node, "role")) ?u64 {
+fn getBroadcastLatencyMs(now: *const Metrics, role: ?Node.Role) ?u64 {
     const count_metric: Metric, const p99_metric: Metric = switch (role orelse return null) {
         .validator => .{
             .monad_bft_raptorcast_udp_primary_broadcast_latency_count,
@@ -440,7 +443,7 @@ test "Node.fromMetrics when the role changes" {
     const cases = [_]struct {
         stake: ?u64,
         syncing: ?u64,
-        role: @FieldType(Node, "role"),
+        role: ?Node.Role,
     }{
         .{ .stake = 0, .syncing = 0, .role = .full_node },
         .{ .stake = 0, .syncing = 1, .role = null },
@@ -465,7 +468,7 @@ test "Node.fromMetrics when the status changes" {
         syncing: ?u64,
         target: ?u64,
         block: ?u64,
-        status: @FieldType(Node, "status"),
+        status: ?Node.Status,
     }{
         .{ .syncing = 0, .target = null, .block = null, .status = null },
         .{ .syncing = 0, .target = null, .block = 0, .status = .starting },
@@ -491,7 +494,7 @@ test "Node.fromMetrics when statesync runs" {
     const cases = [_]struct {
         target: ?u64,
         progress: ?u64,
-        status: @FieldType(Node, "status"),
+        status: ?Node.Status,
         block_count_remaining: ?u64,
     }{
         .{ .target = null, .progress = null, .status = null, .block_count_remaining = null },
