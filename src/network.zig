@@ -58,8 +58,8 @@ fn parseRouteLine(line: []const u8) ?Route {
     const metric_text = field_list[6];
     const mask_text = field_list[7];
     // The kernel writes `*` as the name of a route without an interface (`net/ipv4/fib_trie.c`).
-    const has_device = !std.mem.eql(u8, interface_name, "*");
-    if (has_device and !isInterfaceName(interface_name)) return null;
+    const has_interface = !std.mem.eql(u8, interface_name, "*");
+    if (has_interface and !isInterfaceName(interface_name)) return null;
     const destination = parseHex(destination_text, 8) orelse return null;
     const flags = parseHex(flags_text, 4) orelse return null;
     const metric = parseMetric(metric_text) orelse return null;
@@ -67,7 +67,7 @@ fn parseRouteLine(line: []const u8) ?Route {
     return .{
         .interface_name = interface_name,
         .metric = metric,
-        .is_default = has_device and destination == 0 and mask == 0 and flags & RTF_REJECT == 0,
+        .is_default = has_interface and destination == 0 and mask == 0 and flags & RTF_REJECT == 0,
     };
 }
 
