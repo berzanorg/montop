@@ -134,9 +134,7 @@ fn findWindow(samples: []const DiskStatSample) ?[]const DiskStatSample {
     var previous: ?DiskStat = null;
     for (samples, 0..) |sample, index| {
         const disk_stat = sample.disk_stat orelse continue;
-        if (previous) |earlier| {
-            if (isDrop(.{ .earlier = earlier, .later = disk_stat })) start_index = index;
-        } else {
+        if (previous == null or isDrop(.{ .earlier = previous.?, .later = disk_stat })) {
             start_index = index;
         }
         previous = disk_stat;
