@@ -268,7 +268,7 @@ fn calculateRoundPercent(now: *const Metrics, metric: Metric) ?u64 {
     const tc_count = now.get(.monad_state_consensus_events_enter_new_round_tc) orelse return null;
     const whole = std.math.add(u64, qc_count, tc_count) catch return null;
     if (whole == 0) return null;
-    const hundred_percent = 100 * std.math.pow(u128, 10, percent_scale);
+    const hundred_percent = comptime 100 * std.math.pow(u128, 10, percent_scale);
     return std.math.cast(u64, @as(u128, part) * hundred_percent / whole);
 }
 
