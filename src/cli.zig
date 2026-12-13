@@ -1,4 +1,5 @@
-//! These are montop's command line arguments: the help, the flags, and their errors.
+//! This parses the command line arguments into a command.
+//! It holds the help text and writes the error line for a bad argument.
 
 const std = @import("std");
 const assert = std.debug.assert;
