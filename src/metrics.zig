@@ -181,7 +181,7 @@ pub fn parse(text: []const u8) ParseResult {
         if (metric_line.value) |value| metrics.values.set(metric, value);
         if (metric == .monad_total_uptime_us) uptime_labels = metric_line.labels;
     }
-    if (metrics.get(.monad_total_uptime_us) == null) return .{ .invalid = .uptime };
+    if (!metrics.present.contains(.monad_total_uptime_us)) return .{ .invalid = .uptime };
 
     const chain_text = parseLabel(.{ .labels = uptime_labels, .name = "network" }) orelse "";
     const service_version_text =
