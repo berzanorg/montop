@@ -441,7 +441,7 @@ test "Node.fromMetrics when the node is a validator" {
     try std.testing.expectEqual(40, node.broadcast_latency_ms_p99);
 }
 
-test "Node.fromMetrics when the role changes" {
+test "Node.fromMetrics when the stake or syncing differs" {
     // A `null` metric is missing from the response.
     const cases = [_]struct {
         stake: ?u64,
@@ -465,7 +465,7 @@ test "Node.fromMetrics when the role changes" {
     }
 }
 
-test "Node.fromMetrics when the status changes" {
+test "Node.fromMetrics when statesync is not running" {
     // A `null` metric is missing from the response.
     const cases = [_]struct {
         syncing: ?u64,
