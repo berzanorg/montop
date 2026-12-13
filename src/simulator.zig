@@ -443,7 +443,6 @@ pub const Simulator = struct {
         const text = simulator.writeProcStat();
         const file = &simulator.files[0];
         if (file.contents == null and !draw(random, back_chance)) return;
-        file.change_count += 1;
         if (file.contents == null) {
             file.replace_count += 1;
             file.contents = text;

@@ -90,8 +90,6 @@ pub const FakeFile = struct {
     /// This counts the times the file was removed and made again at the same path.
     /// A file opened before a replacement fails to read.
     replace_count: u32 = 0,
-    /// This counts the changes, a replacement included.
-    change_count: u32 = 0,
     /// This is the number of a block device, like the node `/dev/triedb`.
     device_number: ?DeviceNumber = null,
 };
@@ -125,13 +123,6 @@ pub const FakeServer = struct {
     /// Then a receive gives 0.
     /// After a reset, the next send or receive gives `ECONNRESET`.
     pub const End = struct { size: u64, reset: bool };
-};
-
-/// This is the version of a file that a ring read copied.
-/// It tells a check which contents a read saw.
-pub const Copied = struct {
-    row: u32,
-    change_count: u32,
 };
 
 /// This is the chance of a fault, as a fraction.
@@ -293,8 +284,6 @@ const Request = struct {
     ready_ms: u64,
     /// This is set when the request is done.
     result: i32,
-    /// This is `null` unless a done file read copied a file.
-    copied: ?Copied,
 
     /// This is what the request does, with the bytes it uses.
     const Kind = union(enum) {
@@ -432,9 +421,6 @@ pub const IO = struct {
     running_count: u32,
     /// This counts the requests the kernel has not taken.
     queued_count: u32,
-    /// This is what the read that `take` last returned copied.
-    /// Only a successful file read sets this field.
-    taken_copied: ?Copied,
     /// This is `null` while no inotify instance is open.
     inotify: ?Inotify,
 
@@ -462,7 +448,6 @@ pub const IO = struct {
             .completed_count = 0,
             .running_count = 0,
             .queued_count = 0,
-            .taken_copied = null,
             .inotify = null,
         };
     }
@@ -566,7 +551,6 @@ pub const IO = struct {
             .open_file = undefined,
             .ready_ms = undefined,
             .result = undefined,
-            .copied = null,
         };
         const span: Span = .fromRequest(&request);
         // Two pending requests never share a byte.
@@ -687,7 +671,7 @@ pub const IO = struct {
     /// This sets the result of a running request that is ready, and returns whether it was.
     fn completeRequest(io: *IO, running: *Request) bool {
         switch (running.open_file) {
-            .file => |file| {
+            .file => {
                 if (running.ready_ms > io.clock_ms) return false;
                 const size = io.copy(running.open_file, running.kind.read) orelse {
                     running.result = result_gone;
@@ -695,10 +679,6 @@ pub const IO = struct {
                 };
                 // The `copy` call copies at most `read_size_max` bytes, so the size fits.
                 running.result = @intCast(size);
-                running.copied = .{
-                    .row = file.row,
-                    .change_count = io.files[file.row].change_count,
-                };
             },
             .inotify => {
                 // The `close` call asserts that no read of a closed instance runs.
@@ -747,7 +727,6 @@ pub const IO = struct {
 
     /// This takes one completion, or returns `null` when none is ready.
     pub fn take(io: *IO) ?Completion {
-        io.taken_copied = null;
         if (io.completed_count == 0) return null;
         const completed = io.requests[0];
         const pending_count = io.completed_count + io.running_count + io.queued_count;
@@ -765,7 +744,6 @@ pub const IO = struct {
         assert(index < spans.len);
         assert(std.meta.eql(spans[index], span));
         @memmove(spans[index .. spans.len - 1], spans[index + 1 ..]);
-        io.taken_copied = completed.copied;
         return .{ .user_data = user_data, .result = completed.result };
     }
 
@@ -1594,7 +1572,6 @@ test "IO.submit" {
     // Both are done at once, in order.
     try testing.expectEqual(Completion{ .user_data = loadavg_user_data, .result = 1 }, io.take().?);
     try testing.expectEqual(Completion{ .user_data = stat_user_data, .result = 3 }, io.take().?);
-    try testing.expectEqual(Copied{ .row = 1, .change_count = 0 }, io.taken_copied);
     try testing.expectEqualStrings("1", loadavg_buffer[0..1]);
     try testing.expectEqualStrings("cpu", stat_buffer[0..3]);
 }
@@ -1825,20 +1802,13 @@ test "IO.submitAndWait when completions come out of order" {
 }
 
 test "IO.submitAndWait when the file changes before the read is done" {
-    // The read is done after the change, so it copies change 1.
-    const copied: Copied = .{ .row = 0, .change_count = 1 };
-    const cases = [_]struct {
-        contents: ?[]const u8,
-        replace_count: u32,
-        result: i32,
-        taken_copied: ?Copied,
-    }{
+    const cases = [_]struct { contents: ?[]const u8, replace_count: u32, result: i32 }{
         // An open file reads the new contents.
-        .{ .contents = "wxyz", .replace_count = 0, .result = 4, .taken_copied = copied },
+        .{ .contents = "wxyz", .replace_count = 0, .result = 4 },
         // A removed file fails to read.
-        .{ .contents = null, .replace_count = 0, .result = result_gone, .taken_copied = null },
+        .{ .contents = null, .replace_count = 0, .result = result_gone },
         // A replaced file fails to read.
-        .{ .contents = "wxyz", .replace_count = 1, .result = result_gone, .taken_copied = null },
+        .{ .contents = "wxyz", .replace_count = 1, .result = result_gone },
     };
     for (cases) |case| {
         var files = [_]FakeFile{.{ .path = "/proc/loadavg", .contents = "abc" }};
@@ -1850,11 +1820,10 @@ test "IO.submitAndWait when the file changes before the read is done" {
         io.submit();
         files[0].contents = case.contents;
         files[0].replace_count = case.replace_count;
-        files[0].change_count = 1;
         io.submitAndWait(constants.tick_ms);
         io.submitAndWait(constants.tick_ms);
         try testing.expectEqual(case.result, io.take().?.result);
-        try testing.expectEqual(case.taken_copied, io.taken_copied);
+        if (case.result > 0) try testing.expectEqualStrings("wxyz", buffer[0..4]);
     }
 }
 
@@ -1869,13 +1838,11 @@ test "IO.take" {
     io.queueRead(user_data, fd, &buffer);
     io.submit();
     try testing.expectEqual(Completion{ .user_data = user_data, .result = 3 }, io.take().?);
-    try testing.expectEqual(Copied{ .row = 0, .change_count = 0 }, io.taken_copied);
     try testing.expectEqual(null, io.take());
-    try testing.expectEqual(null, io.taken_copied);
 }
 
 test "IO.take when the file changes after the read is done" {
-    var files = [_]FakeFile{.{ .path = "/proc/loadavg", .contents = "abc", .change_count = 5 }};
+    var files = [_]FakeFile{.{ .path = "/proc/loadavg", .contents = "abc" }};
     var io, const fd = testOpen(&files, .{ .seed = 1 });
     defer testClose(&io, fd);
 
@@ -1884,15 +1851,13 @@ test "IO.take when the file changes after the read is done" {
     io.submit();
     files[0].contents = "wxyz";
     files[0].replace_count = 1;
-    files[0].change_count = 6;
-    // The bytes, the result and `taken_copied` stay.
+    // The bytes and the result stay.
     try testing.expectEqual(3, io.take().?.result);
     try testing.expectEqualStrings("abc", buffer[0..3]);
-    try testing.expectEqual(Copied{ .row = 0, .change_count = 5 }, io.taken_copied);
 }
 
-test "IO.take when two reads copy different versions" {
-    var files = [_]FakeFile{.{ .path = "/proc/loadavg", .contents = "abc", .change_count = 5 }};
+test "IO.take when two reads copy different contents" {
+    var files = [_]FakeFile{.{ .path = "/proc/loadavg", .contents = "abc" }};
     var io, const fd = testOpen(&files, .{ .seed = 1 });
     defer testClose(&io, fd);
 
@@ -1900,14 +1865,12 @@ test "IO.take when two reads copy different versions" {
     io.queueRead(.{ .operation = .file_read, .slot = 0 }, fd, &buffers[0]);
     io.submit();
     files[0].contents = "wxyz";
-    files[0].change_count = 6;
     io.queueRead(.{ .operation = .file_read, .slot = 1 }, fd, &buffers[1]);
     io.submit();
-    // Each completion names the version in its own buffer.
     try testing.expectEqual(3, io.take().?.result);
-    try testing.expectEqual(Copied{ .row = 0, .change_count = 5 }, io.taken_copied);
+    try testing.expectEqualStrings("abc", buffers[0][0..3]);
     try testing.expectEqual(4, io.take().?.result);
-    try testing.expectEqual(Copied{ .row = 0, .change_count = 6 }, io.taken_copied);
+    try testing.expectEqualStrings("wxyz", buffers[1][0..4]);
 }
 
 test "IO.open" {
@@ -2147,12 +2110,10 @@ test "IO.openInotify" {
     io.queueRead(.{ .operation = .file_read }, loadavg_fd, &loadavg_buffer);
     io.submit();
     try testing.expectEqual(1, io.take().?.result);
-    try testing.expect(io.taken_copied != null);
     files[2].contents = "";
     io.submitAndWait(constants.tick_ms);
     try testing.expectEqual(start_ms + constants.tick_ms, io.readClockMs());
     try expectEvents(comptime buildCreatedEvent("a.service"), io.take().?, &buffer);
-    try testing.expectEqual(null, io.taken_copied);
     io.close(loadavg_fd);
     io.close(fd);
     io.deinit();
