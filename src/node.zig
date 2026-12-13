@@ -558,6 +558,19 @@ test "Node.fromMetrics when no time has passed" {
     try std.testing.expectEqual(0, node.block_age_ms);
 }
 
+test "Node.fromMetrics when no block was committed" {
+    const response = metrics.buildResponse(&full_node_values);
+    var window_start = response.metrics;
+    window_start.values.set(.monad_total_uptime_us, 412328239137 - 3_000_000);
+    const node = Node.fromMetrics(&response, .{
+        .baseline = &response.metrics,
+        .window_start = &window_start,
+        .block_change_uptime_us = null,
+    });
+    try std.testing.expectEqual(null, node.block_time_ms);
+    try std.testing.expectEqual(0, node.transactions_per_second);
+}
+
 test "Node.fromMetrics when the node has just started" {
     const response = metrics.buildResponse(&.{
         .{ .metric = .monad_statesync_syncing, .value = 1 },
@@ -585,6 +598,12 @@ test "Node.fromMetrics when the broadcast has no samples" {
 
 test "Node.fromMetrics when a value is too big" {
     var response = metrics.buildResponse(&full_node_values);
+    response.metrics.values.set(.monad_peer_disc_num_peers, std.math.maxInt(u32));
+    response.metrics.values.set(.monad_state_node_state_self_stake_bps, std.math.maxInt(u16));
+    const node_max = buildNode(&response);
+    try std.testing.expectEqual(std.math.maxInt(u32), node_max.peer_count);
+    try std.testing.expectEqual(std.math.maxInt(u16), node_max.stake_percent);
+
     response.metrics.values.set(.monad_peer_disc_num_peers, 1 << 32);
     response.metrics.values.set(.monad_state_node_state_self_stake_bps, 1 << 16);
     const node = buildNode(&response);
