@@ -27,8 +27,7 @@ pub const ProcStat = struct {
     time_ticks_busy: u64,
     /// This is all time the CPUs spent, idle included.
     time_ticks_total: u64,
-    /// This is the number of online CPUs (`fs/proc/stat.c`).
-    /// It is `null` when the `cpuN` lines are cut or bad.
+    /// This is the number of online CPUs, `null` when the `cpuN` lines are cut or bad.
     cpu_count: ?u32,
     /// This is each CPU's busy time by CPU number, `null` for an offline CPU or a bad list.
     cpu_time_ticks_busy: [cpu_count_max]?u64,
@@ -73,10 +72,9 @@ fn parseCpuLines(text: []const u8, cpu_time_ticks_busy: *[cpu_count_max]?u64) ?u
 }
 
 /// This reads 10 fields and uses the first 8 (`man 5 proc`).
-/// This counts `user`, `nice`, `system`, `irq`, `softirq`, and `steal` as busy.
+/// It counts `user`, `nice`, `system`, `irq`, `softirq`, and `steal` as busy.
 /// It counts `idle` and `iowait` as idle.
-/// The last 2, `guest` and `guest_nice`, are already inside `user` and `nice`
-/// (`kernel/sched/cputime.c`).
+/// The last 2, `guest` and `guest_nice`, are inside `user` and `nice` (`kernel/sched/cputime.c`).
 fn parseTimeTicks(fields_text: []const u8) ?struct { busy: u64, total: u64 } {
     var fields = std.mem.tokenizeScalar(u8, fields_text, ' ');
     var busy: u64 = 0;
@@ -93,8 +91,7 @@ fn parseTimeTicks(fields_text: []const u8) ?struct { busy: u64, total: u64 } {
     return .{ .busy = busy, .total = std.math.add(u64, busy, idle) catch return null };
 }
 
-/// This returns the machine's thread count, like 453 in `6.19 6.26 6.26 7/453 281372`.
-/// The kernel writes this line in `fs/proc/loadavg.c`.
+/// This returns the machine's thread count, like 453 in `7/453` (`fs/proc/loadavg.c`).
 pub fn parseLoadavg(text: []const u8) ?u32 {
     const line = std.mem.cutSuffix(u8, text, "\n") orelse return null;
     var fields = std.mem.splitScalar(u8, line, ' ');
@@ -110,10 +107,8 @@ pub fn parseLoadavg(text: []const u8) ?u32 {
 
 /// This returns the Tctl reading in millidegrees Celsius, like 45125 in `45125\n`.
 /// The kernel writes it with `%ld` (`drivers/hwmon/hwmon.c`).
-/// A negative text gives `null`.
-/// A 0 reading gives `null`.
-/// Linux shows 0 for a Tctl below 0 (`k10temp_read_temp` in `drivers/hwmon/k10temp.c`).
-/// Linux 6.12 and newer also show 0 when the sensor read fails (`read_tempreg_nb_zen`).
+/// A negative or 0 reading gives `null`.
+/// Linux shows 0 for a Tctl below 0 and, from 6.11, for a failed read (`drivers/hwmon/k10temp.c`).
 pub fn parseTemperature(text: []const u8) ?u32 {
     const temperature_millicelsius = stdx.parseDecimalLine(text) orelse return null;
     if (temperature_millicelsius == 0) return null;
@@ -164,14 +159,13 @@ fn isModelEnd(word: []const u8) bool {
     return false;
 }
 
-/// A CPU that has not run for 20 ms shows one of these instead of its real frequency.
+/// These are what a CPU shows instead of its real frequency when it has not run for 20 ms.
 /// Linux 6.8 shows `cpuinfo_min_freq`, and later versions show `scaling_min_freq`.
 /// The sources are `arch/x86/kernel/cpu/aperfmperf.c` and `drivers/cpufreq/amd-pstate.c`.
 pub const FrequencyPlaceholders = struct { scaling_min_freq: u32, cpuinfo_min_freq: u32 };
 
 /// This is the most that one CPU may add to a sum in one 250 ms tick.
-/// A window has at most `sample_count_max` samples of at most `cpu_count_max` CPUs.
-/// So a window adds less than 2^64, and newest minus oldest is exact even after a wrap.
+/// It keeps a whole window below 2^64, so newest minus oldest is exact even after a wrap.
 /// A real CPU adds about 25 `USER_HZ` ticks times 5,000,000 kHz in one tick.
 const khz_time_ticks_max = std.math.maxInt(u64) / (cpu_count_max * constants.sample_count_max);
 
@@ -179,8 +173,7 @@ comptime {
     assert(khz_time_ticks_max * cpu_count_max * constants.sample_count_max <= std.math.maxInt(u64));
 }
 
-/// These are running sums of the counted `scaling_cur_freq` readings.
-/// They wrap, so a long run never overflows.
+/// These are wrapping running sums of the counted `scaling_cur_freq` readings.
 pub const FrequencySums = struct {
     /// This is the busy time of the counted readings.
     time_ticks: u64,
@@ -248,13 +241,7 @@ pub const Cpu = struct {
         model: ?[]const u8,
         count: ?u32,
         thread_count: ?u32,
-        /// This is Tctl, the `temp1_input` of the k10temp device (`drivers/hwmon/k10temp.c`).
-        /// That device belongs to AMD node 0, PCI device `0000:00:18.3`.
-        /// The kernel makes one k10temp device per AMD node (`k10temp_probe` in the same file).
-        /// It is `null` when k10temp also serves AMD node 1, PCI device `0000:00:19.3`.
-        /// With k10temp on AMD node 0 only, it shows node 0 even on two sockets.
-        /// It is `null` below CPU family 19h.
-        /// An Intel CPU has no k10temp device (`k10temp_id_table`), so it shows `null`.
+        /// This is Tctl, the k10temp temperature of AMD node 0, as the sampler reads it.
         temperature_millicelsius: ?u32,
     }) Cpu {
         return .{
