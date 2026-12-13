@@ -105,15 +105,13 @@ fn parseHex(text: []const u8, digit_count: u32) ?u32 {
 /// A metric above 2^31 - 1 is written as a negative number.
 fn parseMetric(text: []const u8) ?u32 {
     if (std.mem.cutPrefix(u8, text, "-")) |digits| {
-        const magnitude = stdx.parseDecimal(digits) orelse return null;
+        const decimal = stdx.parseDecimal(digits) orelse return null;
+        const magnitude = std.math.cast(u32, decimal) orelse return null;
         if (magnitude == 0 or magnitude > 1 << 31) return null;
-        // The check above makes this fit a `u32`.
-        return @intCast((1 << 32) - magnitude);
+        return 0 -% magnitude;
     }
     const metric = stdx.parseDecimal(text) orelse return null;
-    if (metric > std.math.maxInt(i32)) return null;
-    // The check above makes this fit a `u32`.
-    return @intCast(metric);
+    return std.math.cast(u31, metric) orelse return null;
 }
 
 /// This holds the counters of one interface, as `/proc/net/dev` shows them.
