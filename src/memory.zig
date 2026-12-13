@@ -5,8 +5,8 @@ const assert = std.debug.assert;
 const stdx = @import("stdx.zig");
 
 /// These are the hugepage sizes of x86-64 (`Documentation/admin-guide/mm/hugetlbpage.rst`).
-pub const page_size_2mib = 2 * stdx.MiB;
-pub const page_size_1gib = 1 * stdx.GiB;
+const page_size_2mib = 2 * stdx.MiB;
+const page_size_1gib = 1 * stdx.GiB;
 
 /// This is the largest KiB value whose size in bytes fits a `u64`.
 const value_kib_max = std.math.maxInt(u64) / stdx.KiB;
