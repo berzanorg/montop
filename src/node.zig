@@ -260,8 +260,8 @@ fn calculateTransactionsPerSecond(window: Window) ?u64 {
 
 fn calculateBlockAgeMs(options: struct { uptime_us: u64, block_change_uptime_us: ?u64 }) ?u64 {
     const block_change_uptime_us = options.block_change_uptime_us orelse return null;
-    const age_us = std.math.sub(u64, options.uptime_us, block_change_uptime_us) catch return null;
-    return age_us / std.time.us_per_ms;
+    assert(block_change_uptime_us <= options.uptime_us);
+    return (options.uptime_us - block_change_uptime_us) / std.time.us_per_ms;
 }
 
 /// This returns the metric's share of all rounds since the node started.
@@ -650,7 +650,10 @@ test "Node.fromMetrics when the metrics are random" {
         const node = Node.fromMetrics(&response, .{
             .baseline = &all[1],
             .window_start = if (random.boolean()) &all[2] else null,
-            .block_change_uptime_us = if (random.boolean()) random.int(u64) else null,
+            .block_change_uptime_us = if (random.boolean())
+                random.uintAtMost(u64, all[0].get(.monad_total_uptime_us).?)
+            else
+                null,
         });
         if (node.role != .validator) {
             try std.testing.expectEqual(null, node.round_percent_leader);
