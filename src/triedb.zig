@@ -11,28 +11,19 @@ const stat_field_count = 17;
 /// This is the sector size that `stat` counts in (`Documentation/block/stat.rst`).
 const sector_size = 512;
 
-/// This is the least wait growth that gives a latency.
-/// The kernel prints whole ms (`block/genhd.c`), so the growth is less than 1 ms off.
-/// From 10 ms up, that is less than 10 % of the growth montop reads.
+/// This keeps the wait error under 10 %, as the kernel prints whole ms (`block/genhd.c`).
 const latency_wait_ms_min = 10;
 
-/// This holds the fields montop reads, named after `Documentation/block/stat.rst`.
+/// This holds fields of `Documentation/block/stat.rst`, under its names.
 pub const DiskStat = struct {
-    /// This is field 1, the reads that ended.
     read_ios: u64,
-    /// This is field 4, the wait of all reads in ms.
     read_ticks: u32,
-    /// This is field 5, the writes that ended.
     write_ios: u64,
-    /// This is field 7, the sectors written.
     write_sectors: u64,
-    /// This is field 8, the wait of all writes in ms.
     write_ticks: u32,
 };
 
-/// This returns `null` unless the text starts with 17 numbers and ends in a newline,
-/// and the waits fit a `u32`.
-/// The kernel writes the wait times as `unsigned int`, so they wrap (`block/genhd.c`).
+/// This keeps the waits in a `u32`, as the kernel writes `unsigned int` (`block/genhd.c`).
 pub fn parseDiskStat(text: []const u8) ?DiskStat {
     const line = std.mem.cutSuffix(u8, text, "\n") orelse return null;
     var fields = std.mem.tokenizeScalar(u8, line, ' ');
@@ -50,10 +41,9 @@ pub fn parseDiskStat(text: []const u8) ?DiskStat {
     };
 }
 
-/// This is one reading of the disk's counters.
 pub const DiskStatSample = struct { time_ms: u64, disk_stat: ?DiskStat };
 
-/// This holds what the Triedb panel shows, with `null` for an unknown value.
+/// This holds what the Triedb panel shows.
 pub const Triedb = struct {
     disk_size_total: ?u64,
     disk_size_used: ?u64,
@@ -111,7 +101,6 @@ pub const Triedb = struct {
     }
 };
 
-/// This is `null` when the used size is unknown or bigger than the total.
 fn validateDiskSizeUsed(options: struct { total: ?u64, used: ?u64 }) ?u64 {
     const used = options.used orelse return null;
     const total = options.total orelse return used;
@@ -120,8 +109,6 @@ fn validateDiskSizeUsed(options: struct { total: ?u64, used: ?u64 }) ?u64 {
 
 /// This returns the samples from the first known one after the last drop to the newest.
 /// The counters start at 0 when the device is added again (`block/bdev.c`).
-/// So a drop in any count starts the window again.
-/// It is `null` when there are no samples or the newest is unknown.
 fn findWindow(samples: []const DiskStatSample) ?[]const DiskStatSample {
     assert(samples.len <= constants.sample_count_max);
     if (samples.len == 0) return null;
@@ -143,15 +130,12 @@ fn findWindow(samples: []const DiskStatSample) ?[]const DiskStatSample {
     return samples[start_index..];
 }
 
-/// This is true when any count went down.
 fn isDrop(options: struct { earlier: DiskStat, later: DiskStat }) bool {
     return options.later.read_ios < options.earlier.read_ios or
         options.later.write_ios < options.earlier.write_ios or
         options.later.write_sectors < options.earlier.write_sectors;
 }
 
-/// This is the slowest latency between two neighbour samples of the window.
-/// It is `null` when no gap has a latency.
 fn findReadLatencyUsMax(window: []const DiskStatSample) ?u32 {
     assert(window.len <= constants.sample_count_max);
     assert(window.len > 0);
@@ -167,7 +151,6 @@ fn findReadLatencyUsMax(window: []const DiskStatSample) ?u32 {
 }
 
 /// This is the wait growth per request that ended, in µs.
-/// It is `null` when no request ended, the wait grew by less than 10 ms, or it overflows a `u32`.
 fn calculateLatencyUs(
     comptime side: enum { read, write },
     options: struct { earlier: DiskStat, later: DiskStat },
@@ -189,7 +172,6 @@ const disk_stat_text =
     "441799726  1087413 4062479368 57220245 21648925 658341933 5439926664  1586917" ++
     "        0 10067132 58809425     5342        0 2799489008     2262        0        0\n";
 
-/// These are the fields of `disk_stat_text`.
 const disk_stat_node: DiskStat = .{
     .read_ios = 441799726,
     .read_ticks = 57220245,
@@ -323,13 +305,11 @@ test "Triedb.fromSamples" {
 }
 
 test "Triedb.fromSamples when the window is full" {
-    // The writes happen in the first gap only, and the last gap has the slowest reads.
-    // So a window that does not start at the oldest sample or end at the newest fails the test.
+    // Writes only in the first gap and the slowest reads in the last catch a cut window.
     comptime assert(constants.sample_count_max == 13);
     var samples: [constants.sample_count_max]DiskStatSample = undefined;
     var read_ticks: u32 = 0;
     for (&samples, 0..) |*sample, index| {
-        // Each gap waits 100 ms for its 1000 reads, and the last gap 500 ms.
         if (index > 0) read_ticks += if (index == samples.len - 1) 500 else 100;
         const is_written = index > 0;
         sample.* = buildDiskStatSample(.{
