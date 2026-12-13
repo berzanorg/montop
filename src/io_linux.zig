@@ -175,14 +175,13 @@ pub const IO = struct {
     pub fn submit(io: *IO) void {
         if (io.queued_count == 0) return;
         const taken_count = io.ring.submit() catch |err| switch (err) {
-            // The kernel had no memory for a request (`EAGAIN` from `io_submit_sqes`).
-            error.SystemResources => 0,
-            // Linux 6.8 to 6.12 never give `EBUSY` (`io_uring/io_uring.c`).
-            // Only a wait gives `EINTR`.
-            error.CompletionQueueOvercommitted, error.SignalInterrupt => 0,
-            // Std turns `ENOMEM` from the first submit into this (`io_uring/tctx.c`).
-            // No other errno of a plain submit becomes this.
-            error.Unexpected => 0,
+            // Each of these means the kernel took nothing (`io_uring/io_uring.c`).
+            // `Unexpected` is `ENOMEM` from the first submit (`io_uring/tctx.c`).
+            error.SystemResources,
+            error.CompletionQueueOvercommitted,
+            error.SignalInterrupt,
+            error.Unexpected,
+            => 0,
             error.FileDescriptorInvalid,
             error.FileDescriptorInBadState,
             error.SubmissionQueueEntryInvalid,
