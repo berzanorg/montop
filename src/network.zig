@@ -21,8 +21,7 @@ const route_field_count = 11;
 /// This route flag (RTF) means the route rejects traffic (`include/uapi/linux/route.h`).
 const RTF_REJECT = 0x0200;
 
-/// This returns the interface of the default route, like `enp4s0`.
-/// The lowest metric wins, then the first route.
+/// This returns the default route's interface, like `enp4s0`: the lowest metric, then the first.
 /// It is `null` when there is no default route or the text is bad.
 /// The name points into `text`.
 pub fn parseRoute(text: []const u8) ?[]const u8 {
@@ -42,7 +41,6 @@ pub fn parseRoute(text: []const u8) ?[]const u8 {
     return route.interface_name;
 }
 
-/// This holds what montop needs from one route line.
 const Route = struct { interface_name: []const u8, metric: u32, is_default: bool };
 
 fn parseRouteLine(line: []const u8) ?Route {
@@ -71,7 +69,6 @@ fn parseRouteLine(line: []const u8) ?Route {
 }
 
 /// This checks a name like the kernel's `dev_valid_name` does (`net/core/dev.c`).
-/// A name has 1 to 15 bytes, is not `.` or `..`, and has no `/`, `:`, or whitespace.
 fn isInterfaceName(text: []const u8) bool {
     if (text.len == 0 or text.len > interface_name_size_max) return false;
     if (std.mem.eql(u8, text, ".") or std.mem.eql(u8, text, "..")) return false;
@@ -83,7 +80,6 @@ fn isInterfaceName(text: []const u8) bool {
     return true;
 }
 
-/// This reads exactly `digit_count` uppercase hex digits, like `00FFFFFF`.
 fn parseHex(text: []const u8, digit_count: u32) ?u32 {
     assert(digit_count <= 8);
     if (text.len != digit_count) return null;
@@ -96,8 +92,7 @@ fn parseHex(text: []const u8, digit_count: u32) ?u32 {
     return value;
 }
 
-/// This reads the metric, a `u32` that the kernel prints as signed (`net/ipv4/fib_trie.c`).
-/// A metric above 2^31 - 1 is written as a negative number.
+/// The kernel prints the `u32` metric as signed, negative above 2^31 - 1 (`net/ipv4/fib_trie.c`).
 fn parseMetric(text: []const u8) ?u32 {
     if (std.mem.cutPrefix(u8, text, "-")) |digits| {
         const decimal = stdx.parseDecimal(digits) orelse return null;
@@ -109,9 +104,8 @@ fn parseMetric(text: []const u8) ?u32 {
     return std.math.cast(u31, metric) orelse return null;
 }
 
-/// This holds the counters of one interface, as `/proc/net/dev` shows them.
-/// Its `rx_dropped` also counts `rx_missed_errors`.
-/// The kernel adds the two in `dev_seq_printf_stats` (`net/core/net-procfs.c`).
+/// This holds the counters montop uses from one interface's line of `/proc/net/dev`.
+/// The kernel adds `rx_missed_errors` to `rx_dropped` (`net/core/net-procfs.c`).
 pub const LinkStats = struct {
     rx_bytes: u64,
     tx_bytes: u64,
@@ -125,25 +119,21 @@ pub const LinkStats = struct {
     }
 };
 
-/// This is `rx_errors` plus `tx_errors`, or `null` on overflow.
 fn countErrors(link_stats: ?LinkStats) ?u64 {
     const stats = link_stats orelse return null;
     return std.math.add(u64, stats.rx_errors, stats.tx_errors) catch null;
 }
 
-/// This is `rx_dropped` plus `tx_dropped`, or `null` on overflow.
 fn countDrops(link_stats: ?LinkStats) ?u64 {
     const stats = link_stats orelse return null;
     return std.math.add(u64, stats.rx_dropped, stats.tx_dropped) catch null;
 }
 
-/// This is the number of counters on an interface line of `/proc/net/dev`.
 const net_dev_field_count = 16;
 
 /// This returns the counters of one interface from `/proc/net/dev` (`net/core/net-procfs.c`).
 /// A line is the name, a colon and 16 numbers: 8 receive counters, then 8 send counters.
-/// It is `null` when no whole line has the name, or when its numbers are bad.
-/// The first line with the name decides.
+/// It is `null` when no whole line has the name, or the first one's numbers are bad.
 /// A last line without a newline is skipped, as the read may have cut it.
 pub fn parseNetDev(options: struct { text: []const u8, interface_name: []const u8 }) ?LinkStats {
     assert(isInterfaceName(options.interface_name));
@@ -173,7 +163,6 @@ pub fn parseNetDev(options: struct { text: []const u8, interface_name: []const u
     return null;
 }
 
-/// This is one reading of the interface counters.
 pub const NetworkSample = struct { time_ms: u64, link_stats: ?LinkStats };
 
 /// This holds what the network panel shows, with `null` for an unknown value.
@@ -232,11 +221,9 @@ pub const Network = struct {
     }
 };
 
-/// This is one counter value and its time.
 const Reading = struct { time_ms: u64, value: u64 };
 
-/// This is the counter's growth per second, from after its last drop to the newest sample.
-/// A drop means the counter was reset.
+/// This is the counter's growth per second from its last drop (a reset) to the newest sample.
 fn calculateBytesPerSecond(
     samples: []const NetworkSample,
     comptime field: std.meta.FieldEnum(LinkStats),
@@ -255,7 +242,6 @@ fn calculateBytesPerSecond(
     }
     const start = window_start orelse return null;
     const end = window_end orelse return null;
-    // The window has no drop.
     assert(start.value <= end.value);
     assert(start.time_ms <= end.time_ms);
     const elapsed_ms = end.time_ms - start.time_ms;
@@ -267,8 +253,6 @@ fn calculateBytesPerSecond(
     });
 }
 
-/// This is the count's growth since its baseline.
-/// It is `null` when either is unknown, or the count is below the baseline.
 fn calculateCountIncrease(options: struct { count: ?u64, baseline: ?u64 }) ?u64 {
     const count = options.count orelse return null;
     const baseline = options.baseline orelse return null;
@@ -420,7 +404,6 @@ const net_dev_line_lo = "    lo:     100       2    0    0    0     0          0
 const net_dev_line_node = "enp4s0: 1809333898628 2157729945    3    4    0     0          0" ++
     "         5 1646441478023 1974264683    6    7    0     0       0          0\n";
 
-/// This parses the line of the node's interface.
 fn parseNetDevNode(text: []const u8) ?LinkStats {
     return parseNetDev(.{ .text = text, .interface_name = "enp4s0" });
 }
