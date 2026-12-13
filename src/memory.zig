@@ -175,10 +175,6 @@ test "parseMeminfo when the text is damaged" {
         inline for (comptime std.meta.fieldNames(Meminfo)) |key| {
             try std.testing.expect(@field(meminfo, key) <= value_kib_max);
         }
-        _ = Memory.fromMeminfo(&meminfo, .{
-            .hugepage_count_free_2mib = random.int(u64),
-            .hugepage_count_free_1gib = random.int(u64),
-        });
     }
 }
 
@@ -225,7 +221,7 @@ test "Memory.fromMeminfo when the readings disagree" {
     meminfo.Shmem = 100_000_000;
     meminfo.SwapFree = meminfo.SwapTotal + 1;
     var memory = Memory.fromMeminfo(&meminfo, .{
-        .hugepage_count_free_2mib = 4096,
+        .hugepage_count_free_2mib = 2049,
         .hugepage_count_free_1gib = 4,
     });
     try std.testing.expectEqual(0, memory.size_cache);
@@ -235,16 +231,45 @@ test "Memory.fromMeminfo when the readings disagree" {
     meminfo = meminfo_node;
     meminfo.Buffers = meminfo.MemTotal;
     memory = Memory.fromMeminfo(&meminfo, .{
-        .hugepage_count_free_2mib = null,
+        .hugepage_count_free_2mib = 1894,
         .hugepage_count_free_1gib = 4,
     });
     try std.testing.expectEqual(meminfo.MemTotal * stdx.KiB, memory.size_cache);
     try std.testing.expectEqual(0, memory.size_used);
+}
+
+test "Memory.fromMeminfo when a hugepage count is unknown" {
+    var memory = Memory.fromMeminfo(&meminfo_node, .{
+        .hugepage_count_free_2mib = null,
+        .hugepage_count_free_1gib = 4,
+    });
     try std.testing.expectEqual(null, memory.hugepage_size_used);
 
     memory = Memory.fromMeminfo(&meminfo_node, .{
-        .hugepage_count_free_2mib = std.math.maxInt(u64),
+        .hugepage_count_free_2mib = 1894,
+        .hugepage_count_free_1gib = null,
+    });
+    try std.testing.expectEqual(null, memory.hugepage_size_used);
+}
+
+test "Memory.fromMeminfo when a free hugepage size overflows" {
+    const count_max = std.math.maxInt(u64);
+    var memory = Memory.fromMeminfo(&meminfo_node, .{
+        .hugepage_count_free_2mib = count_max,
         .hugepage_count_free_1gib = 0,
+    });
+    try std.testing.expectEqual(null, memory.hugepage_size_used);
+
+    memory = Memory.fromMeminfo(&meminfo_node, .{
+        .hugepage_count_free_2mib = 0,
+        .hugepage_count_free_1gib = count_max,
+    });
+    try std.testing.expectEqual(null, memory.hugepage_size_used);
+
+    // Each size fits a `u64`, but their sum does not.
+    memory = Memory.fromMeminfo(&meminfo_node, .{
+        .hugepage_count_free_2mib = count_max / page_size_2mib,
+        .hugepage_count_free_1gib = count_max / page_size_1gib,
     });
     try std.testing.expectEqual(null, memory.hugepage_size_used);
 }
