@@ -995,6 +995,17 @@ test "IO.read when the buffer is full" {
     try testing.expect(std.ascii.isDigit(buffer[0]));
 }
 
+test "IO.read when the file is a folder" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const fd = io.open("/").?;
+    defer io.close(fd);
+
+    var buffer: [8]u8 = undefined;
+    try testing.expectEqual(null, io.read(fd, &buffer));
+}
+
 test "IO.openInotify" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var io = try testInit();
@@ -1022,7 +1033,7 @@ test "IO.openInotify" {
     try testing.expectEqual(.SUCCESS, linux.errno(linux.mkdir(child, 0o700)));
     const too_small = try testTake(&io);
     try testing.expectEqual(.inotify_read, too_small.user_data.operation);
-    try testing.expectEqual(-@as(i32, @backingInt(linux.E.INVAL)), too_small.result);
+    try testing.expectEqual(buildResultFailed(.INVAL), too_small.result);
 
     io.queueRead(.{ .operation = .inotify_read }, fd, buffer[0 .. header_size + 16]);
     const created = try testTake(&io);
