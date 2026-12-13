@@ -47,12 +47,8 @@ pub const Sample = struct {
     }
 };
 
-/// This is the last good metrics response and the time it was pushed.
-const ResponseSeen = struct { time_ms: u64, metrics: Metrics };
-
 /// This holds the last `sample_count_max` samples, oldest first, in one column per source.
-/// It also holds what outlives the window: the newest sample, the last good response,
-/// and the baselines of the counts.
+/// It also holds what outlives the window, like the newest sample and the baselines.
 /// Slices and pointers into it are valid until the next `push`.
 pub const History = struct {
     sample_count: u32,
@@ -65,12 +61,14 @@ pub const History = struct {
     sample_newest: ?Sample,
     response_newest: ?metrics.Response,
     frequency_sums: cpu.FrequencySums,
-    /// This is the last good response, of any age.
-    response_previous: ?ResponseSeen,
+    /// This is the time of the last good response, of any age.
+    response_time_ms_previous: ?u64,
     /// This holds each metric's first value, or 0 after a reset.
     metrics_baseline: Metrics,
     /// This holds each metric's last known value, kept when a response lacks it.
     metrics_previous: Metrics,
+    /// This is the last known block number, forgotten on a restart.
+    block_number_previous: ?u64,
     /// This is the node's uptime when its block number last changed.
     block_change_uptime_us: ?u64,
     /// This is the last known reading of the default route's interface.
@@ -79,7 +77,7 @@ pub const History = struct {
     link_stats_baseline: ?network.LinkStats,
 
     comptime {
-        assert(@sizeOf(History) == 15864);
+        assert(@sizeOf(History) == 15608);
     }
 
     pub const empty: History = .{
@@ -92,9 +90,10 @@ pub const History = struct {
         .sample_newest = null,
         .response_newest = null,
         .frequency_sums = .{ .time_ticks = 0, .khz_time_ticks = 0 },
-        .response_previous = null,
+        .response_time_ms_previous = null,
         .metrics_baseline = .{ .values = .initFill(0), .present = .empty },
         .metrics_previous = .{ .values = .initFill(0), .present = .empty },
+        .block_number_previous = null,
         .block_change_uptime_us = null,
         .link_stats_previous = null,
         .link_stats_baseline = null,
@@ -221,27 +220,32 @@ pub const History = struct {
         // A response from `metrics.parse` always has an uptime.
         const uptime_us = now.get(.monad_total_uptime_us).?;
 
-        if (history.response_previous) |*response_previous| {
-            const is_restart = isRestart(response_previous, .{
+        if (history.response_time_ms_previous) |time_ms_previous| {
+            const is_restart = isRestart(.{
+                .time_ms_previous = time_ms_previous,
                 .time_ms = options.time_ms,
+                // Every good response has an uptime, so this is the previous response's.
+                .uptime_us_previous = history.metrics_previous.get(.monad_total_uptime_us).?,
                 .uptime_us = uptime_us,
             });
-            if (is_restart) {
-                history.forgetNode(options.index);
-            } else if (isBlockChange(.{ .earlier = &response_previous.metrics, .later = now })) {
-                history.block_change_uptime_us = uptime_us;
-            }
+            if (is_restart) history.forgetNode(options.index);
+        }
+        if (now.get(.monad_execution_ledger_block_num)) |block_number| {
+            const block_number_previous = history.block_number_previous orelse block_number;
+            if (block_number != block_number_previous) history.block_change_uptime_us = uptime_us;
+            history.block_number_previous = block_number;
         }
         history.pushBaseline(now);
-        history.response_previous = .{ .time_ms = options.time_ms, .metrics = now.* };
+        history.response_time_ms_previous = options.time_ms;
     }
 
     /// This forgets what came from the node before it restarted.
     /// Every counter of the new node started at 0.
     fn forgetNode(history: *History, index: u32) void {
-        for (history.metrics[0..index]) |*slot| slot.* = null;
+        @memset(history.metrics[0..index], null);
         history.metrics_baseline = .{ .values = .initFill(0), .present = .full };
         history.metrics_previous = .{ .values = .initFill(0), .present = .full };
+        history.block_number_previous = null;
         history.block_change_uptime_us = null;
     }
 
@@ -275,26 +279,17 @@ fn isDrop(options: struct { earlier: network.LinkStats, later: network.LinkStats
 }
 
 /// This is true when the uptime went down, or grew too little for montop's elapsed time.
-fn isRestart(response_previous: *const ResponseSeen, options: struct {
+fn isRestart(options: struct {
+    time_ms_previous: u64,
     time_ms: u64,
+    uptime_us_previous: u64,
     uptime_us: u64,
 }) bool {
-    assert(response_previous.time_ms <= options.time_ms);
-    // A response is kept only when it has an uptime.
-    const uptime_us_previous = response_previous.metrics.get(.monad_total_uptime_us).?;
-    if (options.uptime_us < uptime_us_previous) return true;
-    const uptime_ms_growth = (options.uptime_us - uptime_us_previous) / std.time.us_per_ms;
-    const elapsed_ms = options.time_ms - response_previous.time_ms;
+    assert(options.time_ms_previous <= options.time_ms);
+    if (options.uptime_us < options.uptime_us_previous) return true;
+    const uptime_ms_growth = (options.uptime_us - options.uptime_us_previous) / std.time.us_per_ms;
+    const elapsed_ms = options.time_ms - options.time_ms_previous;
     return elapsed_ms -| uptime_ms_growth > constants.uptime_lag_ms_max;
-}
-
-/// This is true when both block numbers are known and differ.
-fn isBlockChange(options: struct { earlier: *const Metrics, later: *const Metrics }) bool {
-    const block_number_earlier = options.earlier.get(.monad_execution_ledger_block_num) orelse
-        return false;
-    const block_number_later = options.later.get(.monad_execution_ledger_block_num) orelse
-        return false;
-    return block_number_earlier != block_number_later;
 }
 
 const placeholders_none: [cpu.cpu_count_max]?cpu.FrequencyPlaceholders = @splat(null);
@@ -563,7 +558,7 @@ test "History.push when a metric count goes down" {
 }
 
 test "History.push when the node restarts" {
-    // The rows give the last response's time after the one before it, and its uptime.
+    // Each row gives the third response's uptime and its time after the second.
     const cases = [_]struct { elapsed_ms: u64, uptime_ms: u64, is_restart: bool }{
         .{ .elapsed_ms = 5_000, .uptime_ms = 2_000, .is_restart = true },
         .{ .elapsed_ms = 5_000, .uptime_ms = 10_250 + 3_999, .is_restart = true },
@@ -584,11 +579,15 @@ test "History.push when the node restarts" {
         }
         const response = metrics.buildResponse(&.{
             .{ .metric = .monad_total_uptime_us, .value = case.uptime_ms * 1000 },
-            // A new block number on a restart tick is not a block change.
-            .{ .metric = .monad_execution_ledger_block_num, .value = 7 },
             .{ .metric = .monad_state_consensus_events_local_timeout, .value = 9 },
         });
         history.push(&buildSample(250 + case.elapsed_ms), .{ .response = &response });
+        // The first block number after a restart is not a block change.
+        const response_next = metrics.buildResponse(&.{
+            .{ .metric = .monad_total_uptime_us, .value = (case.uptime_ms + 250) * 1000 },
+            .{ .metric = .monad_execution_ledger_block_num, .value = 7 },
+        });
+        history.push(&buildSample(500 + case.elapsed_ms), .{ .response = &response_next });
 
         const window_start = history.findMetricsWindowStart().?;
         const baseline = &history.metrics_baseline;
@@ -602,19 +601,22 @@ test "History.push when the node restarts" {
         } else {
             try std.testing.expectEqual(10_000_000, window_start.get(.monad_total_uptime_us));
             try std.testing.expectEqual(7, timeout_baseline);
-            try std.testing.expectEqual(case.uptime_ms * 1000, history.block_change_uptime_us);
+            const block_change_uptime_us = (case.uptime_ms + 250) * 1000;
+            try std.testing.expectEqual(block_change_uptime_us, history.block_change_uptime_us);
         }
     }
 }
 
 test "History.push when the block number changes" {
     const block_number: Metric = .monad_execution_ledger_block_num;
-    const cases = [_]struct { block_numbers: []const ?u64, block_change_uptime_ms: ?u64 }{
-        .{ .block_numbers = &.{ 5, 6 }, .block_change_uptime_ms = 10_250 },
-        .{ .block_numbers = &.{ 5, 5 }, .block_change_uptime_ms = null },
-        .{ .block_numbers = &.{ 5, null }, .block_change_uptime_ms = null },
-        .{ .block_numbers = &.{ null, 6 }, .block_change_uptime_ms = null },
-        .{ .block_numbers = &.{ 5, 6, 6 }, .block_change_uptime_ms = 10_250 },
+    const cases = [_]struct { block_numbers: []const ?u64, block_change_uptime_us: ?u64 }{
+        .{ .block_numbers = &.{ 5, 6 }, .block_change_uptime_us = 10_250_000 },
+        .{ .block_numbers = &.{ 5, 5 }, .block_change_uptime_us = null },
+        .{ .block_numbers = &.{ 5, null }, .block_change_uptime_us = null },
+        .{ .block_numbers = &.{ null, 6 }, .block_change_uptime_us = null },
+        .{ .block_numbers = &.{ 5, 6, 6 }, .block_change_uptime_us = 10_250_000 },
+        .{ .block_numbers = &.{ 5, null, 5 }, .block_change_uptime_us = null },
+        .{ .block_numbers = &.{ 5, null, 6 }, .block_change_uptime_us = 10_500_000 },
     };
     for (cases) |case| {
         var history: History = .empty;
@@ -625,11 +627,7 @@ test "History.push when the block number changes" {
             });
             history.push(&buildSample(tick * 250), .{ .response = &response });
         }
-        const block_change_uptime_us = if (case.block_change_uptime_ms) |uptime_ms|
-            uptime_ms * 1000
-        else
-            null;
-        try std.testing.expectEqual(block_change_uptime_us, history.block_change_uptime_us);
+        try std.testing.expectEqual(case.block_change_uptime_us, history.block_change_uptime_us);
     }
 }
 
@@ -650,7 +648,7 @@ test "History.push when the response is missing" {
             try std.testing.expectEqual(null, history.metrics[1]);
         }
     }
-    // The block change compares with the last good response, of any age.
+    // A missing response keeps the last known block number.
     try std.testing.expectEqual(10_500_000, history.block_change_uptime_us);
     const uptime_us = history.findMetricsWindowStart().?.get(.monad_total_uptime_us);
     try std.testing.expectEqual(10_000_000, uptime_us);
