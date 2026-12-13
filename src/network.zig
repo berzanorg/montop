@@ -9,9 +9,8 @@ const stdx = @import("stdx.zig");
 /// This fits the header and 31 routes of `/proc/net/route`.
 pub const route_size_max = 32 * route_line_size;
 
-/// This is the longest interface name in bytes.
-/// The kernel's `IFNAMSIZ` is 16 because it counts a final zero (`include/uapi/linux/if.h`).
-pub const interface_name_size_max = 15;
+/// This is `IFNAMSIZ` without its final zero (`include/uapi/linux/if.h`).
+pub const interface_name_size_max = std.os.linux.IFNAMESIZE - 1;
 
 /// This is the size of each route line, padded with spaces (`net/ipv4/fib_trie.c`).
 const route_line_size = 128;
