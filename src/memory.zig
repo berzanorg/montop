@@ -64,12 +64,11 @@ pub const Memory = struct {
         // Shared memory is in `Cached`, but it is in use (`Documentation/filesystems/proc.rst`).
         const cache_kib = meminfo.Buffers + meminfo.Cached + meminfo.SReclaimable -| meminfo.Shmem;
         // The kernel reads each counter at a different moment, so the parts can exceed `MemTotal`.
-        const cache_kib_clamped = @min(cache_kib, meminfo.MemTotal);
         const used_kib = meminfo.MemTotal -| meminfo.MemFree -| meminfo.Hugetlb -| cache_kib;
         return .{
             .size_total = meminfo.MemTotal * stdx.KiB,
             .size_used = used_kib * stdx.KiB,
-            .size_cache = cache_kib_clamped * stdx.KiB,
+            .size_cache = @min(cache_kib, meminfo.MemTotal) * stdx.KiB,
             .size_free = meminfo.MemFree * stdx.KiB,
             .hugepage_size_total = meminfo.Hugetlb * stdx.KiB,
             .hugepage_size_used = calculateHugepageSizeUsed(.{
