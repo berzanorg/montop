@@ -4,15 +4,12 @@ const std = @import("std");
 const assert = std.debug.assert;
 const stdx = @import("stdx.zig");
 
-/// These are the hugepage sizes of x86-64 (`Documentation/admin-guide/mm/hugetlbpage.rst`).
 const page_size_2mib = 2 * stdx.MiB;
 const page_size_1gib = 1 * stdx.GiB;
 
-/// This is the largest KiB value whose size in bytes fits a `u64`.
 const value_kib_max = std.math.maxInt(u64) / stdx.KiB;
 
-/// This holds values from `/proc/meminfo` under the kernel's names, in KiB.
-/// The kernel's kB is 1024 bytes (`fs/proc/meminfo.c`).
+/// This holds `/proc/meminfo` values in KiB (`fs/proc/meminfo.c`).
 pub const Meminfo = struct {
     MemTotal: u64,
     MemFree: u64,
@@ -22,11 +19,11 @@ pub const Meminfo = struct {
     SwapFree: u64,
     Shmem: u64,
     SReclaimable: u64,
-    /// This is every hugepage of every size, unlike `HugePages_Total` (`mm/hugetlb.c`).
+    /// This covers every hugepage size, unlike `HugePages_Total` (`mm/hugetlb.c`).
     Hugetlb: u64,
 };
 
-/// This returns `null` when a key is missing or repeated, or a value is bad or too big for bytes.
+/// This is `null` when a key is missing or repeated, or a value is bad or above `value_kib_max`.
 pub fn parseMeminfo(text: []const u8) ?Meminfo {
     var meminfo: Meminfo = undefined;
     inline for (comptime std.meta.fieldNames(Meminfo)) |key| {
@@ -63,7 +60,7 @@ pub const Memory = struct {
 
         // Shared memory is in `Cached`, but it is in use (`Documentation/filesystems/proc.rst`).
         const cache_kib = meminfo.Buffers + meminfo.Cached + meminfo.SReclaimable -| meminfo.Shmem;
-        // The kernel reads each counter at a different moment, so the parts can exceed `MemTotal`.
+        // The counters are read at different moments, so the parts can add up past `MemTotal`.
         const used_kib = meminfo.MemTotal -| meminfo.MemFree -| meminfo.Hugetlb -| cache_kib;
         return .{
             .size_total = meminfo.MemTotal * stdx.KiB,
@@ -85,8 +82,6 @@ pub const Memory = struct {
     }
 };
 
-/// This is the total minus the size of the free pages.
-/// It is `null` when a free count is unknown, or the free pages take more bytes than the total.
 fn calculateHugepageSizeUsed(options: struct {
     size_total: u64,
     count_free_2mib: ?u64,
@@ -101,7 +96,7 @@ fn calculateHugepageSizeUsed(options: struct {
     return std.math.sub(u64, options.size_total, size_free) catch null;
 }
 
-/// These lines come from a node's `/proc/meminfo`, including three that montop skips.
+/// These lines come from a node's `/proc/meminfo`, with three that `parseMeminfo` skips.
 const meminfo_lines = [_][]const u8{
     "MemTotal:       31491200 kB\n",
     "MemFree:          261896 kB\n",
