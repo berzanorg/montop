@@ -117,7 +117,7 @@ pub const FakeServer = struct {
 
     /// This is what the server does with a connect.
     /// A server whose queue is full lets the connect wait.
-    pub const Connect = enum { accept, refuse, hang };
+    const Connect = enum { accept, refuse, hang };
 
     /// This is how and when the server ends the connection.
     /// The end arrives with the last bytes.
@@ -483,8 +483,7 @@ pub const IO = struct {
     pub fn queueRead(io: *IO, user_data: UserData, fd: i32, buffer: []u8) void {
         assert(buffer.len > 0);
         assert(buffer.len <= std.math.maxInt(u32));
-        // The `calculateOpenFileIndex` call asserts that the number is open.
-        assert(io.open_files[io.calculateOpenFileIndex(fd)].? != .socket);
+        assert(io.getOpenFile(fd).* != .socket);
         @memset(buffer, junk);
         io.queue(user_data, fd, .{ .read = buffer });
     }
@@ -494,8 +493,7 @@ pub const IO = struct {
     pub fn queueConnect(io: *IO, user_data: UserData, fd: i32, address: *const Address) void {
         assert(address.family == linux.AF.INET);
         assert(std.mem.bigToNative(u32, address.addr) >> 24 == 127);
-        // The `calculateOpenFileIndex` call asserts that the number is open.
-        assert(io.open_files[io.calculateOpenFileIndex(fd)].? == .socket);
+        assert(io.getOpenFile(fd).* == .socket);
         // A socket connects once.
         assert(io.socket.?.server == null);
         // The socket operation has one slot, so at most one socket request is pending.
@@ -508,8 +506,7 @@ pub const IO = struct {
     pub fn queueSend(io: *IO, user_data: UserData, fd: i32, buffer: []const u8) void {
         assert(buffer.len > 0);
         assert(buffer.len <= std.math.maxInt(i32));
-        // The `calculateOpenFileIndex` call asserts that the number is open.
-        assert(io.open_files[io.calculateOpenFileIndex(fd)].? == .socket);
+        assert(io.getOpenFile(fd).* == .socket);
         assert(io.socket.?.server.?.connect == .accept);
         assert(!io.socket.?.is_end_reported);
         assert(user_data.operation == .socket);
@@ -521,8 +518,7 @@ pub const IO = struct {
     pub fn queueReceive(io: *IO, user_data: UserData, fd: i32, buffer: []u8) void {
         assert(buffer.len > 0);
         assert(buffer.len <= std.math.maxInt(u32));
-        // The `calculateOpenFileIndex` call asserts that the number is open.
-        assert(io.open_files[io.calculateOpenFileIndex(fd)].? == .socket);
+        assert(io.getOpenFile(fd).* == .socket);
         assert(io.socket.?.server.?.connect == .accept);
         assert(!io.socket.?.is_end_reported);
         assert(user_data.operation == .socket);
@@ -538,8 +534,7 @@ pub const IO = struct {
     /// The fake does the same.
     /// A queued request, or a done one, stays as it is.
     pub fn cancelSync(io: *IO, fd: i32) void {
-        // The `calculateOpenFileIndex` call asserts that the number is open.
-        assert(io.open_files[io.calculateOpenFileIndex(fd)].? == .socket);
+        assert(io.getOpenFile(fd).* == .socket);
         const running_requests = io.requests[io.completed_count..][0..io.running_count];
         for (running_requests, 0..) |*running, index| switch (running.open_file) {
             .file, .inotify => {},
@@ -596,8 +591,7 @@ pub const IO = struct {
         // The first queued requests become the last running ones without a move.
         for (io.requests[io.completed_count + io.running_count ..][0..taken_count]) |*taken| {
             // A queued request of a number that is closed and not opened again is a bug.
-            // The `calculateOpenFileIndex` call asserts that the number is open.
-            taken.open_file = io.open_files[io.calculateOpenFileIndex(taken.fd)].?;
+            taken.open_file = io.getOpenFile(taken.fd).*;
             switch (taken.open_file) {
                 .file => taken.ready_ms = io.drawReadyMs(io.options.read_slow),
                 .inotify => taken.ready_ms = std.math.maxInt(u64),
@@ -839,8 +833,7 @@ pub const IO = struct {
     /// A result equal to the buffer length means the file may be longer.
     pub fn read(io: *IO, fd: i32, buffer: []u8) ?usize {
         assert(buffer.len > 0);
-        // The `calculateOpenFileIndex` call asserts that the number is open.
-        const open_file = io.open_files[io.calculateOpenFileIndex(fd)].?;
+        const open_file = io.getOpenFile(fd).*;
         // The program reads inotify events only through the ring.
         // It never reads the socket.
         assert(open_file == .file);
@@ -858,8 +851,7 @@ pub const IO = struct {
         assert(io.inotify == null);
         if (io.options.inotify_open_fail) return null;
         const fd = io.open(path) orelse return null;
-        // The descriptor was just opened.
-        const open_file = &io.open_files[io.calculateOpenFileIndex(fd)].?;
+        const open_file = io.getOpenFile(fd);
         io.inotify = .{
             .row = open_file.file.row,
             .events = undefined,
@@ -921,8 +913,13 @@ pub const IO = struct {
         }
     }
 
-    /// This returns the index of a file number in `open_files`.
-    /// It asserts that the file is open, so `open_files[index].?` holds.
+    /// This returns what an open file number points to.
+    /// It asserts that the number is open.
+    fn getOpenFile(io: *IO, fd: i32) *OpenFile {
+        return &io.open_files[io.calculateOpenFileIndex(fd)].?;
+    }
+
+    /// This returns the index of an open file number in `open_files`.
     fn calculateOpenFileIndex(io: *const IO, fd: i32) usize {
         assert(fd >= fd_min);
         assert(fd < fd_min + open_file_count_max);
