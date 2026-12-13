@@ -281,7 +281,7 @@ pub const IO = struct {
             .FAULT, .BADF => unreachable,
             else => return null,
         }
-        // A file descriptor is below 2^31.
+        assert(result <= std.math.maxInt(i32));
         return @intCast(result);
     }
 
@@ -299,7 +299,7 @@ pub const IO = struct {
             // Any other error is a limit, like `EMFILE`, or a security policy, like `EACCES`.
             else => return null,
         }
-        // A file descriptor is below 2^31.
+        assert(result <= std.math.maxInt(i32));
         return @intCast(result);
     }
 
@@ -342,7 +342,7 @@ pub const IO = struct {
             .INVAL => unreachable,
             else => return null,
         }
-        // A file descriptor is below 2^31.
+        assert(result <= std.math.maxInt(i32));
         const fd: i32 = @intCast(result);
         const watch_result = linux.inotify_add_watch(fd, path, linux.IN.CREATE);
         switch (linux.errno(watch_result)) {
@@ -854,6 +854,7 @@ test "IO.submitAndWait" {
     defer io.deinit();
     const result = linux.timerfd_create(.MONOTONIC, .{ .NONBLOCK = true, .CLOEXEC = true });
     try testing.expectEqual(.SUCCESS, linux.errno(result));
+    assert(result <= std.math.maxInt(i32));
     const timer: i32 = @intCast(result);
     defer io.close(timer);
     const expiry_ms = 20;
