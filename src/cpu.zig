@@ -56,18 +56,15 @@ pub fn parseProcStat(text: []const u8) ?ProcStat {
 /// It sets only the CPUs it reads.
 fn parseCpuLines(text: []const u8, cpu_time_ticks_busy: *[cpu_count_max]?u64) ?u32 {
     var cpu_count: u32 = 0;
-    var cpu_previous: ?u64 = null;
+    var cpu_number_min: u64 = 0;
     var rest = text;
     while (std.mem.cutPrefix(u8, rest, "cpu")) |after_cpu| {
         const line, rest = std.mem.cutScalar(u8, after_cpu, '\n') orelse return null;
         const cpu_text, const fields_text = std.mem.cutScalar(u8, line, ' ') orelse return null;
         const cpu_number = stdx.parseDecimal(cpu_text) orelse return null;
-        if (cpu_number >= cpu_count_max) return null;
-        if (cpu_previous) |previous| {
-            if (cpu_number <= previous) return null;
-        }
+        if (cpu_number < cpu_number_min or cpu_number >= cpu_count_max) return null;
         cpu_time_ticks_busy[cpu_number] = (parseTimeTicks(fields_text) orelse return null).busy;
-        cpu_previous = cpu_number;
+        cpu_number_min = cpu_number + 1;
         cpu_count += 1;
         assert(cpu_count <= cpu_count_max);
     }
