@@ -135,6 +135,7 @@ pub const Chance = struct {
 };
 
 /// These are the seed and the chance of each fault.
+/// Each chance is drawn anew at each event it names, such as each read.
 /// No fault changes the bytes a read copies.
 pub const Options = struct {
     seed: u64,
@@ -142,33 +143,24 @@ pub const Options = struct {
     /// An `open` still works.
     inotify_open_fail: bool = false,
     /// This makes `openSocket` fail, like a process with no file number left.
-    /// It is drawn per call.
     socket_fail: Chance = .never,
     /// This makes a read done 1 ms to 2 ticks after the kernel takes it, like a read that waits.
-    /// It is drawn per read.
     /// It does not delay an inotify read.
     read_slow: Chance = .never,
     /// This makes a connect done 1 ms to 2 ticks after the kernel takes it, like a busy machine.
-    /// It is drawn per connect.
     /// It does not delay a connect to a server that hangs.
     connect_slow: Chance = .never,
     /// This makes the reply to a send arrive 1 ms to 2 ticks later, like a busy server.
-    /// It is drawn per send.
     reply_slow: Chance = .never,
-    /// This makes the kernel take only the first queued requests, like when it has no memory.
-    /// It is drawn per submit.
+    /// This makes a submit pass only the first queued requests, like when Linux has no memory.
     submit_partial: Chance = .never,
     /// This ends a wait before its time, like a signal.
-    /// It is drawn per wait.
     wait_early: Chance = .never,
     /// This ends a wait 1 ms after its time.
-    /// It is drawn per wait.
     wait_late: Chance = .never,
-    /// This moves the clock 1 tick to 10 s further, like a stopped process or a busy machine.
-    /// It is drawn per wait.
+    /// This makes a wait 1 tick to 10 s longer, like a stopped process or a busy machine.
     clock_jump: Chance = .never,
     /// This posts the completions that a `submitAndWait` call makes ready in random order.
-    /// It is drawn per call.
     completion_shuffle: Chance = .never,
 };
 
@@ -180,11 +172,9 @@ const OpenFile = union(enum) {
         /// This is the file's `replace_count` when it was opened.
         replace_count: u32,
     },
-    /// This marks the one inotify instance.
-    /// Its state is in `IO.inotify`.
+    /// This marks the one inotify instance, whose state is in `IO.inotify`.
     inotify,
-    /// This marks the one socket.
-    /// Its state is in `IO.socket`.
+    /// This marks the one socket, whose state is in `IO.socket`.
     socket,
 };
 
@@ -377,8 +367,7 @@ const Span = struct {
     }
 };
 
-/// This returns the index where the span goes in the sorted spans.
-/// It returns `null` when the span overlaps one of them.
+/// This returns the index where the span goes in the sorted spans, or `null` on an overlap.
 /// The spans are sorted by start address and never overlap.
 /// So only the two neighbors of that index can overlap the span.
 fn findSpanInsertIndex(spans: []const Span, span: Span) ?usize {
@@ -512,11 +501,9 @@ pub const IO = struct {
         io.queue(user_data, fd, .{ .receive = buffer });
     }
 
-    /// This cancels the running request of the socket.
-    /// That request ends with `-ECANCELED`.
-    /// Linux posts that completion by task work before the call returns
+    /// This ends the running request of the socket with `-ECANCELED`.
+    /// Like Linux, the fake posts that completion before the call returns
     /// (`io_poll_cancel_req` in `io_uring/poll.c`).
-    /// The fake does the same.
     /// A queued request, or a done one, stays as it is.
     pub fn cancelSync(io: *IO, fd: i32) void {
         assert(io.getOpenFile(fd).* == .socket);
@@ -535,7 +522,6 @@ pub const IO = struct {
     /// This queues a request of any kind.
     fn queue(io: *IO, user_data: UserData, fd: i32, kind: Request.Kind) void {
         assert(user_data.padding == 0);
-        // `slots_pending` has a flag for each slot below `submission_entry_count`.
         assert(user_data.slot < submission_entry_count);
         // A request counts until its completion is taken, as in `io_linux.zig`.
         const pending_count = io.completed_count + io.running_count + io.queued_count;
@@ -600,7 +586,6 @@ pub const IO = struct {
                         .receive => if (socket.received_size < socket.replied_size) {
                             taken.ready_ms = socket.arrival_ms;
                         } else {
-                            // The end arrives with the last bytes.
                             const never_ms = std.math.maxInt(u64);
                             assert(socket.isEnded(io.clock_ms) == socket.isEnded(never_ms));
                             taken.ready_ms = never_ms;
@@ -738,8 +723,7 @@ pub const IO = struct {
         slot_pending.* = false;
         const span: Span = .fromRequest(&completed);
         const spans = io.spans[0..pending_count];
-        // Each pending span has its own start address.
-        // So the start finds the span.
+        // Each pending span has its own start address, so the start finds the span.
         const index = std.sort.partitionPoint(Span, spans, span.start, isSpanStartBelow);
         assert(index < spans.len);
         assert(std.meta.eql(spans[index], span));
@@ -756,7 +740,7 @@ pub const IO = struct {
         } else return null;
         if (io.files[row].contents == null) return null;
         return io.insertOpenFile(.{
-            // `init` keeps the table at most `row_count_max` rows, so the row fits in `u32`.
+            // The table has at most `row_count_max` rows, so the row fits in `u32`.
             .file = .{ .row = @intCast(row), .replace_count = io.files[row].replace_count },
         });
     }
@@ -787,8 +771,7 @@ pub const IO = struct {
         switch (io.open_files[index].?) {
             .file => {},
             .inotify => {
-                // Linux keeps an instance while a ring read holds it.
-                // The fake does not.
+                // Unlike Linux, the fake drops an instance that a ring read holds.
                 // A done read whose completion is not taken is fine.
                 // A running file read can hold an old file of this number.
                 for (taken[io.completed_count..]) |running| assert(running.open_file != .inotify);
@@ -812,14 +795,12 @@ pub const IO = struct {
     pub fn read(io: *IO, fd: i32, buffer: []u8) ?usize {
         assert(buffer.len > 0);
         const open_file = io.getOpenFile(fd).*;
-        // The program reads inotify events only through the ring.
-        // It never reads the socket.
         assert(open_file == .file);
         return io.copy(open_file, buffer);
     }
 
     /// This makes the one inotify instance on a row of the table.
-    /// It returns `null` when the row is missing.
+    /// It returns `null` when the row is missing or `inotify_open_fail` is set.
     /// Each submit reports new or replaced direct children in table order.
     /// A child made and removed between submits gives no event.
     /// The test changes the table between submits, one change per submit when order matters.
@@ -856,8 +837,7 @@ pub const IO = struct {
     }
 
     /// This returns the leaf's registers from the table.
-    /// A leaf not in the table gives 0 in every register.
-    /// The real IO gives the same on a CPU that is not x86_64.
+    /// A leaf not in the table gives zeros, as the real IO does on a CPU that is not x86_64.
     pub fn readCpuid(io: *IO, leaf: u32) CpuidRegisters {
         assert(io.cpuid_leaves.len <= cpuid_leaf_count_max);
         for (io.cpuid_leaves) |row| {
@@ -967,7 +947,6 @@ fn testClose(io: *IO, fd: i32) void {
 }
 
 /// This is the reference check for `findSpanInsertIndex`.
-/// It stops at the first overlap.
 fn isSpanOverlapping(spans: []const Span, span: Span) bool {
     for (spans) |other| {
         if (other.start < span.end and span.start < other.end) return true;
@@ -1145,7 +1124,6 @@ test "IO.deinit" {
     var io = IO.init(&test_files, .{ .seed = 1 });
     const fd = io.open("/proc/loadavg").?;
     io.close(fd);
-    // The test passes when no assert fails.
     io.deinit();
 }
 
@@ -1323,8 +1301,6 @@ test "IO.queueSend" {
 
 test "IO.queueSend when the server ends" {
     // The server ends at once, or after its first reply.
-    // A send after a close still goes.
-    // Then a receive gives 0.
     const cases = [_]struct { size: u64, reset: bool, result: i32 }{
         .{ .size = 0, .reset = false, .result = test_request_size },
         .{ .size = 0, .reset = true, .result = result_reset },
@@ -1372,8 +1348,7 @@ test "IO.queueReceive" {
 
 test "IO.queueReceive when the server sends pieces" {
     // A piece of 1 KiB leaves 1 byte of this response.
-    // Its bytes differ.
-    // So a piece from the wrong place fails.
+    // Its bytes differ, so a piece from the wrong place fails.
     var response: [1025]u8 = undefined;
     for (&response, 0..) |*byte, index| byte.* = std.ascii.lowercase[index % 26];
     const cases = [_]struct { piece_size_max: u32, buffer_size: usize, sizes: [2]u16 }{
@@ -1460,8 +1435,7 @@ test "IO.queueReceive when the reply is slow" {
     for (cases) |case| {
         var io = IO.init(&.{}, .{ .seed = 1, .reply_slow = .always });
         defer io.deinit();
-        // The server ends with its reply.
-        // So the end is late too.
+        // The server ends with its reply, so the end is late too.
         io.server = .{ .response = "ab", .end = .{ .size = 2, .reset = false } };
         const fd = try testConnect(&io);
         defer io.close(fd);
@@ -1579,7 +1553,7 @@ test "IO.submit" {
 test "IO.submit when nothing is queued" {
     var io = IO.init(&.{}, .{ .seed = 1, .submit_partial = .always });
     defer io.deinit();
-    // `submit` draws a count only when a read is queued, so it draws none here.
+    // A submit draws a count only when a read is queued, so it draws none here.
     io.submit();
     try testing.expectEqual(null, io.take());
 }
@@ -1722,8 +1696,7 @@ test "IO.submitAndWait when the kernel takes only some" {
     var io, const fd = testOpen(&test_files, .{ .seed = 1, .submit_partial = .always });
     defer testClose(&io, fd);
 
-    // With one read queued, the kernel takes none.
-    // The wait then returns at once.
+    // With one read queued, the kernel takes none, so the wait returns at once.
     const start_ms = io.readClockMs();
     var buffer: [1]u8 = undefined;
     io.queueRead(.{ .operation = .file_read }, fd, &buffer);
