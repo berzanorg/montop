@@ -259,27 +259,17 @@ fn parseLabel(options: struct { labels: []const u8, name: []const u8 }) ?[]const
 /// This is one line of the metrics text, left out when the value is `null`.
 pub const MetricValue = struct { metric: Metric, value: ?u64 };
 
-/// This builds the metrics of a test from `values`.
-pub fn buildMetrics(values: []const MetricValue) Metrics {
-    var result: Metrics = .{ .values = .initFill(0), .present = .empty };
-    for (values) |metric_value| {
-        const value = metric_value.value orelse continue;
-        result.set(metric_value.metric, value);
-    }
-    return result;
-}
-
 /// This builds a test response from `values`, with the uptime that every response has.
 pub fn buildResponse(values: []const MetricValue) Response {
-    var result: Response = .{
-        .metrics = buildMetrics(values),
-        .chain = .mainnet,
-        .service_version = null,
-    };
-    if (!result.metrics.present.contains(.monad_total_uptime_us)) {
-        result.metrics.set(.monad_total_uptime_us, 1);
+    var metrics: Metrics = .{ .values = .initFill(0), .present = .empty };
+    metrics.values.set(.monad_total_uptime_us, 1);
+    metrics.present.insert(.monad_total_uptime_us);
+    for (values) |metric_value| {
+        const value = metric_value.value orelse continue;
+        metrics.values.set(metric_value.metric, value);
+        metrics.present.insert(metric_value.metric);
     }
-    return result;
+    return .{ .metrics = metrics, .chain = .mainnet, .service_version = null };
 }
 
 /// This builds the text of a test response with a correct content length.
