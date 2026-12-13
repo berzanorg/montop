@@ -39,10 +39,7 @@ pub fn parseRoute(text: []const u8) ?[]const u8 {
     while (lines.next()) |line| {
         const route = parseRouteLine(line) orelse return null;
         if (!route.is_default) continue;
-        if (route_default) |previous| {
-            if (route.metric >= previous.metric) continue;
-        }
-        route_default = route;
+        if (route_default == null or route.metric < route_default.?.metric) route_default = route;
     }
     const route = route_default orelse return null;
     assert(isInterfaceName(route.interface_name));
@@ -135,17 +132,19 @@ pub const LinkStats = struct {
     comptime {
         assert(@sizeOf(LinkStats) == 64);
     }
-
-    /// This is `rx_errors` plus `tx_errors`, or `null` on overflow.
-    fn countErrors(link_stats: LinkStats) ?u64 {
-        return std.math.add(u64, link_stats.rx_errors, link_stats.tx_errors) catch null;
-    }
-
-    /// This is `rx_dropped` plus `tx_dropped`, or `null` on overflow.
-    fn countDrops(link_stats: LinkStats) ?u64 {
-        return std.math.add(u64, link_stats.rx_dropped, link_stats.tx_dropped) catch null;
-    }
 };
+
+/// This is `rx_errors` plus `tx_errors`, or `null` on overflow.
+fn countErrors(link_stats: ?LinkStats) ?u64 {
+    const stats = link_stats orelse return null;
+    return std.math.add(u64, stats.rx_errors, stats.tx_errors) catch null;
+}
+
+/// This is `rx_dropped` plus `tx_dropped`, or `null` on overflow.
+fn countDrops(link_stats: ?LinkStats) ?u64 {
+    const stats = link_stats orelse return null;
+    return std.math.add(u64, stats.rx_dropped, stats.tx_dropped) catch null;
+}
 
 /// This is the number of counters on an interface line of `/proc/net/dev`.
 const net_dev_field_count = 16;
@@ -225,28 +224,20 @@ pub const Network = struct {
         }
         const link_stats = samples[samples.len - 1].link_stats orelse return unknown;
 
-        const error_count = link_stats.countErrors();
-        const drop_count = link_stats.countDrops();
-        const error_count_baseline = if (options.baseline) |baseline|
-            baseline.countErrors()
-        else
-            null;
-        const drop_count_baseline = if (options.baseline) |baseline|
-            baseline.countDrops()
-        else
-            null;
+        const error_count = countErrors(link_stats);
+        const drop_count = countDrops(link_stats);
         return .{
             .receive_bytes_per_second = calculateBytesPerSecond(samples, .rx_bytes),
             .send_bytes_per_second = calculateBytesPerSecond(samples, .tx_bytes),
             .error_count = error_count,
             .error_count_increase = calculateCountIncrease(.{
                 .count = error_count,
-                .baseline = error_count_baseline,
+                .baseline = countErrors(options.baseline),
             }),
             .drop_count = drop_count,
             .drop_count_increase = calculateCountIncrease(.{
                 .count = drop_count,
-                .baseline = drop_count_baseline,
+                .baseline = countDrops(options.baseline),
             }),
         };
     }
@@ -270,12 +261,7 @@ fn calculateBytesPerSecond(
             .time_ms = sample.time_ms,
             .value = @field(link_stats, @tagName(field)),
         };
-        if (window_end) |previous| {
-            assert(previous.time_ms <= reading.time_ms);
-            if (reading.value < previous.value) window_start = reading;
-        } else {
-            window_start = reading;
-        }
+        if (window_end == null or reading.value < window_end.?.value) window_start = reading;
         window_end = reading;
     }
     const start = window_start orelse return null;
