@@ -62,7 +62,7 @@ pub const Memory = struct {
         const cache_kib = meminfo.Buffers + meminfo.Cached + meminfo.SReclaimable -| meminfo.Shmem;
         // The counters are read at different moments, so the parts can add up past `MemTotal`.
         const used_kib = meminfo.MemTotal -| meminfo.MemFree -| meminfo.Hugetlb -| cache_kib;
-        return .{
+        const memory: Memory = .{
             .size_total = meminfo.MemTotal * stdx.KiB,
             .size_used = used_kib * stdx.KiB,
             .size_cache = @min(cache_kib, meminfo.MemTotal) * stdx.KiB,
@@ -79,6 +79,10 @@ pub const Memory = struct {
             else
                 (meminfo.SwapTotal - meminfo.SwapFree) * stdx.KiB,
         };
+        assert(memory.size_used + memory.size_cache <= memory.size_total);
+        if (memory.hugepage_size_used) |size| assert(size <= memory.hugepage_size_total);
+        if (memory.swap_size_used) |size| assert(size <= memory.swap_size_total);
+        return memory;
     }
 };
 
@@ -96,7 +100,7 @@ fn calculateHugepageSizeUsed(options: struct {
     return std.math.sub(u64, options.size_total, size_free) catch null;
 }
 
-/// These lines come from a node's `/proc/meminfo`, with three that `parseMeminfo` skips.
+/// These lines come from a node's `/proc/meminfo`.
 const meminfo_lines = [_][]const u8{
     "MemTotal:       31491200 kB\n",
     "MemFree:          261896 kB\n",
@@ -131,6 +135,7 @@ test "parseMeminfo" {
 }
 
 test "parseMeminfo when a key is missing or repeated" {
+    comptime assert(meminfo_lines.len == std.meta.fieldNames(Meminfo).len + 3);
     inline for (meminfo_lines, 0..) |line, index| {
         const is_read = @hasField(Meminfo, std.mem.sliceTo(line, ':'));
         const expected: ?Meminfo = if (is_read) null else meminfo_node;
@@ -261,10 +266,12 @@ test "Memory.fromMeminfo when a free hugepage size overflows" {
     });
     try std.testing.expectEqual(null, memory.hugepage_size_used);
 
-    // Each size fits a `u64`, but their sum does not.
+    const count_2mib = count_max / page_size_2mib;
+    const count_1gib = count_max / page_size_1gib;
+    comptime assert(count_2mib * page_size_2mib + count_1gib * page_size_1gib > count_max);
     memory = Memory.fromMeminfo(&meminfo_node, .{
-        .hugepage_count_free_2mib = count_max / page_size_2mib,
-        .hugepage_count_free_1gib = count_max / page_size_1gib,
+        .hugepage_count_free_2mib = count_2mib,
+        .hugepage_count_free_1gib = count_1gib,
     });
     try std.testing.expectEqual(null, memory.hugepage_size_used);
 }
