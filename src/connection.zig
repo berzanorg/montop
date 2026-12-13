@@ -28,7 +28,7 @@ comptime {
     assert(response_age_ms_max - constants.tick_ms < constants.uptime_lag_ms_max);
 }
 
-/// This is what actix-web needs: the path, and a `Host` with the port, as HTTP/1.1 requires.
+/// This has a `Host` with the port, as HTTP/1.1 requires the header.
 /// Without `Accept` the node answers in text (`wants_protobuf`, `monad-node/src/metrics.rs`).
 const request_format = "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n";
 
@@ -125,19 +125,19 @@ pub fn ConnectionType(comptime IO: type) type {
             connection.started_ms = time_ms;
             switch (connection.state) {
                 .closed => {
-                    // Without a socket this tick gives no value, and the next tick tries again.
+                    // Without a socket the next tick tries again.
                     const fd = io.openSocket() orelse return;
                     io.queueConnect(user_data, fd, &connection.address);
                     connection.state = .{ .connecting = fd };
                 },
                 .idle => |fd| connection.queueRequest(io, fd),
-                // `closing` cancels again, as the kernel may not have taken the operation before.
+                // A closing socket cancels again, as its cancel may have come before the submit.
                 .connecting, .sending, .closing => |fd| connection.cancel(io, fd),
                 .receiving => |receiving| connection.cancel(io, receiving.fd),
             }
         }
 
-        /// This takes the one operation's completion, and a failure closes the socket.
+        /// This takes the completion of the operation in flight.
         pub fn complete(connection: *Connection, io: *IO, completion: Completion) void {
             assert(std.meta.eql(completion.user_data, user_data));
             const result = completion.result;
@@ -159,7 +159,7 @@ pub fn ConnectionType(comptime IO: type) type {
             }
         }
 
-        /// This adds a piece to the response, and receives again until the response is whole.
+        /// This adds a piece to the response, then receives again until it is whole.
         fn completeReceive(
             connection: *Connection,
             io: *IO,
@@ -167,7 +167,7 @@ pub fn ConnectionType(comptime IO: type) type {
             result: i32,
         ) void {
             const fd = receiving.fd;
-            // A negative result is an errno, and 0 means the server closed.
+            // A negative result is an errno. A result of 0 means the server closed.
             if (result <= 0) return connection.close(io, fd);
             receiving.size += @intCast(result);
             receiving.piece_count += 1;
@@ -181,7 +181,7 @@ pub fn ConnectionType(comptime IO: type) type {
                 .invalid => connection.close(io, fd),
                 .incomplete => {
                     if (receiving.piece_count == receive_count_max) return connection.close(io, fd);
-                    // `parse` rejects a full buffer, so a byte is still free.
+                    // A full buffer is never incomplete, so a byte is still free.
                     assert(receiving.size < connection.response_buffer.len);
                     io.queueReceive(user_data, fd, connection.response_buffer[receiving.size..]);
                 },
@@ -193,7 +193,7 @@ pub fn ConnectionType(comptime IO: type) type {
             connection.state = .{ .sending = fd };
         }
 
-        /// This cancels the socket's one operation, and its completion closes the socket.
+        /// This cancels the operation in flight, so its completion closes the socket.
         fn cancel(connection: *Connection, io: *IO, fd: i32) void {
             io.cancelSync(fd);
             connection.state = .{ .closing = fd };
