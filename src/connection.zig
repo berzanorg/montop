@@ -55,7 +55,7 @@ pub fn ConnectionType(comptime IO: type) type {
             /// This is a socket that was too slow, closed when its cancelled operation completes.
             closing: i32,
 
-            pub const Receiving = struct { fd: i32, size: u32, piece_count: u32 };
+            const Receiving = struct { fd: i32, size: u32, piece_count: u32 };
         };
 
         state: State,
