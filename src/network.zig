@@ -19,10 +19,7 @@ const route_line_size = 128;
 /// This is the field count of a route line (`net/ipv4/fib_trie.c`).
 const route_field_count = 11;
 
-/// This route flag (RTF) means the route can be used (`include/uapi/linux/route.h`).
-const RTF_UP = 0x0001;
-
-/// This route flag means the route rejects traffic (`include/uapi/linux/route.h`).
+/// This route flag (RTF) means the route rejects traffic (`include/uapi/linux/route.h`).
 const RTF_REJECT = 0x0200;
 
 /// This returns the interface of the default route, like `enp4s0`.
@@ -70,8 +67,7 @@ fn parseRouteLine(line: []const u8) ?Route {
     return .{
         .interface_name = interface_name,
         .metric = metric,
-        .is_default = has_device and destination == 0 and mask == 0 and
-            flags & RTF_UP != 0 and flags & RTF_REJECT == 0,
+        .is_default = has_device and destination == 0 and mask == 0 and flags & RTF_REJECT == 0,
     };
 }
 
@@ -341,7 +337,6 @@ test "parseRoute when no default route exists" {
     inline for ([_][]const u8{
         "*\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0",
         "eth0\t00000000\t00000000\t0201\t0\t0\t0\t00000000\t0\t0\t0",
-        "eth0\t00000000\t0101A8C0\t0002\t0\t0\t100\t00000000\t0\t0\t0",
         "eth0\t00000000\t00000000\t0001\t0\t0\t100\t000000FF\t0\t0\t0",
         "eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00000000\t0\t0\t0",
     }) |line| {
