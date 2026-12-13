@@ -172,23 +172,22 @@ fn calculateCpuBusyCount(samples: []const ServiceSample) ?u32 {
     const newest = samples[samples.len - 1];
     const usage_usec_newest = newest.usage_usec orelse return null;
 
-    var window_start: ?struct { time_ms: u64, usage_usec: u64 } = null;
-    var usage_usec_previous: ?u64 = null;
-    for (samples) |sample| {
+    var start_time_ms = newest.time_ms;
+    var start_usage_usec = usage_usec_newest;
+    for (1..samples.len) |offset| {
+        const sample = samples[samples.len - 1 - offset];
         const usage_usec = sample.usage_usec orelse continue;
-        const starts_window = if (usage_usec_previous) |previous| usage_usec < previous else true;
-        if (starts_window) window_start = .{ .time_ms = sample.time_ms, .usage_usec = usage_usec };
-        usage_usec_previous = usage_usec;
+        if (usage_usec > start_usage_usec) break;
+        start_time_ms = sample.time_ms;
+        start_usage_usec = usage_usec;
     }
-    // The newest sample has a value, so the loop always finds a start.
-    const start = window_start.?;
-    assert(start.usage_usec <= usage_usec_newest);
+    assert(start_usage_usec <= usage_usec_newest);
 
-    const elapsed_ms = newest.time_ms - start.time_ms;
+    const elapsed_ms = newest.time_ms - start_time_ms;
     const elapsed_us = std.math.mul(u64, elapsed_ms, std.time.us_per_ms) catch return null;
     // This is the CPU time used per second, in µs, with `busy_count_scale` decimals.
     const busy_us_per_second = stdx.calculatePerSecond(.{
-        .earlier = start.usage_usec,
+        .earlier = start_usage_usec,
         .later = usage_usec_newest,
         .elapsed_us = elapsed_us,
         .scale = cpu.busy_count_scale,
