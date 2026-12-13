@@ -269,10 +269,13 @@ fn calculateRoundPercent(now: *const Metrics, metric: Metric) ?u64 {
     const part = now.get(metric) orelse return null;
     const qc_count = now.get(.monad_state_consensus_events_enter_new_round_qc) orelse return null;
     const tc_count = now.get(.monad_state_consensus_events_enter_new_round_tc) orelse return null;
-    const whole = std.math.add(u64, qc_count, tc_count) catch return null;
-    if (whole == 0) return null;
+    // Monad does not count the node's first round (`monad-consensus/src/pacemaker.rs`).
+    const round_count = @as(u128, qc_count) + tc_count + 1;
+    if (part > round_count) return null;
     const hundred_percent = comptime 100 * std.math.pow(u128, 10, percent_scale);
-    return std.math.cast(u64, @as(u128, part) * hundred_percent / whole);
+    const percent = part * hundred_percent / round_count;
+    assert(percent <= hundred_percent);
+    return @intCast(percent);
 }
 
 fn getVoteDelayMs(now: *const Metrics, metric: Metric) ?u64 {
@@ -411,7 +414,7 @@ test "Node.fromMetrics when the node is a validator" {
     const response = metrics.buildResponse(&.{
         .{ .metric = .monad_statesync_syncing, .value = 0 },
         .{ .metric = .monad_state_node_state_self_stake_bps, .value = 120 },
-        .{ .metric = .monad_state_consensus_events_enter_new_round_qc, .value = 90 },
+        .{ .metric = .monad_state_consensus_events_enter_new_round_qc, .value = 89 },
         .{ .metric = .monad_state_consensus_events_enter_new_round_tc, .value = 10 },
         .{ .metric = .monad_state_consensus_events_created_vote, .value = 95 },
         .{ .metric = .monad_state_consensus_events_creating_proposal, .value = 5 },
@@ -583,9 +586,18 @@ test "Node.fromMetrics when the node has just started" {
     const node = buildNode(&response);
     try std.testing.expectEqual(.starting, node.status);
     try std.testing.expectEqual(null, node.role);
-    try std.testing.expectEqual(null, node.round_percent_vote);
-    try std.testing.expectEqual(null, node.round_percent_timeout);
+    try std.testing.expectEqual(10000, node.round_percent_vote);
+    try std.testing.expectEqual(0, node.round_percent_timeout);
     try std.testing.expectEqual(null, node.vote_delay_ms_p50);
+}
+
+test "Node.fromMetrics when there are more votes than rounds" {
+    const response = metrics.buildResponse(&.{
+        .{ .metric = .monad_state_consensus_events_enter_new_round_qc, .value = 0 },
+        .{ .metric = .monad_state_consensus_events_enter_new_round_tc, .value = 0 },
+        .{ .metric = .monad_state_consensus_events_created_vote, .value = 2 },
+    });
+    try std.testing.expectEqual(null, buildNode(&response).round_percent_vote);
 }
 
 test "Node.fromMetrics when the broadcast has no samples" {
@@ -600,9 +612,13 @@ test "Node.fromMetrics when a value is too big" {
     var response = metrics.buildResponse(&full_node_values);
     response.metrics.values.set(.monad_peer_disc_num_peers, std.math.maxInt(u32));
     response.metrics.values.set(.monad_state_node_state_self_stake_bps, std.math.maxInt(u16));
+    const count_max = std.math.maxInt(u64);
+    response.metrics.values.set(.monad_state_consensus_events_enter_new_round_qc, count_max);
+    response.metrics.values.set(.monad_state_consensus_events_enter_new_round_tc, count_max);
     const node_max = buildNode(&response);
     try std.testing.expectEqual(std.math.maxInt(u32), node_max.peer_count);
     try std.testing.expectEqual(std.math.maxInt(u16), node_max.stake_percent);
+    try std.testing.expectEqual(4999, node_max.round_percent_timeout);
 
     response.metrics.values.set(.monad_peer_disc_num_peers, 1 << 32);
     response.metrics.values.set(.monad_state_node_state_self_stake_bps, 1 << 16);
