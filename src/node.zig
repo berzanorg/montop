@@ -260,8 +260,8 @@ fn calculateTransactionsPerSecond(window: Window) ?u64 {
 
 fn calculateBlockAgeMs(options: struct { uptime_us: u64, block_change_uptime_us: ?u64 }) ?u64 {
     const block_change_uptime_us = options.block_change_uptime_us orelse return null;
-    if (block_change_uptime_us > options.uptime_us) return null;
-    return (options.uptime_us - block_change_uptime_us) / std.time.us_per_ms;
+    const age_us = std.math.sub(u64, options.uptime_us, block_change_uptime_us) catch return null;
+    return age_us / std.time.us_per_ms;
 }
 
 /// This returns the metric's share of all rounds since the node started.
