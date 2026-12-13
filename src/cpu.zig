@@ -38,8 +38,8 @@ pub const ProcStat = struct {
 /// A cut or bad `cpuN` list still gives the `cpu` line, with `cpu_count` and each CPU `null`.
 pub fn parseProcStat(text: []const u8) ?ProcStat {
     const total_line, const rest = std.mem.cutScalar(u8, text, '\n') orelse return null;
-    const fields = std.mem.cutPrefix(u8, total_line, "cpu ") orelse return null;
-    const time_ticks = parseTimeTicks(fields) orelse return null;
+    const fields_text = std.mem.cutPrefix(u8, total_line, "cpu ") orelse return null;
+    const time_ticks = parseTimeTicks(fields_text) orelse return null;
     var cpu_time_ticks_busy: [cpu_count_max]?u64 = @splat(null);
     const cpu_count = parseCpuLines(rest, &cpu_time_ticks_busy);
     if (cpu_count == null) cpu_time_ticks_busy = @splat(null);
@@ -60,14 +60,14 @@ fn parseCpuLines(text: []const u8, cpu_time_ticks_busy: *[cpu_count_max]?u64) ?u
     var rest = text;
     while (std.mem.cutPrefix(u8, rest, "cpu")) |after_cpu| {
         const line, rest = std.mem.cutScalar(u8, after_cpu, '\n') orelse return null;
-        const cpu_text, const fields = std.mem.cutScalar(u8, line, ' ') orelse return null;
-        const cpu = stdx.parseDecimal(cpu_text) orelse return null;
-        if (cpu >= cpu_count_max) return null;
+        const cpu_text, const fields_text = std.mem.cutScalar(u8, line, ' ') orelse return null;
+        const cpu_number = stdx.parseDecimal(cpu_text) orelse return null;
+        if (cpu_number >= cpu_count_max) return null;
         if (cpu_previous) |previous| {
-            if (cpu <= previous) return null;
+            if (cpu_number <= previous) return null;
         }
-        cpu_time_ticks_busy[cpu] = (parseTimeTicks(fields) orelse return null).busy;
-        cpu_previous = cpu;
+        cpu_time_ticks_busy[cpu_number] = (parseTimeTicks(fields_text) orelse return null).busy;
+        cpu_previous = cpu_number;
         cpu_count += 1;
         assert(cpu_count <= cpu_count_max);
     }
@@ -118,9 +118,9 @@ pub fn parseLoadavg(text: []const u8) ?u32 {
 /// Linux shows 0 for a Tctl below 0 (`k10temp_read_temp` in `drivers/hwmon/k10temp.c`).
 /// Linux 6.12 and newer also show 0 when the sensor read fails (`read_tempreg_nb_zen`).
 pub fn parseTemperature(text: []const u8) ?u32 {
-    const temperature = stdx.parseDecimalLine(text) orelse return null;
-    if (temperature == 0) return null;
-    return std.math.cast(u32, temperature);
+    const temperature_millicelsius = stdx.parseDecimalLine(text) orelse return null;
+    if (temperature_millicelsius == 0) return null;
+    return std.math.cast(u32, temperature_millicelsius);
 }
 
 /// This returns a cpufreq frequency in kHz, like 2191312 in `2191312\n`.
@@ -217,12 +217,13 @@ pub const FrequencySums = struct {
         placeholders: *const [cpu_count_max]?FrequencyPlaceholders,
     }) FrequencySums {
         var frequency_sums_next = frequency_sums;
-        for (0..cpu_count_max) |cpu| {
-            const time_ticks_busy = options.proc_stat.cpu_time_ticks_busy[cpu] orelse continue;
+        for (0..cpu_count_max) |cpu_number| {
+            const time_ticks_busy =
+                options.proc_stat.cpu_time_ticks_busy[cpu_number] orelse continue;
             const time_ticks_busy_previous =
-                options.proc_stat_previous.cpu_time_ticks_busy[cpu] orelse continue;
-            const frequency_khz = options.frequencies_khz[cpu] orelse continue;
-            const placeholders = options.placeholders[cpu] orelse continue;
+                options.proc_stat_previous.cpu_time_ticks_busy[cpu_number] orelse continue;
+            const frequency_khz = options.frequencies_khz[cpu_number] orelse continue;
+            const placeholders = options.placeholders[cpu_number] orelse continue;
             // A 0 reading is bad.
             if (frequency_khz == 0) continue;
             if (frequency_khz == placeholders.scaling_min_freq) continue;
@@ -403,9 +404,9 @@ test "parseProcStat" {
 }
 
 test "parseProcStat when a line is bad" {
-    const fields = " 1 2 3 4 5 6 7 8 9 10\n";
-    const total = "cpu " ++ fields;
-    const zeros = " 0 0 0 0 0 0 0 0 0 0\n";
+    const fields_text = " 1 2 3 4 5 6 7 8 9 10\n";
+    const total_line = "cpu " ++ fields_text;
+    const fields_text_zero = " 0 0 0 0 0 0 0 0 0 0\n";
     var cpu_time_ticks_busy_last: [cpu_count_max]?u64 = @splat(null);
     cpu_time_ticks_busy_last[cpu_count_max - 1] = 27;
     const cases = [_]struct {
@@ -413,9 +414,9 @@ test "parseProcStat when a line is bad" {
         cpu_count: u32,
         cpu_time_ticks_busy: [cpu_count_max]?u64,
     }{
-        .{ .text = total ++ "intr 0\n", .cpu_count = 0, .cpu_time_ticks_busy = @splat(null) },
+        .{ .text = total_line ++ "intr 0\n", .cpu_count = 0, .cpu_time_ticks_busy = @splat(null) },
         .{
-            .text = total ++ "cpu127" ++ fields ++ "intr 0\n",
+            .text = total_line ++ "cpu127" ++ fields_text ++ "intr 0\n",
             .cpu_count = 1,
             .cpu_time_ticks_busy = cpu_time_ticks_busy_last,
         },
@@ -431,13 +432,13 @@ test "parseProcStat when a line is bad" {
     }
 
     for ([_][]const u8{
-        total ++ "cpu128" ++ zeros ++ "intr 0\n",
-        total ++ "cpu1" ++ zeros ++ "cpu1" ++ zeros ++ "intr 0\n",
-        total ++ "cpu2" ++ zeros ++ "cpu1" ++ zeros ++ "intr 0\n",
-        total ++ "cpu00" ++ zeros ++ "intr 0\n",
-        total ++ "cpu0 0 0 0 0 0 0 0 0 0\nintr 0\n",
-        total ++ "cpu0" ++ zeros ++ "intr",
-        total ++ "cpu0" ++ zeros ++ "ctxt 0\n",
+        total_line ++ "cpu128" ++ fields_text_zero ++ "intr 0\n",
+        total_line ++ "cpu1" ++ fields_text_zero ++ "cpu1" ++ fields_text_zero ++ "intr 0\n",
+        total_line ++ "cpu2" ++ fields_text_zero ++ "cpu1" ++ fields_text_zero ++ "intr 0\n",
+        total_line ++ "cpu00" ++ fields_text_zero ++ "intr 0\n",
+        total_line ++ "cpu0 0 0 0 0 0 0 0 0 0\nintr 0\n",
+        total_line ++ "cpu0" ++ fields_text_zero ++ "intr",
+        total_line ++ "cpu0" ++ fields_text_zero ++ "ctxt 0\n",
     }) |text| {
         const expected: ProcStat = .{
             .time_ticks_busy = 27,
@@ -502,16 +503,19 @@ test "parseProcStat when the CPU count is at its limit" {
     const text = comptime text: {
         @setEvalBranchQuota(100_000);
         var text: []const u8 = "cpu  8128 0 0 0 0 0 0 0 0 0\n";
-        for (0..cpu_count_max) |cpu| {
-            text = text ++ std.fmt.comptimePrint("cpu{d} {d} 0 0 0 0 0 0 0 0 0\n", .{ cpu, cpu });
+        for (0..cpu_count_max) |cpu_number| {
+            text = text ++ std.fmt.comptimePrint(
+                "cpu{d} {d} 0 0 0 0 0 0 0 0 0\n",
+                .{ cpu_number, cpu_number },
+            );
         }
         break :text text ++ "intr 0\n";
     };
     const proc_stat = parseProcStat(text) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(8128, proc_stat.time_ticks_busy);
     try std.testing.expectEqual(cpu_count_max, proc_stat.cpu_count);
-    for (proc_stat.cpu_time_ticks_busy, 0..) |time_ticks_busy, cpu| {
-        try std.testing.expectEqual(cpu, time_ticks_busy);
+    for (proc_stat.cpu_time_ticks_busy, 0..) |time_ticks_busy, cpu_number| {
+        try std.testing.expectEqual(cpu_number, time_ticks_busy);
     }
 }
 
