@@ -214,10 +214,7 @@ fn chooseStatus(now: *const Metrics) ?Node.Status {
     return if (block_number > 0) .live else .starting;
 }
 
-fn calculateStatesyncBlockCountRemaining(
-    now: *const Metrics,
-    status: ?Node.Status,
-) ?u64 {
+fn calculateStatesyncBlockCountRemaining(now: *const Metrics, status: ?Node.Status) ?u64 {
     if (status != .statesync) return null;
     const target = now.get(.monad_statesync_last_target) orelse return null;
     const progress = now.get(.monad_statesync_progress_estimate) orelse return null;
