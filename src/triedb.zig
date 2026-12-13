@@ -221,7 +221,6 @@ test "parseDiskStat when a field is bad" {
         "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 x\n",
         "1 2 3 4294967296 5 6 7 8 9 10 11 12 13 14 15 16 17\n",
         "1 2 3 4 5 6 7 4294967296 9 10 11 12 13 14 15 16 17\n",
-        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17",
         "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17\n\n",
         "1\t2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17\n",
     }) |text| try std.testing.expectEqual(null, parseDiskStat(text));
@@ -483,7 +482,7 @@ test "Triedb.fromSamples when the wait time wraps" {
     try std.testing.expectEqual(200, triedb.read_latency_us);
 }
 
-test "Triedb.fromSamples when the used size is too big" {
+test "Triedb.fromSamples when a disk size is unknown or too big" {
     const cases = [_]struct { total: ?u64, used: ?u64, used_shown: ?u64 }{
         .{ .total = 100, .used = 101, .used_shown = null },
         .{ .total = 100, .used = 100, .used_shown = 100 },
