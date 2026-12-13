@@ -312,18 +312,6 @@ fn calculateTemperatureCelsius(temperature_millicelsius: ?u32) ?u32 {
     return millicelsius / comptime std.math.pow(u32, 10, 3 - temperature_celsius_scale);
 }
 
-test "calculateTemperatureCelsius" {
-    const cases = [_]struct { millicelsius: ?u32, celsius: ?u32 }{
-        .{ .millicelsius = 45_125, .celsius = 4512 },
-        .{ .millicelsius = 0, .celsius = 0 },
-        .{ .millicelsius = std.math.maxInt(u32), .celsius = 429_496_729 },
-        .{ .millicelsius = null, .celsius = null },
-    };
-    for (cases) |case| {
-        try std.testing.expectEqual(case.celsius, calculateTemperatureCelsius(case.millicelsius));
-    }
-}
-
 /// These are a node's `/proc/stat` lines, with the `intr` line cut short.
 const proc_stat_text =
     \\cpu  535836247 222 120611099 931121361 106039696 0 9470089 0 0 0
@@ -369,12 +357,14 @@ test "parseProcStat" {
     try std.testing.expectEqual(proc_stat_node, parseProcStat(proc_stat_text));
 }
 
-test "parseProcStat when a line is bad" {
+test "parseProcStat when a CPU is offline" {
     const fields_text = " 1 2 3 4 5 6 7 8 9 10\n";
     const total_line = "cpu " ++ fields_text;
-    const fields_text_zero = " 0 0 0 0 0 0 0 0 0 0\n";
     var cpu_time_ticks_busy_last: [cpu_count_max]?u64 = @splat(null);
     cpu_time_ticks_busy_last[cpu_count_max - 1] = 27;
+    var cpu_time_ticks_busy_gap: [cpu_count_max]?u64 = @splat(null);
+    cpu_time_ticks_busy_gap[0] = 27;
+    cpu_time_ticks_busy_gap[2] = 2;
     const cases = [_]struct {
         text: []const u8,
         cpu_count: u32,
@@ -386,6 +376,11 @@ test "parseProcStat when a line is bad" {
             .cpu_count = 1,
             .cpu_time_ticks_busy = cpu_time_ticks_busy_last,
         },
+        .{
+            .text = total_line ++ "cpu0" ++ fields_text ++ "cpu2 2 0 0 0 0 0 0 0 0 0\nintr 0\n",
+            .cpu_count = 2,
+            .cpu_time_ticks_busy = cpu_time_ticks_busy_gap,
+        },
     };
     for (cases) |case| {
         const expected: ProcStat = .{
@@ -396,7 +391,11 @@ test "parseProcStat when a line is bad" {
         };
         try std.testing.expectEqual(expected, parseProcStat(case.text));
     }
+}
 
+test "parseProcStat when a line is bad" {
+    const total_line = "cpu  1 2 3 4 5 6 7 8 9 10\n";
+    const fields_text_zero = " 0 0 0 0 0 0 0 0 0 0\n";
     for ([_][]const u8{
         total_line ++ "cpu128" ++ fields_text_zero ++ "intr 0\n",
         total_line ++ "cpu1" ++ fields_text_zero ++ "cpu1" ++ fields_text_zero ++ "intr 0\n",
@@ -464,7 +463,7 @@ test "parseProcStat when the text is damaged" {
     }
 }
 
-test "parseProcStat when the CPU count is at its limit" {
+test "parseProcStat when the CPU count is at a limit" {
     // Each CPU's busy time is its number, so a line read into the wrong slot fails the test.
     const text = comptime text: {
         @setEvalBranchQuota(100_000);
@@ -527,6 +526,7 @@ test "parseTemperature" {
 test "parseFrequency" {
     const cases = [_]struct { text: []const u8, frequency_khz: u32 }{
         .{ .text = "2191312\n", .frequency_khz = 2191312 },
+        .{ .text = "0\n", .frequency_khz = 0 },
         .{ .text = "4294967295\n", .frequency_khz = 4294967295 },
     };
     for (cases) |case| {
@@ -761,6 +761,7 @@ test "Cpu.fromSamples when a value is unknown" {
         &.{},
         &.{.{ .time_ticks_busy = 1, .time_ticks_total = 2, .frequency_sums = sums_zero }},
         &.{ .{ .time_ticks_busy = 0, .time_ticks_total = 0, .frequency_sums = sums_zero }, null },
+        &.{ null, .{ .time_ticks_busy = 1, .time_ticks_total = 2, .frequency_sums = sums_zero } },
         &.{
             .{ .time_ticks_busy = 9, .time_ticks_total = 9, .frequency_sums = sums_zero },
             .{ .time_ticks_busy = 5, .time_ticks_total = 20, .frequency_sums = sums_zero },
@@ -778,29 +779,41 @@ test "Cpu.fromSamples when a value is unknown" {
         });
         try std.testing.expectEqual(null, cpu.busy_count);
         try std.testing.expectEqual(null, cpu.frequency_ghz);
+        try std.testing.expectEqual(null, cpu.temperature_celsius);
     }
 
+    const cpu = Cpu.fromSamples(&.{
+        .{ .time_ticks_busy = 0, .time_ticks_total = 0, .frequency_sums = sums_zero },
+        .{ .time_ticks_busy = 50, .time_ticks_total = 200, .frequency_sums = sums_zero },
+    }, .{
+        .model = null,
+        .count = null,
+        .thread_count = null,
+        .temperature_millicelsius = null,
+    });
+    try std.testing.expectEqual(null, cpu.busy_count);
+}
+
+test "Cpu.fromSamples when the busy share is at a limit" {
     const sample_oldest: CpuSample = .{
         .time_ticks_busy = 0,
         .time_ticks_total = 0,
         .frequency_sums = sums_zero,
     };
-    const time_ticks_total = 200;
-    const cases = [_]struct { time_ticks_busy: u64, count: ?u32, busy_count: ?u32 }{
-        .{ .time_ticks_busy = 0, .count = 2, .busy_count = 0 },
-        .{ .time_ticks_busy = 50, .count = 2, .busy_count = 50 },
-        .{ .time_ticks_busy = 50, .count = null, .busy_count = null },
-        .{ .time_ticks_busy = 250, .count = 2, .busy_count = 200 },
+    const cases = [_]struct { time_ticks_busy: u64, busy_count: u32 }{
+        .{ .time_ticks_busy = 0, .busy_count = 0 },
+        .{ .time_ticks_busy = 200, .busy_count = 200 },
+        .{ .time_ticks_busy = 250, .busy_count = 200 },
     };
     for (cases) |case| {
         const sample_newest: CpuSample = .{
             .time_ticks_busy = case.time_ticks_busy,
-            .time_ticks_total = time_ticks_total,
+            .time_ticks_total = 200,
             .frequency_sums = sums_zero,
         };
         const cpu = Cpu.fromSamples(&.{ sample_oldest, sample_newest }, .{
             .model = null,
-            .count = case.count,
+            .count = 2,
             .thread_count = null,
             .temperature_millicelsius = null,
         });
@@ -851,6 +864,23 @@ test "Cpu.fromSamples when the frequency is at a limit" {
             .temperature_millicelsius = null,
         });
         try std.testing.expectEqual(case.frequency_ghz, cpu.frequency_ghz);
+    }
+}
+
+test "Cpu.fromSamples when the temperature is at a limit" {
+    const cases = [_]struct { temperature_millicelsius: u32, temperature_celsius: u32 }{
+        .{ .temperature_millicelsius = 0, .temperature_celsius = 0 },
+        .{ .temperature_millicelsius = 45_125, .temperature_celsius = 4512 },
+        .{ .temperature_millicelsius = std.math.maxInt(u32), .temperature_celsius = 429_496_729 },
+    };
+    for (cases) |case| {
+        const cpu = Cpu.fromSamples(&.{}, .{
+            .model = null,
+            .count = null,
+            .thread_count = null,
+            .temperature_millicelsius = case.temperature_millicelsius,
+        });
+        try std.testing.expectEqual(case.temperature_celsius, cpu.temperature_celsius);
     }
 }
 
