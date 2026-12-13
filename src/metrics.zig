@@ -7,7 +7,7 @@ const stdx = @import("stdx.zig");
 
 const response_size_max = constants.response_size_max;
 
-/// This keeps every value below 2^53, so a JSON number holds it exactly.
+/// This keeps every value exact as a JSON number.
 const metric_digit_count_max = 15;
 
 comptime {
@@ -17,7 +17,7 @@ comptime {
 const status_line_start = "HTTP/1.1 200 ";
 const header_end = "\r\n\r\n";
 
-/// These are named exactly as monad-bft serves them in `/metrics`.
+/// These are the exact `/metrics` names of monad-bft.
 pub const Metric = enum {
     monad_total_uptime_us,
     monad_execution_ledger_block_num,
@@ -54,7 +54,6 @@ pub const Metric = enum {
     monad_triedb_disk_used_bytes,
 };
 
-/// This holds one value per metric, and `present` marks the ones that are known.
 pub const Metrics = struct {
     values: std.enums.EnumArray(Metric, u64),
     present: std.enums.EnumSet(Metric),
@@ -63,12 +62,11 @@ pub const Metrics = struct {
         assert(@sizeOf(Metrics) == 272);
     }
 
-    /// This returns `null` when the metric is missing, repeated, or has a bad value.
+    /// This is `null` when the metric is missing, repeated, or bad.
     pub fn get(metrics: *const Metrics, metric: Metric) ?u64 {
         return if (metrics.present.contains(metric)) metrics.values.get(metric) else null;
     }
 
-    /// This stores the value and marks the metric as known.
     pub fn set(metrics: *Metrics, metric: Metric, value: u64) void {
         metrics.values.set(metric, value);
         metrics.present.insert(metric);
@@ -114,7 +112,7 @@ pub const Version = struct {
     }
 };
 
-/// This is one parsed response, copied so that nothing points into the read buffer.
+/// This is copied, so nothing points into the read buffer.
 pub const Response = struct {
     metrics: Metrics,
     chain: ?Chain,
@@ -134,7 +132,6 @@ const ParseResult = union(enum) {
 const InvalidReason = enum {
     /// This is a bad status line or content length.
     header,
-    /// This is a response, or a header, too big for the buffer.
     response_size,
     /// This is a body without a final newline.
     line_end,
@@ -155,10 +152,10 @@ pub fn parse(text: []const u8) ParseResult {
         return .incomplete;
     };
     const header_size = header_end_index + header_end.len;
+    assert(header_size <= text.len);
 
     const content_length = parseHeader(text[0..header_size]) orelse return .{ .invalid = .header };
-    // The header fits in `response_size_max`, so this subtraction cannot go below 0.
-    // Adding the claimed `content_length` instead could overflow.
+    // The claimed length can be any `u64`, so adding it could overflow.
     if (content_length > response_size_max - header_size) return .{ .invalid = .response_size };
     const response_size = header_size + content_length;
     assert(response_size <= response_size_max);
@@ -193,7 +190,6 @@ pub fn parse(text: []const u8) ParseResult {
     } };
 }
 
-/// This returns `null` when the content length is missing, repeated, or bad.
 fn parseHeader(header: []const u8) ?u64 {
     assert(std.mem.endsWith(u8, header, header_end));
 
@@ -216,8 +212,6 @@ fn parseHeader(header: []const u8) ?u64 {
 const MetricLine = struct { metric: Metric, value: ?u64, labels: []const u8 };
 
 /// This reads one Prometheus text line, like `name{...} 42`.
-/// It is `null` for a metric montop does not read.
-/// The value is `null` when it is not a number of at most 15 digits.
 fn parseLine(line: []const u8) ?MetricLine {
     const name_end = std.mem.findAny(u8, line, "{ ") orelse line.len;
     const metric = std.meta.stringToEnum(Metric, line[0..name_end]) orelse return null;
@@ -238,7 +232,6 @@ fn parseLine(line: []const u8) ?MetricLine {
 }
 
 /// This returns one label's value, as set in `monad-node/src/metrics.rs`.
-/// It is `null` when the label is missing, repeated, or has no closing quote.
 fn parseLabel(options: struct { labels: []const u8, name: []const u8 }) ?[]const u8 {
     assert(options.name.len > 0);
     assert(std.mem.findAny(u8, options.name, "{,=\"") == null);
@@ -256,7 +249,7 @@ fn parseLabel(options: struct { labels: []const u8, name: []const u8 }) ?[]const
     return value;
 }
 
-/// This is one line of the metrics text, left out when the value is `null`.
+/// This is one metric of a test response, missing when the value is `null`.
 pub const MetricValue = struct { metric: Metric, value: ?u64 };
 
 /// This builds a test response from `values`, with the uptime that every response has.
