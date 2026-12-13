@@ -32,7 +32,7 @@ pub const Unit = enum {
     }
 
     /// This returns the unit of a cgroup directory name, like `monad-bft.service`.
-    pub fn fromDirectoryName(directory_name: []const u8) ?Unit {
+    fn fromDirectoryName(directory_name: []const u8) ?Unit {
         const unit_name = std.mem.cutSuffix(u8, directory_name, ".service") orelse return null;
         for (std.enums.values(Unit)) |unit| {
             if (std.mem.eql(u8, unit.name(), unit_name)) return unit;
