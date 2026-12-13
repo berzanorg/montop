@@ -52,13 +52,17 @@ pub const Command = union(enum) {
         argument_requires_value,
         expected_port,
     };
+
+    fn fromInvalid(reason: Reason, argument: []const u8) Command {
+        return .{ .invalid = .{ .reason = reason, .argument = argument } };
+    }
 };
 
 /// This returns the command, or the first bad argument.
 /// With too many arguments, the first extra one is the bad one.
 pub fn parse(arguments: []const [*:0]const u8) Command {
     if (arguments.len > argument_count_max) {
-        return invalidArgument(.unexpected_argument, std.mem.span(arguments[argument_count_max]));
+        return .fromInvalid(.unexpected_argument, std.mem.span(arguments[argument_count_max]));
     }
     assert(arguments.len <= argument_count_max);
 
@@ -68,12 +72,12 @@ pub fn parse(arguments: []const [*:0]const u8) Command {
         const is_version = std.mem.eql(u8, first, "version");
         if (is_help or is_version) {
             if (arguments.len > 1) {
-                return invalidArgument(.unexpected_argument, std.mem.span(arguments[1]));
+                return .fromInvalid(.unexpected_argument, std.mem.span(arguments[1]));
             }
             return if (is_help) .help else .version;
         }
         if (!std.mem.startsWith(u8, first, "-")) {
-            return invalidArgument(.unknown_subcommand, first);
+            return .fromInvalid(.unknown_subcommand, first);
         }
     }
 
@@ -82,28 +86,24 @@ pub fn parse(arguments: []const [*:0]const u8) Command {
     for (arguments) |argument_pointer| {
         const argument = std.mem.span(argument_pointer);
         if (std.mem.eql(u8, argument, "--json")) {
-            if (json) return invalidArgument(.duplicate_argument, argument);
+            if (json) return .fromInvalid(.duplicate_argument, argument);
             json = true;
             continue;
         }
 
         const rest = std.mem.cutPrefix(u8, argument, "--port") orelse
-            return invalidArgument(.unexpected_argument, argument);
+            return .fromInvalid(.unexpected_argument, argument);
         if (rest.len > 0 and rest[0] != '=') {
-            return invalidArgument(.unexpected_argument, argument);
+            return .fromInvalid(.unexpected_argument, argument);
         }
-        if (port != null) return invalidArgument(.duplicate_argument, argument);
+        if (port != null) return .fromInvalid(.duplicate_argument, argument);
 
         const value = std.mem.cutPrefix(u8, rest, "=") orelse
-            return invalidArgument(.expected_value_separator, argument);
-        if (value.len == 0) return invalidArgument(.argument_requires_value, argument);
-        port = parsePort(value) orelse return invalidArgument(.expected_port, argument);
+            return .fromInvalid(.expected_value_separator, argument);
+        if (value.len == 0) return .fromInvalid(.argument_requires_value, argument);
+        port = parsePort(value) orelse return .fromInvalid(.expected_port, argument);
     }
     return .{ .run = .{ .json = json, .port = port orelse port_default } };
-}
-
-fn invalidArgument(reason: Command.Reason, argument: []const u8) Command {
-    return .{ .invalid = .{ .reason = reason, .argument = argument } };
 }
 
 fn parsePort(text: []const u8) ?u16 {
@@ -174,14 +174,14 @@ test "parse when an argument is unexpected" {
         .{ .arguments = &.{ "--json", "--json", "--port=1" }, .argument = "--port=1" },
     };
     for (cases) |case| {
-        const command = invalidArgument(.unexpected_argument, case.argument);
+        const command: Command = .fromInvalid(.unexpected_argument, case.argument);
         try std.testing.expectEqualDeep(command, parse(case.arguments));
     }
 }
 
 test "parse when a subcommand is unknown" {
     for ([_][*:0]const u8{ "foo", "" }) |subcommand| {
-        const command = invalidArgument(.unknown_subcommand, std.mem.span(subcommand));
+        const command: Command = .fromInvalid(.unknown_subcommand, std.mem.span(subcommand));
         try std.testing.expectEqualDeep(command, parse(&.{subcommand}));
     }
 }
@@ -192,16 +192,16 @@ test "parse when an argument is duplicated" {
         .{ .arguments = &.{ "--port=1", "--port=2" }, .argument = "--port=2" },
     };
     for (cases) |case| {
-        const command = invalidArgument(.duplicate_argument, case.argument);
+        const command: Command = .fromInvalid(.duplicate_argument, case.argument);
         try std.testing.expectEqualDeep(command, parse(case.arguments));
     }
 }
 
 test "parse when the port has no value" {
-    const separator_missing = invalidArgument(.expected_value_separator, "--port");
+    const separator_missing: Command = .fromInvalid(.expected_value_separator, "--port");
     try std.testing.expectEqualDeep(separator_missing, parse(&.{"--port"}));
     try std.testing.expectEqualDeep(separator_missing, parse(&.{ "--port", "9143" }));
-    const value_missing = invalidArgument(.argument_requires_value, "--port=");
+    const value_missing: Command = .fromInvalid(.argument_requires_value, "--port=");
     try std.testing.expectEqualDeep(value_missing, parse(&.{"--port="}));
 }
 
@@ -215,7 +215,7 @@ test "parse when the port is bad" {
         "--port=9_143",
         "--port=abc",
     }) |argument| {
-        const command = invalidArgument(.expected_port, std.mem.span(argument));
+        const command: Command = .fromInvalid(.expected_port, std.mem.span(argument));
         try std.testing.expectEqualDeep(command, parse(&.{argument}));
     }
 }
