@@ -41,14 +41,6 @@ pub const Unit = enum {
     }
 };
 
-test "Unit.name" {
-    try std.testing.expectEqualStrings("monad-bft", Unit.monad_bft.name());
-    try std.testing.expectEqualStrings(
-        "monad-exec-events-uploader",
-        Unit.monad_exec_events_uploader.name(),
-    );
-}
-
 /// This is the number of units, which bounds every loop over the rows.
 pub const service_count = std.enums.values(Unit).len;
 
@@ -108,21 +100,6 @@ pub fn parseMemoryStat(text: []const u8) ?MemoryStat {
 /// It is `null` unless the text is a `u32` and a newline.
 pub fn parsePidsCurrent(text: []const u8) ?u32 {
     return std.math.cast(u32, stdx.parseDecimalLine(text) orelse return null);
-}
-
-test "parsePidsCurrent" {
-    const cases = [_]struct { text: []const u8, thread_count: u32 }{
-        .{ .text = "29\n", .thread_count = 29 },
-        .{ .text = "0\n", .thread_count = 0 },
-        .{ .text = "4294967295\n", .thread_count = std.math.maxInt(u32) },
-    };
-    for (cases) |case| {
-        try std.testing.expectEqual(case.thread_count, parsePidsCurrent(case.text));
-    }
-
-    for ([_][]const u8{ "4294967296\n", "-1\n", "29", "" }) |text| {
-        try std.testing.expectEqual(null, parsePidsCurrent(text));
-    }
 }
 
 /// This is one reading of a unit's CPU time.
@@ -366,6 +343,14 @@ pub fn parseUnitEvents(events: []const u8) UnitEvents {
     return unit_events;
 }
 
+test "Unit.name" {
+    try std.testing.expectEqualStrings("monad-bft", Unit.monad_bft.name());
+    try std.testing.expectEqualStrings(
+        "monad-exec-events-uploader",
+        Unit.monad_exec_events_uploader.name(),
+    );
+}
+
 test "Unit.fromDirectoryName" {
     for (std.enums.values(Unit)) |unit| {
         var name_buffer: [directory_name_size_max]u8 = undefined;
@@ -518,6 +503,21 @@ test "parseMemoryStat when the text is damaged" {
             .memory_stat = memory_stat,
             .thread_count = 1,
         });
+    }
+}
+
+test "parsePidsCurrent" {
+    const cases = [_]struct { text: []const u8, thread_count: u32 }{
+        .{ .text = "29\n", .thread_count = 29 },
+        .{ .text = "0\n", .thread_count = 0 },
+        .{ .text = "4294967295\n", .thread_count = std.math.maxInt(u32) },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.thread_count, parsePidsCurrent(case.text));
+    }
+
+    for ([_][]const u8{ "4294967296\n", "-1\n", "29", "" }) |text| {
+        try std.testing.expectEqual(null, parsePidsCurrent(text));
     }
 }
 
