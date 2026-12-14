@@ -3,6 +3,7 @@
 //! Its `readCpuid` reads leaves from another table that the test owns.
 //! Its inotify reports the folders made in the table.
 //! Its one socket talks to a fake server that the test sets.
+//! Its standard output goes to a writer that the test sets.
 //! Its faults and clock come from one seed, so a run repeats exactly.
 
 const std = @import("std");
@@ -67,6 +68,9 @@ const result_reset = -@as(i32, @backingInt(linux.E.CONNRESET));
 
 /// This is the result of a request that `cancelSync` ended.
 const result_canceled = -@as(i32, @backingInt(linux.E.CANCELED));
+
+/// This is the result of a write to a full disk (`man 2 write`).
+const result_no_space = -@as(i32, @backingInt(linux.E.NOSPC));
 
 /// This is like `fs.inotify.max_queued_events` (`fs/notify/inotify/inotify_user.c`).
 /// A small limit lets a short test fill the queue.
@@ -162,6 +166,10 @@ pub const Options = struct {
     clock_jump: Chance = .never,
     /// This posts the completions that a `submitAndWait` call makes ready in random order.
     completion_shuffle: Chance = .never,
+    /// This makes a write take only some of its bytes, like an almost full pipe.
+    write_short: Chance = .never,
+    /// This makes a write fail, like on a full disk.
+    write_fail: Chance = .never,
 };
 
 /// This is what an open file number points to.
@@ -176,6 +184,8 @@ const OpenFile = union(enum) {
     inotify,
     /// This marks the one socket, whose state is in `IO.socket`.
     socket,
+    /// This marks standard output, which has no number in `open_files`.
+    stdout,
 };
 
 /// This is the one inotify instance.
@@ -281,6 +291,7 @@ const Request = struct {
         connect: *const Address,
         send: []const u8,
         receive: []u8,
+        write: []const u8,
     };
 };
 
@@ -360,7 +371,7 @@ const Span = struct {
         const bytes: []const u8 = switch (request.kind) {
             .read, .receive => |buffer| buffer,
             .connect => |address| std.mem.asBytes(address),
-            .send => |buffer| buffer,
+            .send, .write => |buffer| buffer,
         };
         assert(bytes.len > 0);
         return .{ .start = @intFromPtr(bytes.ptr), .end = @intFromPtr(bytes.ptr) + bytes.len };
@@ -412,6 +423,8 @@ pub const IO = struct {
     queued_count: u32,
     /// This is `null` while no inotify instance is open.
     inotify: ?Inotify,
+    /// This takes the bytes of standard output, through a writer that the test owns.
+    stdout: ?*std.Io.Writer,
 
     /// This makes a fake kernel over a file table that the test owns.
     pub fn init(files: []const FakeFile, options: Options) IO {
@@ -438,6 +451,7 @@ pub const IO = struct {
             .running_count = 0,
             .queued_count = 0,
             .inotify = null,
+            .stdout = null,
         };
     }
 
@@ -501,6 +515,18 @@ pub const IO = struct {
         io.queue(user_data, fd, .{ .receive = buffer });
     }
 
+    /// This queues a write to standard output.
+    /// The write is done at once, like a write with room in the file, pipe or socket.
+    pub fn queueWrite(io: *IO, user_data: UserData, fd: i32, buffer: []const u8) void {
+        assert(buffer.len > 0);
+        assert(buffer.len <= std.math.maxInt(i32));
+        assert(fd == std.posix.STDOUT_FILENO);
+        assert(io.stdout != null);
+        assert(user_data.operation == .line_write);
+        assert(user_data.slot == 0);
+        io.queue(user_data, fd, .{ .write = buffer });
+    }
+
     /// This ends the running request of the socket with `-ECANCELED`.
     /// Like Linux, the fake posts that completion before the call returns
     /// (`io_poll_cancel_req` in `io_uring/poll.c`).
@@ -509,7 +535,7 @@ pub const IO = struct {
         assert(io.getOpenFile(fd).* == .socket);
         const running_requests = io.requests[io.completed_count..][0..io.running_count];
         for (running_requests, 0..) |*running, index| switch (running.open_file) {
-            .file, .inotify => {},
+            .file, .inotify, .stdout => {},
             .socket => {
                 running.result = result_canceled;
                 // The index is below `submission_entry_count`, so it fits in `u32`.
@@ -561,15 +587,18 @@ pub const IO = struct {
         // The first queued requests become the last running ones without a move.
         for (io.requests[io.completed_count + io.running_count ..][0..taken_count]) |*taken| {
             // A queued request of a number that is closed and not opened again is a bug.
-            taken.open_file = io.getOpenFile(taken.fd).*;
+            taken.open_file = if (taken.kind == .write) .stdout else io.getOpenFile(taken.fd).*;
             switch (taken.open_file) {
                 .file => taken.ready_ms = io.drawReadyMs(io.options.read_slow),
                 .inotify => taken.ready_ms = std.math.maxInt(u64),
+                .stdout => taken.ready_ms = io.clock_ms,
                 .socket => {
                     const socket = &io.socket.?;
                     switch (taken.kind) {
                         // The `queueRead` call asserts that a read never lands on the socket.
                         .read => unreachable,
+                        // A write always goes to standard output.
+                        .write => unreachable,
                         .connect => |address| {
                             assert(socket.server == null);
                             socket.server = io.server;
@@ -617,7 +646,7 @@ pub const IO = struct {
 
     /// This moves the clock to the first ready request or the timeout.
     /// Then it finishes the ready requests.
-    /// The clock moves only here.
+    /// Only this and a test move the clock.
     fn wait(io: *IO, timeout_ms: u64) void {
         // No request is done, so the running requests come first.
         assert(io.completed_count == 0);
@@ -671,12 +700,15 @@ pub const IO = struct {
                 if (inotify.event_count == 0) return false;
                 running.result = inotify.read(running.kind.read);
             },
+            .stdout => running.result = io.writeStdout(running.kind.write),
             .socket => {
                 // The `close` call asserts that no request of a closed socket runs.
                 const socket = &io.socket.?;
                 switch (running.kind) {
                     // The `queueRead` call asserts that a read never lands on the socket.
                     .read => unreachable,
+                    // A write always goes to standard output.
+                    .write => unreachable,
                     .connect => {
                         if (running.ready_ms > io.clock_ms) return false;
                         running.result = switch (socket.server.?.connect) {
@@ -779,6 +811,8 @@ pub const IO = struct {
                 assert(io.inotify != null);
                 io.inotify = null;
             },
+            // Standard output has no number in `open_files`.
+            .stdout => unreachable,
             .socket => {
                 // The program closes the socket only after its last completion is taken.
                 for (taken) |request| assert(request.open_file != .socket);
@@ -869,6 +903,19 @@ pub const IO = struct {
             if (seen_before == replace_count) continue;
             inotify.insert(std.fs.path.basename(file.path));
         }
+    }
+
+    /// This writes the bytes to `stdout`, or only the first ones when the write is short.
+    fn writeStdout(io: *IO, buffer: []const u8) i32 {
+        if (io.drawFault(io.options.write_fail)) return result_no_space;
+        var size = buffer.len;
+        if (size > 1 and io.drawFault(io.options.write_short)) {
+            size = io.generator.random().intRangeLessThan(usize, 1, size);
+        }
+        // The test's writer has room for every byte it expects.
+        io.stdout.?.writeAll(buffer[0..size]) catch unreachable;
+        assert(size <= std.math.maxInt(i32));
+        return @intCast(size);
     }
 
     /// This returns what an open file number points to.
@@ -1476,6 +1523,57 @@ test "IO.queueReceive when the server is silent" {
     try testing.expectEqual(start_ms + constants.tick_ms, io.readClockMs());
     try testing.expectEqual(null, io.take());
     try testCancel(&io, fd);
+}
+
+/// This writes to standard output once and returns the result.
+fn testWrite(io: *IO, bytes: []const u8) !i32 {
+    const user_data: UserData = .{ .operation = .line_write };
+    io.queueWrite(user_data, std.posix.STDOUT_FILENO, bytes);
+    io.submit();
+    const completion = io.take().?;
+    try testing.expectEqual(user_data, completion.user_data);
+    return completion.result;
+}
+
+test "IO.queueWrite" {
+    var io = IO.init(&.{}, .{ .seed = 1 });
+    defer io.deinit();
+    var buffer: [8]u8 = undefined;
+    var stdout: std.Io.Writer = .fixed(&buffer);
+    io.stdout = &stdout;
+
+    // The write is whole and done at the submit.
+    try testing.expectEqual(3, try testWrite(&io, "{}\n"));
+    try testing.expectEqualStrings("{}\n", stdout.buffered());
+}
+
+test "IO.queueWrite when the write is short" {
+    var io = IO.init(&.{}, .{ .seed = 1, .write_short = .always });
+    defer io.deinit();
+    var buffer: [8]u8 = undefined;
+    var stdout: std.Io.Writer = .fixed(&buffer);
+    io.stdout = &stdout;
+
+    // A short write takes the first bytes, at least one.
+    const size = try testWrite(&io, "{}\n");
+    try testing.expect(size >= 1);
+    try testing.expect(size < 3);
+    try testing.expectEqualStrings("{}\n"[0..@intCast(size)], stdout.buffered());
+    // A single byte is always whole.
+    stdout.end = 0;
+    try testing.expectEqual(1, try testWrite(&io, "\n"));
+    try testing.expectEqualStrings("\n", stdout.buffered());
+}
+
+test "IO.queueWrite when the write fails" {
+    var io = IO.init(&.{}, .{ .seed = 1, .write_fail = .always });
+    defer io.deinit();
+    var buffer: [8]u8 = undefined;
+    var stdout: std.Io.Writer = .fixed(&buffer);
+    io.stdout = &stdout;
+
+    try testing.expectEqual(result_no_space, try testWrite(&io, "{}\n"));
+    try testing.expectEqualStrings("", stdout.buffered());
 }
 
 test "IO.cancelSync" {

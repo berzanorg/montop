@@ -1,6 +1,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const ConnectionType = @import("connection.zig").ConnectionType;
+const MonitorType = @import("monitor.zig").MonitorType;
 const SamplerType = @import("sampler.zig").SamplerType;
 
 comptime {
@@ -23,10 +24,11 @@ comptime {
 }
 
 comptime {
-    // The simulation tests use the sampler and the connection only with the fake IO.
+    // The simulation tests use the sampler, the connection and the monitor only with the fake IO.
     // These lines make a Linux build compile them with `io_linux.IO` too.
     if (builtin.os.tag == .linux) {
         std.testing.refAllDecls(ConnectionType(@import("io_linux.zig").IO));
+        std.testing.refAllDecls(MonitorType(@import("io_linux.zig").IO));
         std.testing.refAllDecls(SamplerType(@import("io_linux.zig").IO));
     }
 }

@@ -94,6 +94,7 @@ pub fn build(b: *std.Build) void {
             .single_threaded = true,
         }),
     });
+    addBuildZon(b, simulator.root_module);
     const run_simulator = b.addRunArtifact(simulator);
     run_simulator.addPassthruArgs();
     b.step("simulator", "Run the simulator on one seed").dependOn(&run_simulator.step);

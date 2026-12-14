@@ -118,6 +118,17 @@ pub const IO = struct {
         entry.user_data = @bitCast(user_data);
     }
 
+    /// This queues a write at the file's position (`io_uring/rw.c`).
+    /// A pipe has no position, so it ignores the offset.
+    pub fn queueWrite(io: *IO, user_data: UserData, fd: i32, buffer: []const u8) void {
+        assert(buffer.len > 0);
+        assert(buffer.len <= std.math.maxInt(i32));
+        const offset_position: u64 = @bitCast(@as(i64, -1));
+        const entry = io.enqueue(user_data, fd);
+        entry.prep_write(fd, buffer, offset_position);
+        entry.user_data = @bitCast(user_data);
+    }
+
     /// This makes the waiting operation of `fd` report `-ECANCELED`.
     /// A racing completion can keep its result (`io_poll_cancel` in `io_uring/poll.c`).
     /// The completion is posted by task work before the call returns (`io_uring/poll.c`).
@@ -697,6 +708,50 @@ test "IO.queueReceive when the peer ends" {
         try testing.expectEqual(case.result, (try testTake(&io)).result);
         try expectNoWorker(&io);
     }
+}
+
+test "IO.queueWrite" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    // This pipe blocks, like the standard output a shell makes.
+    var fds: [2]i32 = undefined;
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })));
+    defer io.close(fds[0]);
+    defer io.close(fds[1]);
+
+    const user_data: UserData = .{ .operation = .line_write };
+    io.queueWrite(user_data, fds[1], "{}\n");
+    io.submit();
+    // A pipe with room takes the bytes at the submit.
+    try testing.expectEqual(Completion{ .user_data = user_data, .result = 3 }, io.take().?);
+    try expectNoWorker(&io);
+    var buffer: [8]u8 = undefined;
+    const result = linux.read(fds[0], &buffer, buffer.len);
+    try testing.expectEqual(.SUCCESS, linux.errno(result));
+    try testing.expectEqualStrings("{}\n", buffer[0..result]);
+}
+
+test "IO.queueWrite when the pipe is almost full" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    var fds: [2]i32 = undefined;
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })));
+    defer io.close(fds[0]);
+    defer io.close(fds[1]);
+    const pipe_size = linux.fcntl(fds[1], linux.F.GETPIPE_SZ, 0);
+    try testing.expectEqual(.SUCCESS, linux.errno(pipe_size));
+    const page_size = std.heap.pageSize();
+    const pages: [2 * std.heap.page_size_max]u8 = @splat('a');
+    // A whole page never merges into another, so each write takes a slot and one stays free.
+    for (0..pipe_size / page_size - 1) |_| try writeBytes(fds[1], pages[0..page_size]);
+
+    // The write fills the free slot and stops (`pipe_write` in `fs/pipe.c`).
+    io.queueWrite(.{ .operation = .line_write }, fds[1], pages[0 .. 2 * page_size]);
+    io.submit();
+    try testing.expectEqual(page_size, @as(usize, @intCast(io.take().?.result)));
+    try expectNoWorker(&io);
 }
 
 test "IO.cancelSync" {

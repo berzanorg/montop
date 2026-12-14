@@ -1,5 +1,6 @@
-//! This runs the sampler against a fake machine from a seed, with no real time.
+//! This runs the monitor against a fake machine and node from a seed, with no real time.
 //! The machine has `/proc/stat` and the Monad units, which start, stop and restart.
+//! The node's server changes at each tick.
 //! After each tick, the sample must match the machine.
 //! Run it with `zig build simulator -- --ticks=N --seed=N`.
 
@@ -8,6 +9,8 @@ const assert = std.debug.assert;
 const constants = @import("constants.zig");
 const cpu = @import("cpu.zig");
 const io_simulated = @import("io_simulated.zig");
+const json = @import("json.zig");
+const metrics = @import("metrics.zig");
 const service = @import("service.zig");
 const stdx = @import("stdx.zig");
 const cgroup_open_try_count_max = @import("sampler.zig").cgroup_open_try_count_max;
@@ -16,9 +19,11 @@ const proc_stat_line_size_max = @import("sampler.zig").proc_stat_line_size_max;
 const proc_stat_size_max = @import("sampler.zig").proc_stat_size_max;
 const CgroupFileKind = @import("sampler.zig").CgroupFileKind;
 const Chance = io_simulated.Chance;
-const FakeCpuidLeaf = io_simulated.FakeCpuidLeaf;
+const Exit = @import("monitor.zig").Exit;
 const FakeFile = io_simulated.FakeFile;
+const FakeServer = io_simulated.FakeServer;
 const IO = io_simulated.IO;
+const Monitor = @import("monitor.zig").MonitorType(IO);
 const Sample = @import("history.zig").Sample;
 const Sampler = @import("sampler.zig").SamplerType(IO);
 const Unit = service.Unit;
@@ -86,6 +91,27 @@ fn calculateRowFirstForUnit(unit: Unit) usize {
 
 const unit_text_size_max = 256;
 
+/// Every response needs the uptime.
+pub const metrics_body =
+    \\monad_total_uptime_us 412328239137
+    \\monad_execution_ledger_block_num 126006777
+    \\
+;
+
+pub const metrics_response_text = metrics.buildResponseText(metrics_body);
+
+pub const response_text_not_found = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
+
+const servers = [_]FakeServer{
+    .{ .response = metrics_response_text },
+    .{ .response = metrics_response_text, .piece_size_max = 7 },
+    .{ .connect = .refuse },
+    .{ .connect = .hang },
+    .{ .response = "" },
+    .{ .response = metrics_response_text, .end = .{ .size = 10, .reset = true } },
+    .{ .response = response_text_not_found },
+};
+
 comptime {
     // The longest text is `memory.stat`.
     // Each line has a key, a space, up to 20 digits and a newline.
@@ -132,6 +158,10 @@ pub const Coverage = struct {
     unit_missing_file_appear_count: u64 = 0,
     foreign_start_count: u64 = 0,
     inotify_closed_tick_count: u64 = 0,
+    deadline_missed_count: u64 = 0,
+    response_count: u64 = 0,
+    response_missing_count: u64 = 0,
+    line_written_count: u64 = 0,
 };
 
 const tick_count_default = std.time.ms_per_day / constants.tick_ms;
@@ -158,7 +188,7 @@ pub const Simulator = struct {
     files: [row_count]FakeFile,
     units: std.EnumArray(Unit, FakeUnit),
     coverage: Coverage,
-    harness: SamplerHarness,
+    harness: MonitorHarness,
     /// This is the version of the file that the sampler opened.
     replace_count_opened: u32,
 
@@ -185,8 +215,8 @@ pub const Simulator = struct {
         for (std.enums.values(Unit)) |unit| {
             if (random.boolean()) simulator.startUnit(unit, false);
         }
-        simulator.harness.init(&simulator.files, .{ .io = drawFaultOptions(random) });
-        const sampler = &simulator.harness.sampler;
+        simulator.harness.init(&simulator.files, drawFaultOptions(random));
+        const sampler = &simulator.harness.monitor.sampler;
         assert(sampler.getFile(.proc_stat) == &sampler.files[proc_stat_slot]);
         simulator.replace_count_opened = simulator.files[proc_stat_row].replace_count;
     }
@@ -195,19 +225,22 @@ pub const Simulator = struct {
         simulator.harness.deinit();
     }
 
-    /// This runs one tick and checks the sample against the machine.
+    /// This runs one tick and its wait, then checks the tick against the machine and the node.
     pub fn step(simulator: *Simulator) !void {
-        const io = &simulator.harness.io;
+        const monitor = &simulator.harness.monitor;
+        const io = &monitor.io;
         simulator.changeProcStat();
         simulator.changeUnits();
+        io.server = servers[simulator.generator.random().uintLessThan(usize, servers.len)];
         // This reads the fake kernel's pending flags, as the check does not trust the sampler.
         const slots_pending_before = io.slots_pending.get(.file_read);
         const must_queue = !slots_pending_before[proc_stat_slot];
-        const sample = simulator.harness.sample();
+        const exit = monitor.tick();
         const is_done = !io.slots_pending.getPtrConst(.file_read)[proc_stat_slot];
         if (!must_queue or !is_done) simulator.coverage.proc_stat_late_count += 1;
 
         // A value must show this tick's file, as the file changes only before the deadline work.
+        const sample = &monitor.history.sample_newest.?;
         const file = simulator.files[proc_stat_row];
         const is_same_file = file.replace_count == simulator.replace_count_opened;
         const contents = if (must_queue and is_done and is_same_file) file.contents else null;
@@ -215,19 +248,60 @@ pub const Simulator = struct {
         try std.testing.expectEqual(expected, sample.proc_stat);
         if (sample.proc_stat != null) simulator.coverage.proc_stat_value_count += 1;
         try simulator.expectUnits(sample, &slots_pending_before);
+        try simulator.expectResponse();
+        if (exit) |value| try simulator.expectLine(value);
 
-        io.submitAndWait(constants.tick_ms);
-        simulator.harness.drain();
+        try simulator.wait();
         if (io.inotify == null) simulator.coverage.inotify_closed_tick_count += 1;
+    }
+
+    /// A response holds the server's uptime, even when it came in pieces.
+    fn expectResponse(simulator: *Simulator) !void {
+        if (simulator.harness.monitor.history.response_newest) |*response| {
+            const uptime_us = response.metrics.get(.monad_total_uptime_us);
+            try std.testing.expectEqual(412328239137, uptime_us);
+            simulator.coverage.response_count += 1;
+        } else {
+            simulator.coverage.response_missing_count += 1;
+        }
+    }
+
+    /// The written bytes are the whole line, even after short writes.
+    fn expectLine(simulator: *Simulator, exit: Exit) !void {
+        try std.testing.expectEqual(.line_written, exit);
+        const written = simulator.harness.stdout.buffered();
+        const line = simulator.harness.monitor.line_buffer[0..written.len];
+        try std.testing.expect(std.mem.endsWith(u8, written, "\n"));
+        try std.testing.expectEqualStrings(line, written);
+        simulator.coverage.line_written_count += 1;
+    }
+
+    /// A wait moves the deadline by whole ticks, so a late one skips to the last it missed.
+    fn wait(simulator: *Simulator) !void {
+        const monitor = &simulator.harness.monitor;
+        const deadline_ms_before = monitor.deadline_ms;
+        if (monitor.wait()) |exit| {
+            try simulator.expectLine(exit);
+            // The simulator runs on after the line, so it waits for the deadline too.
+            try std.testing.expectEqual(null, monitor.wait());
+        }
+        const deadline_change_ms = monitor.deadline_ms - deadline_ms_before;
+        // The faults end too few waits early for a wait to run out of tries.
+        try std.testing.expect(deadline_change_ms > 0);
+        try std.testing.expectEqual(0, deadline_change_ms % constants.tick_ms);
+        simulator.coverage.deadline_missed_count += deadline_change_ms / constants.tick_ms - 1;
+        const time_ms = monitor.io.readClockMs();
+        try std.testing.expect(time_ms >= monitor.deadline_ms);
+        try std.testing.expect(time_ms < monitor.deadline_ms + constants.tick_ms);
     }
 
     /// Only a read queued and finished at this deadline can give a value.
     fn expectUnits(
         simulator: *Simulator,
-        sample: Sample,
+        sample: *const Sample,
         slots_pending_before: *const [constants.submission_entry_count]bool,
     ) !void {
-        const slots_pending = simulator.harness.io.slots_pending.getPtrConst(.file_read);
+        const slots_pending = simulator.harness.monitor.io.slots_pending.getPtrConst(.file_read);
         for (std.enums.values(Unit)) |unit| {
             const rows = simulator.files[calculateRowFirstForUnit(unit)..][0..unit_row_count];
             const reading = sample.services.get(unit);
@@ -263,14 +337,14 @@ pub const Simulator = struct {
 
     fn isUnitReadPending(simulator: *const Simulator, unit: Unit) bool {
         const slot_first = Sampler.calculateSlotFirstForUnit(unit);
-        const slots_pending = simulator.harness.io.slots_pending.getPtrConst(.file_read);
+        const slots_pending = simulator.harness.monitor.io.slots_pending.getPtrConst(.file_read);
         const slots_pending_for_unit = slots_pending[slot_first..][0..CgroupFileKind.count];
         return !std.mem.allEqual(bool, slots_pending_for_unit, false);
     }
 
     fn countFreeDeadline(simulator: *Simulator, unit: Unit) void {
         assert(simulator.units.getPtrConst(unit).missing_tick_count_remaining == 0);
-        if (simulator.harness.io.inotify) |*inotify| {
+        if (simulator.harness.monitor.io.inotify) |*inotify| {
             if (inotify.event_count > 0) return;
         }
         if (simulator.isUnitReadPending(unit)) return;
@@ -285,13 +359,13 @@ pub const Simulator = struct {
             const is_stopped = rows[0].contents == null;
             if (is_stopped) {
                 if (!is_burst and !draw(random, unit_start_chance)) continue;
-                simulator.startUnit(unit, simulator.harness.io.inotify != null);
+                simulator.startUnit(unit, simulator.harness.monitor.io.inotify != null);
                 simulator.coverage.unit_start_count += 1;
             } else if (draw(random, unit_stop_chance)) {
                 for (rows) |*row| row.contents = null;
                 simulator.coverage.unit_stop_count += 1;
             } else if (draw(random, unit_restart_chance)) {
-                simulator.startUnit(unit, simulator.harness.io.inotify != null);
+                simulator.startUnit(unit, simulator.harness.monitor.io.inotify != null);
                 simulator.coverage.unit_restart_count += 1;
             } else {
                 const fake_unit = simulator.units.getPtr(unit);
@@ -475,6 +549,10 @@ fn drawFaultOptions(random: std.Random) io_simulated.Options {
         .wait_late = drawFaultChance(random),
         .clock_jump = drawFaultChance(random),
         .completion_shuffle = drawFaultChance(random),
+        .socket_fail = drawFaultChance(random),
+        .connect_slow = drawFaultChance(random),
+        .reply_slow = drawFaultChance(random),
+        .write_short = drawFaultChance(random),
     };
 }
 
@@ -482,59 +560,45 @@ fn drawFaultChance(random: std.Random) Chance {
     return .{ .numerator = random.uintAtMost(u32, 4), .denominator = 16 };
 }
 
-/// This runs the sampler on the fake kernel, both kept at one address.
-pub const SamplerHarness = struct {
-    io: IO,
-    sampler: Sampler,
+/// This runs the monitor on the fake kernel, with a writer for its line.
+pub const MonitorHarness = struct {
+    monitor: Monitor,
+    stdout: std.Io.Writer,
+    stdout_buffer: [json.json_size_max]u8,
 
-    pub fn init(harness: *SamplerHarness, files: []const FakeFile, options: struct {
-        io: io_simulated.Options = .{ .seed = 1 },
-        cpuid_leaves: []const FakeCpuidLeaf = &.{},
-    }) void {
-        harness.io = IO.init(files, options.io);
-        harness.io.cpuid_leaves = options.cpuid_leaves;
-        harness.sampler.init(&harness.io);
+    /// This fills the harness in place, as the fake kernel points to its writer.
+    pub fn init(
+        harness: *MonitorHarness,
+        files: []const FakeFile,
+        options: io_simulated.Options,
+    ) void {
+        harness.stdout = .fixed(&harness.stdout_buffer);
+        var io: IO = .init(files, options);
+        io.stdout = &harness.stdout;
+        harness.monitor.init(io, io.server.port);
     }
 
-    pub fn deinit(harness: *SamplerHarness) void {
-        harness.finish();
-        harness.sampler.deinit(&harness.io);
-        harness.io.deinit();
-    }
-
-    pub fn sample(harness: *SamplerHarness) Sample {
-        harness.sampler.queue(&harness.io);
-        harness.io.submit();
-        harness.drain();
-        return harness.sampler.sample(harness.io.readClockMs());
-    }
-
-    pub fn drain(harness: *SamplerHarness) void {
-        var completion_count: u32 = 0;
-        while (harness.io.take()) |completion| : (completion_count += 1) {
-            // Each file and the inotify instance have at most one read pending.
-            assert(completion_count <= harness.sampler.files.len);
-            harness.sampler.complete(&harness.io, completion);
-        }
-    }
-
-    /// Only the read of the inotify instance can stay pending, as it waits for an event.
-    /// Then `Sampler.deinit` can close the files.
-    pub fn finish(harness: *SamplerHarness) void {
-        const io = &harness.io;
-        // These are the faults that delay a read.
+    /// This ends each operation in flight but the inotify read, so every file can close.
+    pub fn deinit(harness: *MonitorHarness) void {
+        const monitor = &harness.monitor;
+        const io = &monitor.io;
+        // These are the faults that delay a request.
         io.options.read_slow = .never;
         io.options.submit_partial = .never;
         io.options.wait_early = .never;
-        // A slow read is done at most 2 ticks after the kernel takes it.
-        // Each wait takes a completion or a tick.
-        // So `files.len + 2` waits are enough.
-        for (0..harness.sampler.files.len + 2) |_| {
-            io.submitAndWait(constants.tick_ms);
-            harness.drain();
-            if (std.mem.allEqual(bool, io.slots_pending.getPtrConst(.file_read), false)) return;
+        // The submit runs every queued request, so the cancel finds the socket's request.
+        io.submit();
+        switch (monitor.connection.state) {
+            .closed, .idle => {},
+            // A queue cancels the operation in flight.
+            .connecting, .sending, .receiving, .closing => {
+                monitor.connection.queue(io, io.readClockMs());
+            },
         }
-        unreachable;
+        // A slow read ends within 2 ticks of the submit, so 3 waits that reach a deadline cover it.
+        // One more wait may end early at the line's write.
+        for (0..4) |_| _ = monitor.wait();
+        monitor.deinit();
     }
 };
 

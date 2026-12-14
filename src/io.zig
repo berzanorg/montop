@@ -9,6 +9,7 @@ pub const Operation = enum(u8) {
     file_read,
     inotify_read,
     socket,
+    line_write,
 };
 
 /// This is an IPv4 address and port, both in network byte order (`man 7 ip`).

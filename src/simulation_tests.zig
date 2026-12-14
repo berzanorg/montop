@@ -19,13 +19,21 @@ const cgroup_system_slice_path = @import("sampler.zig").cgroup_system_slice_path
 const CgroupFileKind = @import("sampler.zig").CgroupFileKind;
 const service = @import("service.zig");
 const Unit = service.Unit;
+const Sample = @import("history.zig").Sample;
 const UnitReading = @import("history.zig").UnitReading;
 const metrics = @import("metrics.zig");
+const json = @import("json.zig");
+const Report = @import("report.zig").Report;
+const Exit = @import("monitor.zig").Exit;
+const Sampler = @import("sampler.zig").SamplerType(IO);
 const Connection = @import("connection.zig").ConnectionType(IO);
 const receive_count_max = @import("connection.zig").receive_count_max;
 const Simulator = @import("simulator.zig").Simulator;
 const Coverage = @import("simulator.zig").Coverage;
-const SamplerHarness = @import("simulator.zig").SamplerHarness;
+const MonitorHarness = @import("simulator.zig").MonitorHarness;
+const metrics_body = @import("simulator.zig").metrics_body;
+const metrics_response_text = @import("simulator.zig").metrics_response_text;
+const response_text_not_found = @import("simulator.zig").response_text_not_found;
 const Command = @import("simulator.zig").Command;
 const testing = std.testing;
 
@@ -67,6 +75,27 @@ test "Simulator.calculateExpectedProcStat" {
     try testing.expectEqual(parsed.cpu_time_ticks_busy[0].? + 1, whole.cpu_time_ticks_busy[0].?);
     // A text 1 byte short lacks only the last newline, so it gives the parser's value.
     try testing.expectEqual(parsed, simulator.calculateExpectedProcStat(text[0 .. text.len - 1]));
+}
+
+/// This runs ticks and waits until the history is full, so the last tick queues the line.
+fn testFillHistory(harness: *MonitorHarness) !void {
+    const monitor = &harness.monitor;
+    for (1..constants.sample_count_max) |_| {
+        try testing.expectEqual(null, monitor.tick());
+        try testing.expectEqual(null, monitor.wait());
+    }
+    try testing.expectEqual(null, monitor.tick());
+    try testing.expect(monitor.line == .writing);
+    try testing.expectEqualStrings("", harness.stdout.buffered());
+}
+
+test "MonitorHarness.deinit when requests are queued" {
+    var harness: MonitorHarness = undefined;
+    harness.init(&.{}, .{ .seed = 1 });
+    defer harness.deinit();
+
+    // The last tick connects, so the send and the line wait in the queue for the deinit.
+    try testFillHistory(&harness);
 }
 
 test "Command.fromArguments" {
@@ -167,6 +196,62 @@ test "Command.fromArguments when the seed is bad" {
         try testing.expectEqualDeep(command, Command.fromArguments(&.{argument}));
     }
 }
+
+/// This runs the sampler on the fake kernel, both kept at one address.
+const SamplerHarness = struct {
+    io: IO,
+    sampler: Sampler,
+
+    fn init(harness: *SamplerHarness, files: []const FakeFile, options: struct {
+        io: io_simulated.Options = .{ .seed = 1 },
+        cpuid_leaves: []const FakeCpuidLeaf = &.{},
+    }) void {
+        harness.io = IO.init(files, options.io);
+        harness.io.cpuid_leaves = options.cpuid_leaves;
+        harness.sampler.init(&harness.io);
+    }
+
+    fn deinit(harness: *SamplerHarness) void {
+        harness.finish();
+        harness.sampler.deinit(&harness.io);
+        harness.io.deinit();
+    }
+
+    fn sample(harness: *SamplerHarness) Sample {
+        harness.sampler.queue(&harness.io);
+        harness.io.submit();
+        harness.drain();
+        return harness.sampler.sample(harness.io.readClockMs());
+    }
+
+    fn drain(harness: *SamplerHarness) void {
+        var completion_count: u32 = 0;
+        while (harness.io.take()) |completion| : (completion_count += 1) {
+            // Each file and the inotify instance have at most one read pending.
+            assert(completion_count <= harness.sampler.files.len);
+            harness.sampler.complete(&harness.io, completion);
+        }
+    }
+
+    /// Only the read of the inotify instance can stay pending, as it waits for an event.
+    /// Then `Sampler.deinit` can close the files.
+    fn finish(harness: *SamplerHarness) void {
+        const io = &harness.io;
+        // These are the faults that delay a read.
+        io.options.read_slow = .never;
+        io.options.submit_partial = .never;
+        io.options.wait_early = .never;
+        // A slow read is done at most 2 ticks after the kernel takes it.
+        // Each wait takes a completion or a tick.
+        // So `files.len + 2` waits are enough.
+        for (0..harness.sampler.files.len + 2) |_| {
+            io.submitAndWait(constants.tick_ms);
+            harness.drain();
+            if (std.mem.allEqual(bool, io.slots_pending.getPtrConst(.file_read), false)) return;
+        }
+        unreachable;
+    }
+};
 
 const proc_stat_text =
     \\cpu  1 2 3 4 5 6 7 8 9 10
@@ -1373,17 +1458,6 @@ test "Sampler.sample when the memory.stat file fills the buffer" {
 
 const metrics_port = (FakeServer{}).port;
 
-/// Every response needs the uptime.
-const metrics_body =
-    \\monad_total_uptime_us 412328239137
-    \\monad_execution_ledger_block_num 126006777
-    \\
-;
-
-const metrics_response_text = metrics.buildResponseText(metrics_body);
-
-const response_text_not_found = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
-
 /// The padding to six digits keeps the header size the same for any content length.
 const response_header_format = "HTTP/1.1 200 OK\r\ncontent-length: {d: >6}\r\n\r\n";
 
@@ -1608,47 +1682,6 @@ test "Connection.queue when the kernel has not taken the request" {
     }
 }
 
-test "Connection.queue when the faults are random" {
-    // A value needs several draws without a fault, so rare faults leave many values.
-    const rare: io_simulated.Chance = .{ .numerator = 1, .denominator = 10 };
-    // Only the first two servers give a value.
-    const servers = [_]FakeServer{
-        .{ .response = metrics_response_text },
-        .{ .response = metrics_response_text, .piece_size_max = 7 },
-        .{ .connect = .refuse },
-        .{ .connect = .hang },
-        .{ .response = "" },
-        .{ .response = metrics_response_text, .end = .{ .size = 10, .reset = true } },
-        .{ .response = response_text_not_found },
-    };
-    for (seeds) |seed| {
-        var harness: ConnectionHarness = undefined;
-        harness.init(.{
-            .seed = seed,
-            .socket_fail = rare,
-            .connect_slow = rare,
-            .reply_slow = rare,
-            .submit_partial = rare,
-            .wait_early = rare,
-            .wait_late = rare,
-            .clock_jump = rare,
-        });
-        defer harness.deinit();
-
-        // A new server takes effect at the next connect.
-        var generator: std.Random.DefaultPrng = .init(seed);
-        var value_count: u32 = 0;
-        for (0..tick_count) |_| {
-            harness.io.server = servers[generator.random().uintLessThan(usize, servers.len)];
-            const response = harness.request() orelse continue;
-            try expectMetrics(response);
-            value_count += 1;
-        }
-        try testing.expect(value_count > 0);
-        try testing.expect(value_count < tick_count);
-    }
-}
-
 test "Connection.complete" {
     var harness: ConnectionHarness = undefined;
     harness.init(.{ .seed = 1 });
@@ -1739,4 +1772,186 @@ test "Connection.complete when the server closes an idle connection" {
         try testing.expectEqual(null, harness.request());
         try expectMetrics(harness.request());
     }
+}
+
+test "Monitor.init" {
+    var harness: MonitorHarness = undefined;
+    harness.init(&.{}, .{ .seed = 1 });
+    defer harness.deinit();
+
+    // The first tick runs at once.
+    try testing.expectEqual(harness.monitor.io.readClockMs(), harness.monitor.deadline_ms);
+}
+
+test "Monitor.tick" {
+    var harness: MonitorHarness = undefined;
+    harness.init(&.{}, .{ .seed = 1 });
+    defer harness.deinit();
+    const monitor = &harness.monitor;
+    monitor.io.server = .{ .response = metrics_response_text };
+
+    try testFillHistory(&harness);
+    const report: Report = .fromHistory(&monitor.history);
+    try testing.expect(report.node != null);
+    var json_buffer: [json.json_size_max]u8 = undefined;
+    const line = json.write(&json_buffer, &report);
+
+    try testing.expectEqual(.line_written, monitor.wait());
+    try testing.expectEqualStrings(line, harness.stdout.buffered());
+
+    // The line is written once.
+    try testing.expectEqual(null, monitor.tick());
+    try testing.expectEqual(null, monitor.wait());
+    try testing.expectEqualStrings(line, harness.stdout.buffered());
+}
+
+test "Monitor.tick when deadlines are missed" {
+    var harness: MonitorHarness = undefined;
+    harness.init(&.{}, .{ .seed = 1, .clock_jump = .always });
+    defer harness.deinit();
+    const monitor = &harness.monitor;
+    const start_ms = monitor.io.readClockMs();
+
+    // A missed deadline gives no sample, so the line still waits for a full history.
+    try testFillHistory(&harness);
+    const sample_gap_count = constants.sample_count_max - 1;
+    try testing.expect(monitor.io.readClockMs() - start_ms > sample_gap_count * constants.tick_ms);
+    try testing.expectEqual(.line_written, monitor.wait());
+}
+
+test "Monitor.tick when the process is late" {
+    // A process stopped for a tick finds its next deadline gone before the wait.
+    // Then the wait submits nothing, so the line's write ends at the next tick's submit.
+    const cases = [_]struct {
+        late_ms: u64,
+        write_fail: io_simulated.Chance = .never,
+        wait_exit: ?Exit,
+        tick_exit: ?Exit,
+    }{
+        .{ .late_ms = constants.tick_ms - 1, .wait_exit = .line_written, .tick_exit = null },
+        .{ .late_ms = constants.tick_ms, .wait_exit = null, .tick_exit = .line_written },
+        .{
+            .late_ms = constants.tick_ms,
+            .write_fail = .always,
+            .wait_exit = null,
+            .tick_exit = .write_failed,
+        },
+    };
+    for (cases) |case| {
+        var harness: MonitorHarness = undefined;
+        harness.init(&.{}, .{ .seed = 1, .write_fail = case.write_fail });
+        defer harness.deinit();
+        const monitor = &harness.monitor;
+
+        try testFillHistory(&harness);
+        monitor.io.clock_ms += case.late_ms;
+
+        try testing.expectEqual(case.wait_exit, monitor.wait());
+        try testing.expectEqual(case.tick_exit, monitor.tick());
+        try testing.expect(monitor.line == .finished);
+    }
+}
+
+test "Monitor.wait" {
+    var harness: MonitorHarness = undefined;
+    harness.init(&.{}, .{ .seed = 1 });
+    defer harness.deinit();
+    const monitor = &harness.monitor;
+
+    try testing.expectEqual(null, monitor.tick());
+    const deadline_ms = monitor.deadline_ms;
+
+    try testing.expectEqual(null, monitor.wait());
+    try testing.expectEqual(deadline_ms + constants.tick_ms, monitor.deadline_ms);
+    try testing.expectEqual(monitor.deadline_ms, monitor.io.readClockMs());
+}
+
+test "Monitor.wait when deadlines are missed" {
+    var harness: MonitorHarness = undefined;
+    harness.init(&.{}, .{ .seed = 1, .clock_jump = .always });
+    defer harness.deinit();
+    const monitor = &harness.monitor;
+
+    try testing.expectEqual(null, monitor.tick());
+    const deadline_ms = monitor.deadline_ms;
+
+    // A jump of at least a tick skips at least one deadline.
+    try testing.expectEqual(null, monitor.wait());
+    try testing.expect(monitor.deadline_ms > deadline_ms + constants.tick_ms);
+    try testing.expectEqual(0, (monitor.deadline_ms - deadline_ms) % constants.tick_ms);
+    // The next tick runs at the last deadline it missed.
+    const time_ms = monitor.io.readClockMs();
+    try testing.expect(time_ms >= monitor.deadline_ms);
+    try testing.expect(time_ms < monitor.deadline_ms + constants.tick_ms);
+}
+
+test "Monitor.wait when the process is late" {
+    // A deadline is missed only once the clock reaches the one after it.
+    const cases = [_]struct { late_ms: u64, deadline_change_ms: u64 }{
+        .{ .late_ms = 2 * constants.tick_ms - 1, .deadline_change_ms = constants.tick_ms },
+        .{ .late_ms = 2 * constants.tick_ms, .deadline_change_ms = 2 * constants.tick_ms },
+    };
+    for (cases) |case| {
+        var harness: MonitorHarness = undefined;
+        harness.init(&.{}, .{ .seed = 1 });
+        defer harness.deinit();
+        const monitor = &harness.monitor;
+
+        try testing.expectEqual(null, monitor.tick());
+        const deadline_ms = monitor.deadline_ms;
+        monitor.io.clock_ms += case.late_ms;
+
+        try testing.expectEqual(null, monitor.wait());
+        try testing.expectEqual(deadline_ms + case.deadline_change_ms, monitor.deadline_ms);
+    }
+}
+
+test "Monitor.wait when every wait ends early" {
+    var harness: MonitorHarness = undefined;
+    harness.init(&.{}, .{ .seed = 1, .wait_early = .always });
+    defer harness.deinit();
+    const monitor = &harness.monitor;
+
+    try testing.expectEqual(null, monitor.tick());
+    const deadline_ms = monitor.deadline_ms;
+
+    // A flood of stops ends each wait early, so the waits run out before the next deadline.
+    // Then the deadline stays, so the tick comes early.
+    for (0..2) |_| {
+        try testing.expectEqual(null, monitor.wait());
+        try testing.expectEqual(deadline_ms, monitor.deadline_ms);
+        try testing.expect(monitor.io.readClockMs() > deadline_ms);
+        try testing.expect(monitor.io.readClockMs() < deadline_ms + constants.tick_ms);
+        try testing.expectEqual(null, monitor.tick());
+    }
+}
+
+test "Monitor.wait when the write is short" {
+    var harness: MonitorHarness = undefined;
+    harness.init(&.{}, .{ .seed = 1, .write_short = .always });
+    defer harness.deinit();
+    const monitor = &harness.monitor;
+
+    try testFillHistory(&harness);
+    var json_buffer: [json.json_size_max]u8 = undefined;
+    const line = json.write(&json_buffer, &Report.fromHistory(&monitor.history));
+
+    // Each write takes only some bytes, so the rest goes again until the line is whole.
+    try testing.expectEqual(.line_written, monitor.wait());
+    try testing.expectEqualStrings(line, harness.stdout.buffered());
+}
+
+test "Monitor.wait when the write fails" {
+    var harness: MonitorHarness = undefined;
+    harness.init(&.{}, .{ .seed = 1, .write_fail = .always });
+    defer harness.deinit();
+    const monitor = &harness.monitor;
+
+    try testFillHistory(&harness);
+
+    try testing.expectEqual(.write_failed, monitor.wait());
+    try testing.expectEqualStrings("", harness.stdout.buffered());
+    // A failed line is not written again.
+    try testing.expectEqual(null, monitor.tick());
+    try testing.expectEqual(null, monitor.wait());
 }
