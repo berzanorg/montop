@@ -258,149 +258,6 @@ const link_stats_later = network.parseNetDev(.{
     .interface_name = "enp4s0",
 }).?;
 
-test "Sampler.sample" {
-    var files = [_]FakeFile{
-        .{ .path = "/proc/stat", .contents = proc_stat_text },
-        .{ .path = "/proc/loadavg", .contents = "6.19 6.26 6.26 7/453 281372\n" },
-        buildCpuTemperature(.{ .hwmon = 2, .contents = "45125\n" }),
-        .{ .path = "/proc/meminfo", .contents = meminfo_text },
-        .{ .path = free_hugepages_2mib_path, .contents = "1894\n" },
-        .{ .path = free_hugepages_1gib_path, .contents = "4\n" },
-        .{ .path = disk_stat_path, .contents = disk_stat_text },
-        .{ .path = "/proc/net/dev", .contents = net_dev_text },
-        .{ .path = "/proc/net/route", .contents = route_text },
-        triedb_device_file,
-        cpufreq_driver_file,
-    } ++ buildCpufreqFiles(.{
-        .cpu = 0,
-        .scaling_min_freq = "1400000\n",
-        .cpuinfo_min_freq = "600000\n",
-        .scaling_cur_freq = "2191312\n",
-    });
-    // This is family 1Ah, like a Ryzen 9 9955HX.
-    const leaves = buildSignatureLeaves(0x00b40f40);
-    var harness: SamplerHarness = undefined;
-    harness.init(&files, .{ .cpuid_leaves = &leaves });
-    defer harness.deinit();
-
-    const first = harness.sample();
-    try testing.expectEqual(harness.io.readClockMs(), first.time_ms);
-    try testing.expectEqual(proc_stat, first.proc_stat);
-    try testing.expectEqual(453, first.thread_count);
-    try testing.expectEqual(45125, first.cpu_temperature_millicelsius);
-    try testing.expectEqual(261896, first.meminfo.?.MemFree);
-    try testing.expectEqual(1894, first.hugepage_count_free_2mib);
-    try testing.expectEqual(4, first.hugepage_count_free_1gib);
-    try testing.expectEqual(disk_stat, first.disk_stat);
-    try testing.expectEqual(link_stats, first.link_stats);
-    const placeholders: cpu.FrequencyPlaceholders =
-        .{ .scaling_min_freq = 1400000, .cpuinfo_min_freq = 600000 };
-    try testing.expectEqual(placeholders, first.frequency_placeholders[0]);
-    for (first.frequency_placeholders[1..]) |value| try testing.expectEqual(null, value);
-    try testing.expectEqual(2191312, first.cpu_frequencies_khz[0]);
-    for (first.cpu_frequencies_khz[1..]) |value| try testing.expectEqual(null, value);
-    files[0].contents = proc_stat_text_later;
-    files[1].contents = "6.20 6.26 6.26 3/455 281380\n";
-    files[2].contents = "46250\n";
-    files[3].contents = buildMeminfoText(259104);
-    files[4].contents = "1893\n";
-    files[5].contents = "3\n";
-    files[6].contents = disk_stat_text_later;
-    files[7].contents = net_dev_text_later;
-    // The sampler reads the minimums only at startup.
-    files[11].contents = "1500000\n";
-    files[13].contents = "4500000\n";
-    const second = harness.sample();
-    try testing.expectEqual(proc_stat_later, second.proc_stat);
-    try testing.expectEqual(455, second.thread_count);
-    try testing.expectEqual(46250, second.cpu_temperature_millicelsius);
-    try testing.expectEqual(259104, second.meminfo.?.MemFree);
-    try testing.expectEqual(1893, second.hugepage_count_free_2mib);
-    try testing.expectEqual(3, second.hugepage_count_free_1gib);
-    try testing.expectEqual(disk_stat_later, second.disk_stat);
-    try testing.expectEqual(link_stats_later, second.link_stats);
-    try testing.expectEqual(4500000, second.cpu_frequencies_khz[0]);
-    try testing.expectEqual(placeholders, second.frequency_placeholders[0]);
-}
-
-test "Sampler.sample when no read comes between two samples" {
-    const files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
-    var harness: SamplerHarness = undefined;
-    harness.init(&files, .{});
-    defer harness.deinit();
-
-    // A read gives its bytes to one sample only.
-    try testing.expectEqual(proc_stat, harness.sample().proc_stat);
-    try testing.expectEqual(null, harness.sampler.sample(harness.io.readClockMs()).proc_stat);
-}
-
-test "Sampler.sample when the tick wraps" {
-    const files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
-    var harness: SamplerHarness = undefined;
-    harness.init(&files, .{});
-    defer harness.deinit();
-
-    // The reads before and after the wrap both count.
-    harness.sampler.tick = std.math.maxInt(@TypeOf(harness.sampler.tick));
-    try testing.expectEqual(proc_stat, harness.sample().proc_stat);
-    try testing.expectEqual(0, harness.sampler.tick);
-    try testing.expectEqual(proc_stat, harness.sample().proc_stat);
-}
-
-test "Sampler.sample when the interface line is gone" {
-    var files = [_]FakeFile{
-        .{ .path = "/proc/net/dev", .contents = net_dev_text },
-        .{ .path = "/proc/net/route", .contents = route_text },
-    };
-    var harness: SamplerHarness = undefined;
-    harness.init(&files, .{});
-    defer harness.deinit();
-
-    try testing.expectEqual(link_stats, harness.sample().link_stats);
-    // Another interface's line is never taken for the missing one.
-    files[0].contents = net_dev_header ++ net_dev_line_lo;
-    try testing.expectEqual(null, harness.sample().link_stats);
-    // The file stays open, so the line counts again when it comes back.
-    files[0].contents = net_dev_text_later;
-    try testing.expectEqual(link_stats_later, harness.sample().link_stats);
-}
-
-test "Sampler.sample when the interface name is the longest" {
-    // The sampler copies the name at startup, so the copy must hold the longest.
-    const name = "abcdefghijklmno";
-    comptime assert(name.len == network.interface_name_size_max);
-    const files = [_]FakeFile{
-        .{
-            .path = "/proc/net/dev",
-            .contents = net_dev_header ++ name ++ ": 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n",
-        },
-        .{
-            .path = "/proc/net/route",
-            .contents = comptime network.buildRouteText(&.{buildRouteLineDefault(name)}),
-        },
-    };
-    var harness: SamplerHarness = undefined;
-    harness.init(&files, .{});
-    defer harness.deinit();
-
-    try testing.expectEqual(9, harness.sample().link_stats.?.tx_bytes);
-}
-
-test "Sampler.sample when the file is gone" {
-    var files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
-    var harness: SamplerHarness = undefined;
-    harness.init(&files, .{});
-    defer harness.deinit();
-
-    try testing.expectEqual(proc_stat, harness.sample().proc_stat);
-    files[0].contents = null;
-    try testing.expectEqual(null, harness.sample().proc_stat);
-    // A file made again at the path is new, so the old file number never reads it.
-    files[0].contents = proc_stat_text;
-    files[0].replace_count = 1;
-    try testing.expectEqual(null, harness.sample().proc_stat);
-}
-
 fn buildCpuidLeaves(leaf_max: u32, brand: []const u8) [4]FakeCpuidLeaf {
     assert(brand.len <= cpu.brand_size_max);
     var text: [cpu.brand_size_max]u8 = @splat(0);
@@ -884,46 +741,6 @@ test "Sampler.init when the frequency file is missing" {
     try testing.expectEqual(null, harness.sample().cpu_frequencies_khz[0]);
 }
 
-test "Sampler.queue when a read is still running" {
-    var files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
-    var harness: SamplerHarness = undefined;
-    harness.init(&files, .{ .io = .{ .seed = 1, .read_slow = .always } });
-    defer harness.deinit();
-
-    // Only a wait moves the clock, so the slow read is still running at the next tick.
-    // The fake kernel asserts that the file is not queued twice.
-    const file = harness.sampler.getFile(.proc_stat);
-    try testing.expectEqual(null, harness.sample().proc_stat);
-    try testing.expect(file.state == .reading);
-    try testing.expectEqual(null, harness.sample().proc_stat);
-    try testing.expect(file.state == .reading);
-    // The read ends after its tick.
-    harness.finish();
-    try testing.expect(file.state == .idle);
-    // The file changes, so the value shows a fresh read.
-    files[0].contents = proc_stat_text_later;
-    try testing.expectEqual(proc_stat_later, harness.sample().proc_stat);
-}
-
-test "Sampler.complete when the read is from an earlier tick" {
-    var files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
-    var harness: SamplerHarness = undefined;
-    harness.init(&files, .{ .io = .{ .seed = 1, .submit_partial = .always } });
-    defer harness.deinit();
-
-    // With one read queued, the kernel takes none.
-    const file = harness.sampler.getFile(.proc_stat);
-    try testing.expectEqual(null, harness.sample().proc_stat);
-    try testing.expect(file.state == .reading);
-    // The last tick's read is done at this submit.
-    harness.io.options.submit_partial = .never;
-    try testing.expectEqual(null, harness.sample().proc_stat);
-    try testing.expect(file.state == .idle);
-    // The file changes, so the value shows a fresh read.
-    files[0].contents = proc_stat_text_later;
-    try testing.expectEqual(proc_stat_later, harness.sample().proc_stat);
-}
-
 const system_slice_file: FakeFile = .{ .path = cgroup_system_slice_path, .contents = "" };
 
 /// These are the files of a unit's cgroup, with only the lines that the parsers need.
@@ -1008,34 +825,25 @@ fn testStopUnit(rows: *[4]FakeFile) void {
     for (rows) |*row| row.contents = null;
 }
 
-/// This ends `size` bytes of text with `tail`, after a line of `x`.
-fn fillText(buffer: []u8, size: usize, tail: []const u8) []const u8 {
-    assert(tail.len < size and size <= buffer.len);
-    const text = buffer[0..size];
-    @memset(text[0 .. text.len - tail.len - 1], 'x');
-    text[text.len - tail.len - 1] = '\n';
-    @memcpy(text[text.len - tail.len ..], tail);
-    return text;
-}
-
-test "Sampler.sample when units run at startup" {
-    var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft) ++
-        buildFakeFilesForUnit(.monad_rpc);
+test "Sampler.queue when a read is still running" {
+    var files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
     var harness: SamplerHarness = undefined;
-    harness.init(&files, .{});
+    harness.init(&files, .{ .io = .{ .seed = 1, .read_slow = .always } });
     defer harness.deinit();
 
-    // The first tick watches, scans and reads.
-    const first = harness.sample();
-    try testing.expectEqual(unit_reading, first.services.get(.monad_bft));
-    try testing.expectEqual(unit_reading, first.services.get(.monad_rpc));
-    try testing.expectEqual(null, first.services.get(.monad_execution));
-    try testing.expect(harness.sampler.cgroup_inotify.state == .reading);
-    // Each tick reads the files again.
-    files[2].contents = "usage_usec 150\n";
-    const second = harness.sample();
-    try testing.expectEqual(150, second.services.get(.monad_bft).?.usage_usec);
-    try testing.expectEqual(unit_reading, second.services.get(.monad_rpc));
+    // Only a wait moves the clock, so the slow read is still running at the next tick.
+    // The fake kernel asserts that the file is not queued twice.
+    const file = harness.sampler.getFile(.proc_stat);
+    try testing.expectEqual(null, harness.sample().proc_stat);
+    try testing.expect(file.state == .reading);
+    try testing.expectEqual(null, harness.sample().proc_stat);
+    try testing.expect(file.state == .reading);
+    // The read ends after its tick.
+    harness.finish();
+    try testing.expect(file.state == .idle);
+    // The file changes, so the value shows a fresh read.
+    files[0].contents = proc_stat_text_later;
+    try testing.expectEqual(proc_stat_later, harness.sample().proc_stat);
 }
 
 test "Sampler.queue when a unit starts" {
@@ -1083,29 +891,6 @@ test "Sampler.queue when a folder that is not a unit starts" {
     // The next deadline arms the read again.
     _ = harness.sample();
     try testing.expect(harness.sampler.cgroup_inotify.state == .reading);
-}
-
-test "Sampler.complete when a read fails" {
-    var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
-    var harness: SamplerHarness = undefined;
-    harness.init(&files, .{});
-    defer harness.deinit();
-
-    try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
-    // The failed read also closes the unit's files that read well.
-    files[4].contents = null;
-    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
-    for (harness.sampler.getFilesForUnit(.monad_bft)) |file| {
-        try testing.expect(file.state == .closed);
-    }
-    // The one open try at the next deadline fails, so no file stays open.
-    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
-    for (harness.sampler.getFilesForUnit(.monad_bft)) |file| {
-        try testing.expect(file.state == .closed);
-    }
-    // The failed read gave only that one try, so the file that comes back stays unread.
-    files[4].contents = unit_pids_current_text;
-    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
 }
 
 test "Sampler.queue when a unit restarts" {
@@ -1272,32 +1057,46 @@ test "Sampler.queue when the instance cannot open" {
     try testing.expect(harness.sampler.cgroup_inotify.state == .reading);
 }
 
-test "Sampler.complete when the inotify read fails" {
+test "Sampler.complete when the read is from an earlier tick" {
+    var files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{ .io = .{ .seed = 1, .submit_partial = .always } });
+    defer harness.deinit();
+
+    // With one read queued, the kernel takes none.
+    const file = harness.sampler.getFile(.proc_stat);
+    try testing.expectEqual(null, harness.sample().proc_stat);
+    try testing.expect(file.state == .reading);
+    // The last tick's read is done at this submit.
+    harness.io.options.submit_partial = .never;
+    try testing.expectEqual(null, harness.sample().proc_stat);
+    try testing.expect(file.state == .idle);
+    // The file changes, so the value shows a fresh read.
+    files[0].contents = proc_stat_text_later;
+    try testing.expectEqual(proc_stat_later, harness.sample().proc_stat);
+}
+
+test "Sampler.complete when a read fails" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
-    const rows = files[1..5];
-    testStopUnit(rows);
     var harness: SamplerHarness = undefined;
     harness.init(&files, .{});
     defer harness.deinit();
 
-    // A buffer smaller than one event fails the read (`fs/notify/inotify/inotify_user.c`).
-    harness.sampler.cgroup_inotify.buffer = harness.sampler.cgroup_inotify_buffer[0..15];
-    // The tries of the startup scan run out.
-    for (0..cgroup_open_try_count_max) |_| _ = harness.sample();
-    testStartUnit(rows);
-    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
-    try testing.expect(harness.sampler.cgroup_inotify.state == .closed);
-    // The next deadline watches again, so its scan finds the unit.
-    harness.sampler.cgroup_inotify.buffer = &harness.sampler.cgroup_inotify_buffer;
     try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
-    try testing.expect(harness.sampler.cgroup_inotify.state == .reading);
-    testStopUnit(rows);
+    // The failed read also closes the unit's files that read well.
+    files[4].contents = null;
     try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
+    for (harness.sampler.getFilesForUnit(.monad_bft)) |file| {
+        try testing.expect(file.state == .closed);
+    }
+    // The one open try at the next deadline fails, so no file stays open.
     try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
-    testStartUnit(rows);
+    for (harness.sampler.getFilesForUnit(.monad_bft)) |file| {
+        try testing.expect(file.state == .closed);
+    }
+    // The failed read gave only that one try, so the file that comes back stays unread.
+    files[4].contents = unit_pids_current_text;
     try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
-    try testing.expect(harness.sampler.cgroup_inotify.state == .idle);
-    try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
 }
 
 test "Sampler.complete when a read fails while a sibling read runs" {
@@ -1334,6 +1133,197 @@ test "Sampler.complete when a read fails while a sibling read runs" {
     try testing.expectEqual(1, harness.sampler.cgroup_open_try_counts_remaining.get(.monad_bft));
 }
 
+test "Sampler.complete when the inotify read fails" {
+    var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
+    const rows = files[1..5];
+    testStopUnit(rows);
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
+
+    // A buffer smaller than one event fails the read (`fs/notify/inotify/inotify_user.c`).
+    harness.sampler.cgroup_inotify.buffer = harness.sampler.cgroup_inotify_buffer[0..15];
+    // The tries of the startup scan run out.
+    for (0..cgroup_open_try_count_max) |_| _ = harness.sample();
+    testStartUnit(rows);
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
+    try testing.expect(harness.sampler.cgroup_inotify.state == .closed);
+    // The next deadline watches again, so its scan finds the unit.
+    harness.sampler.cgroup_inotify.buffer = &harness.sampler.cgroup_inotify_buffer;
+    try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
+    try testing.expect(harness.sampler.cgroup_inotify.state == .reading);
+    testStopUnit(rows);
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
+    testStartUnit(rows);
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
+    try testing.expect(harness.sampler.cgroup_inotify.state == .idle);
+    try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
+}
+
+test "Sampler.sample" {
+    var files = [_]FakeFile{
+        .{ .path = "/proc/stat", .contents = proc_stat_text },
+        .{ .path = "/proc/loadavg", .contents = "6.19 6.26 6.26 7/453 281372\n" },
+        buildCpuTemperature(.{ .hwmon = 2, .contents = "45125\n" }),
+        .{ .path = "/proc/meminfo", .contents = meminfo_text },
+        .{ .path = free_hugepages_2mib_path, .contents = "1894\n" },
+        .{ .path = free_hugepages_1gib_path, .contents = "4\n" },
+        .{ .path = disk_stat_path, .contents = disk_stat_text },
+        .{ .path = "/proc/net/dev", .contents = net_dev_text },
+        .{ .path = "/proc/net/route", .contents = route_text },
+        triedb_device_file,
+        cpufreq_driver_file,
+    } ++ buildCpufreqFiles(.{
+        .cpu = 0,
+        .scaling_min_freq = "1400000\n",
+        .cpuinfo_min_freq = "600000\n",
+        .scaling_cur_freq = "2191312\n",
+    });
+    // This is family 1Ah, like a Ryzen 9 9955HX.
+    const leaves = buildSignatureLeaves(0x00b40f40);
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{ .cpuid_leaves = &leaves });
+    defer harness.deinit();
+
+    const first = harness.sample();
+    try testing.expectEqual(harness.io.readClockMs(), first.time_ms);
+    try testing.expectEqual(proc_stat, first.proc_stat);
+    try testing.expectEqual(453, first.thread_count);
+    try testing.expectEqual(45125, first.cpu_temperature_millicelsius);
+    try testing.expectEqual(261896, first.meminfo.?.MemFree);
+    try testing.expectEqual(1894, first.hugepage_count_free_2mib);
+    try testing.expectEqual(4, first.hugepage_count_free_1gib);
+    try testing.expectEqual(disk_stat, first.disk_stat);
+    try testing.expectEqual(link_stats, first.link_stats);
+    const placeholders: cpu.FrequencyPlaceholders =
+        .{ .scaling_min_freq = 1400000, .cpuinfo_min_freq = 600000 };
+    try testing.expectEqual(placeholders, first.frequency_placeholders[0]);
+    for (first.frequency_placeholders[1..]) |value| try testing.expectEqual(null, value);
+    try testing.expectEqual(2191312, first.cpu_frequencies_khz[0]);
+    for (first.cpu_frequencies_khz[1..]) |value| try testing.expectEqual(null, value);
+    files[0].contents = proc_stat_text_later;
+    files[1].contents = "6.20 6.26 6.26 3/455 281380\n";
+    files[2].contents = "46250\n";
+    files[3].contents = buildMeminfoText(259104);
+    files[4].contents = "1893\n";
+    files[5].contents = "3\n";
+    files[6].contents = disk_stat_text_later;
+    files[7].contents = net_dev_text_later;
+    // The sampler reads the minimums only at startup.
+    files[11].contents = "1500000\n";
+    files[13].contents = "4500000\n";
+    const second = harness.sample();
+    try testing.expectEqual(proc_stat_later, second.proc_stat);
+    try testing.expectEqual(455, second.thread_count);
+    try testing.expectEqual(46250, second.cpu_temperature_millicelsius);
+    try testing.expectEqual(259104, second.meminfo.?.MemFree);
+    try testing.expectEqual(1893, second.hugepage_count_free_2mib);
+    try testing.expectEqual(3, second.hugepage_count_free_1gib);
+    try testing.expectEqual(disk_stat_later, second.disk_stat);
+    try testing.expectEqual(link_stats_later, second.link_stats);
+    try testing.expectEqual(4500000, second.cpu_frequencies_khz[0]);
+    try testing.expectEqual(placeholders, second.frequency_placeholders[0]);
+}
+
+test "Sampler.sample when no read comes between two samples" {
+    const files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
+
+    // A read gives its bytes to one sample only.
+    try testing.expectEqual(proc_stat, harness.sample().proc_stat);
+    try testing.expectEqual(null, harness.sampler.sample(harness.io.readClockMs()).proc_stat);
+}
+
+test "Sampler.sample when the tick wraps" {
+    const files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
+
+    // The reads before and after the wrap both count.
+    harness.sampler.tick = std.math.maxInt(@TypeOf(harness.sampler.tick));
+    try testing.expectEqual(proc_stat, harness.sample().proc_stat);
+    try testing.expectEqual(0, harness.sampler.tick);
+    try testing.expectEqual(proc_stat, harness.sample().proc_stat);
+}
+
+test "Sampler.sample when the interface line is gone" {
+    var files = [_]FakeFile{
+        .{ .path = "/proc/net/dev", .contents = net_dev_text },
+        .{ .path = "/proc/net/route", .contents = route_text },
+    };
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
+
+    try testing.expectEqual(link_stats, harness.sample().link_stats);
+    // Another interface's line is never taken for the missing one.
+    files[0].contents = net_dev_header ++ net_dev_line_lo;
+    try testing.expectEqual(null, harness.sample().link_stats);
+    // The file stays open, so the line counts again when it comes back.
+    files[0].contents = net_dev_text_later;
+    try testing.expectEqual(link_stats_later, harness.sample().link_stats);
+}
+
+test "Sampler.sample when the interface name is the longest" {
+    // The sampler copies the name at startup, so the copy must hold the longest.
+    const name = "abcdefghijklmno";
+    comptime assert(name.len == network.interface_name_size_max);
+    const files = [_]FakeFile{
+        .{
+            .path = "/proc/net/dev",
+            .contents = net_dev_header ++ name ++ ": 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n",
+        },
+        .{
+            .path = "/proc/net/route",
+            .contents = comptime network.buildRouteText(&.{buildRouteLineDefault(name)}),
+        },
+    };
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
+
+    try testing.expectEqual(9, harness.sample().link_stats.?.tx_bytes);
+}
+
+test "Sampler.sample when the file is gone" {
+    var files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
+
+    try testing.expectEqual(proc_stat, harness.sample().proc_stat);
+    files[0].contents = null;
+    try testing.expectEqual(null, harness.sample().proc_stat);
+    // A file made again at the path is new, so the old file number never reads it.
+    files[0].contents = proc_stat_text;
+    files[0].replace_count = 1;
+    try testing.expectEqual(null, harness.sample().proc_stat);
+}
+
+test "Sampler.sample when units run at startup" {
+    var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft) ++
+        buildFakeFilesForUnit(.monad_rpc);
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
+
+    // The first tick watches, scans and reads.
+    const first = harness.sample();
+    try testing.expectEqual(unit_reading, first.services.get(.monad_bft));
+    try testing.expectEqual(unit_reading, first.services.get(.monad_rpc));
+    try testing.expectEqual(null, first.services.get(.monad_execution));
+    try testing.expect(harness.sampler.cgroup_inotify.state == .reading);
+    // Each tick reads the files again.
+    files[2].contents = "usage_usec 150\n";
+    const second = harness.sample();
+    try testing.expectEqual(150, second.services.get(.monad_bft).?.usage_usec);
+    try testing.expectEqual(unit_reading, second.services.get(.monad_rpc));
+}
+
 test "Sampler.sample when unit reads are late" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
     var harness: SamplerHarness = undefined;
@@ -1348,6 +1338,16 @@ test "Sampler.sample when unit reads are late" {
     const late = harness.sampler.sample(harness.io.readClockMs());
     try testing.expectEqual(unit_reading_late, late.services.get(.monad_bft));
     try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
+}
+
+/// This ends `size` bytes of text with `tail`, after a line of `x`.
+fn fillText(buffer: []u8, size: usize, tail: []const u8) []const u8 {
+    assert(tail.len < size and size <= buffer.len);
+    const text = buffer[0..size];
+    @memset(text[0 .. text.len - tail.len - 1], 'x');
+    text[text.len - tail.len - 1] = '\n';
+    @memcpy(text[text.len - tail.len ..], tail);
+    return text;
 }
 
 test "Sampler.sample when the memory.stat file fills the buffer" {
