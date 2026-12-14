@@ -2,6 +2,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const buildSample = @import("history.zig").buildSample;
+const constants = @import("constants.zig");
 const cpu = @import("cpu.zig");
 const memory = @import("memory.zig");
 const metrics = @import("metrics.zig");
@@ -109,31 +111,11 @@ pub const Report = struct {
     }
 };
 
-const placeholders_none: [cpu.cpu_count_max]?cpu.FrequencyPlaceholders = @splat(null);
-
 const placeholders_one = placeholders: {
-    var placeholders = placeholders_none;
+    var placeholders: [cpu.cpu_count_max]?cpu.FrequencyPlaceholders = @splat(null);
     placeholders[0] = .{ .scaling_min_freq = 600_000, .cpuinfo_min_freq = 400_000 };
     break :placeholders placeholders;
 };
-
-fn buildSampleUnknown(time_ms: u64) Sample {
-    return .{
-        .time_ms = time_ms,
-        .cpu_model = null,
-        .frequency_placeholders = &placeholders_none,
-        .proc_stat = null,
-        .thread_count = null,
-        .cpu_frequencies_khz = @splat(null),
-        .cpu_temperature_millicelsius = null,
-        .meminfo = null,
-        .hugepage_count_free_2mib = null,
-        .hugepage_count_free_1gib = null,
-        .link_stats = null,
-        .disk_stat = null,
-        .services = .initFill(null),
-    };
-}
 
 fn buildUnitReading(options: struct { usage_usec: u64, anon: u64, thread_count: u32 }) UnitReading {
     return .{
@@ -151,8 +133,9 @@ fn buildUnitReading(options: struct { usage_usec: u64, anon: u64, thread_count: 
 }
 
 /// This is a sample with every source, whose counters grow by the same step in every tick.
-fn buildSampleKnown(tick: u32) Sample {
-    var sample = buildSampleUnknown(tick * 250);
+fn buildSampleKnown(tick: u64) Sample {
+    assert(tick <= constants.sample_count_max);
+    var sample = buildSample(tick * 250);
     sample.cpu_model = "Ryzen 9 9955HX";
     sample.frequency_placeholders = &placeholders_one;
     var cpu_time_ticks_busy: [cpu.cpu_count_max]?u64 = @splat(null);
@@ -190,10 +173,10 @@ fn buildSampleKnown(tick: u32) Sample {
     };
     sample.disk_stat = .{
         .read_ios = 100 * tick,
-        .read_ticks = 50 * tick,
+        .read_ticks = @intCast(50 * tick),
         .write_ios = 10 * tick,
         .write_sectors = 8 * tick,
-        .write_ticks = 20 * tick,
+        .write_ticks = @intCast(20 * tick),
     };
     sample.services.set(.monad_bft, buildUnitReading(.{
         .usage_usec = 125_000 * tick,
@@ -208,7 +191,7 @@ fn buildSampleKnown(tick: u32) Sample {
     return sample;
 }
 
-fn buildResponseKnown(tick: u32) metrics.Response {
+fn buildResponseKnown(tick: u64) metrics.Response {
     // The jump after tick 0 shows if the block time starts at the baseline.
     const commit_count: u64 = if (tick == 0) 0 else 100 + tick;
     return metrics.buildResponse(&.{
@@ -223,14 +206,18 @@ fn buildResponseKnown(tick: u32) metrics.Response {
     });
 }
 
-test "Report.fromHistory" {
-    // One tick more than the window holds, so a baseline differs from the window's start.
+/// This builds one tick more than a full window, so the baseline and the window start differ.
+fn buildHistoryKnown() History {
     var history: History = .empty;
-    var tick: u32 = 0;
-    while (tick < 14) : (tick += 1) {
+    for (0..constants.sample_count_max + 1) |tick| {
         const response = buildResponseKnown(tick);
         history.push(&buildSampleKnown(tick), .{ .response = &response });
     }
+    return history;
+}
+
+test "Report.fromHistory" {
+    const history = buildHistoryKnown();
     const report: Report = .fromHistory(&history);
 
     try std.testing.expectEqualDeep(Cpu{
@@ -289,6 +276,11 @@ test "Report.fromHistory" {
         .memory_size_used = 15_564 * stdx.KiB - 3 * stdx.MiB,
         .thread_count = 431,
     }, report.others);
+}
+
+test "Report.fromHistory when the node answers" {
+    const history = buildHistoryKnown();
+    const report: Report = .fromHistory(&history);
 
     const node_report = report.node.?;
     try std.testing.expectEqual(.mainnet, node_report.chain);
@@ -302,7 +294,7 @@ test "Report.fromHistory" {
 
 test "Report.fromHistory when nothing is known" {
     var history: History = .empty;
-    history.push(&buildSampleUnknown(0), .{ .response = null });
+    history.push(&buildSample(0), .{ .response = null });
     const report: Report = .fromHistory(&history);
 
     try std.testing.expectEqual(Cpu{

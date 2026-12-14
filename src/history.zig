@@ -293,7 +293,8 @@ fn isRestart(options: struct {
 
 const placeholders_none: [cpu.cpu_count_max]?cpu.FrequencyPlaceholders = @splat(null);
 
-fn buildSample(time_ms: u64) Sample {
+/// This builds a test sample at `time_ms` with no source.
+pub fn buildSample(time_ms: u64) Sample {
     return .{
         .time_ms = time_ms,
         .cpu_model = null,
