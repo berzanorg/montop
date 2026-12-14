@@ -17,15 +17,14 @@ const Service = service.Service;
 const Triedb = @import("triedb.zig").Triedb;
 const Unit = service.Unit;
 
-/// The longest line in bytes, with every value of the report at its type's largest.
-/// The test "write when every value is longest" checks it.
+/// This is the longest line in bytes, which the test "write when every value is longest" checks.
 pub const json_size_max = 5166;
 
 /// This writes the report into `json_buffer` as one line, ending in a newline.
 /// An unknown value is written as `null`, not left out.
 pub fn write(json_buffer: *[json_size_max]u8, report: *const Report) []const u8 {
     var writer: std.Io.Writer = .fixed(json_buffer);
-    // The test "write when every value is longest" shows that every line fits.
+    // Every line fits, as `json_size_max` is the longest.
     writeReport(&writer, report) catch unreachable;
     const line = writer.buffered();
     assert(std.mem.endsWith(u8, line, "\n"));
@@ -33,7 +32,7 @@ pub fn write(json_buffer: *[json_size_max]u8, report: *const Report) []const u8 
 }
 
 fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.Error!void {
-    // If `Report` gets a new field, this fails, so the field is not forgotten below.
+    // A new `Report` field fails this, so the field is not forgotten below.
     comptime assert(std.meta.fieldNames(Report).len == 9);
     try writer.writeAll("{\"montop_version\":");
     try writeValue(writer, report.montop_version, 0);
@@ -87,7 +86,6 @@ fn writeObject(writer: *std.Io.Writer, object: anytype) std.Io.Writer.Error!void
     const names = comptime std.meta.fieldNames(Object);
     comptime assert(names.len > 0);
     inline for (names, 0..) |name, index| {
-        // Each `_increase` field must come right after its count field.
         if (comptime std.mem.cutSuffix(u8, name, "_increase")) |count_name| {
             comptime assert(std.mem.eql(u8, names[index - 1], count_name));
         }
@@ -131,7 +129,8 @@ fn writeValue(
     }
 }
 
-/// This writes the CPU model, which holds only printable characters (see `cpu.parseModel`).
+/// This writes the CPU model, which `cpu.parseModel` keeps printable.
+/// A printable byte is written as 2 bytes at most, which `json_size_max` counts on.
 fn writeModel(writer: *std.Io.Writer, model: []const u8) std.Io.Writer.Error!void {
     assert(model.len <= cpu.brand_size_max);
     for (model) |character| assert(std.ascii.isPrint(character));
@@ -162,7 +161,7 @@ const version_longest: metrics.Version = .{
     .patch = std.math.maxInt(u16),
 };
 
-/// Each `"` is written as `\"`, so a model made only of quotes is the longest.
+/// This is the longest model in JSON, as each `"` is written as `\"`.
 const model_longest: [cpu.brand_size_max]u8 = @splat('"');
 
 fn findLongestTag(comptime Enum: type) Enum {
