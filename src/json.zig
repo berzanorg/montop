@@ -138,26 +138,6 @@ fn writeModel(writer: *std.Io.Writer, model: []const u8) std.Io.Writer.Error!voi
     try std.json.Stringify.encodeJsonString(model, .{}, writer);
 }
 
-test "writeModel" {
-    const cases = [_]struct { model: []const u8, json: []const u8 }{
-        .{ .model = "Ryzen 9 9955HX", .json = "\"Ryzen 9 9955HX\"" },
-        .{ .model = "a\"b\\c", .json = "\"a\\\"b\\\\c\"" },
-        .{ .model = "\"x\\", .json = "\"\\\"x\\\\\"" },
-    };
-    for (cases) |case| {
-        var json_buffer: [2 * cpu.brand_size_max + 2]u8 = undefined;
-        var writer: std.Io.Writer = .fixed(&json_buffer);
-        try writeModel(&writer, case.model);
-        try std.testing.expectEqualStrings(case.json, writer.buffered());
-    }
-}
-
-fn buildUnknown(comptime Object: type) Object {
-    var object: Object = undefined;
-    inline for (comptime std.meta.fieldNames(Object)) |name| @field(object, name) = null;
-    return object;
-}
-
 /// This makes an object with every field at its longest value in JSON.
 fn buildLongest(comptime Object: type) Object {
     var object: Object = undefined;
@@ -375,20 +355,23 @@ test "write" {
     try expectJsonLine(line);
 }
 
+test "write when the model has a quote and a backslash" {
+    var report = report_example;
+    report.cpu.model = "\"Ryzen\" 9\\";
+
+    var json_buffer: [json_size_max]u8 = undefined;
+    const line = write(&json_buffer, &report);
+    const model_json =
+        \\"model":"\"Ryzen\" 9\\",
+    ;
+    try std.testing.expect(std.mem.find(u8, line, model_json) != null);
+    try expectJsonLine(line);
+}
+
 test "write when nothing is known" {
-    const report: Report = .{
-        .montop_version = .{ .major = 0, .minor = 1, .patch = 2 },
-        .cpu = buildUnknown(Cpu),
-        .memory = null,
-        .network = buildUnknown(Network),
-        .triedb = buildUnknown(Triedb),
-        .services = undefined,
-        .service_count_running = 0,
-        .others = buildUnknown(Others),
-        .node = null,
-    };
+    const report = std.mem.zeroes(Report);
     const line_expected =
-        \\{"montop_version":"0.1.2",
+        \\{"montop_version":"0.0.0",
     ++
         \\"cpu":{"model":null,"count":null,"busy_count":null,"frequency_ghz":null,
     ++
@@ -422,31 +405,17 @@ test "write when nothing is known" {
 }
 
 test "write when the node values are unknown" {
-    var node_report: Node = undefined;
-    inline for (comptime std.meta.fieldNames(Node)) |name| {
-        if (@typeInfo(@FieldType(Node, name)) == .optional) @field(node_report, name) = null;
-    }
-    // Every node value can be `null` except `uptime_us`.
-    node_report.uptime_us = 7;
-    const report: Report = .{
-        .montop_version = .{ .major = 0, .minor = 1, .patch = 2 },
-        .cpu = buildUnknown(Cpu),
-        .memory = null,
-        .network = buildUnknown(Network),
-        .triedb = buildUnknown(Triedb),
-        .services = undefined,
-        .service_count_running = 0,
-        .others = buildUnknown(Others),
-        .node = node_report,
-    };
+    var report = report_example;
+    report.node = std.mem.zeroes(Node);
 
     var json_buffer: [json_size_max]u8 = undefined;
     const line = write(&json_buffer, &report);
-    const node_start = "\"node\":{\"role\":null,\"status\":null,\"chain\":null," ++
-        "\"version\":null,\"uptime_us\":7,\"block_number\":null,";
-    try std.testing.expect(std.mem.find(u8, line, node_start) != null);
-    const node_end = "\"udp_drop_count_egress_increase\":null}}\n";
-    try std.testing.expectStringEndsWith(line, node_end);
+    const node_json = line[std.mem.find(u8, line, "\"node\":{").?..];
+    // Every node value is `null` except `uptime_us`.
+    const null_count = std.mem.count(u8, node_json, ":null");
+    try std.testing.expectEqual(std.meta.fieldNames(Node).len - 1, null_count);
+    try std.testing.expect(std.mem.find(u8, node_json, "\"uptime_us\":0,") != null);
+    try std.testing.expectStringEndsWith(line, ":null}}\n");
     try expectJsonLine(line);
 }
 
