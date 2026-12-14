@@ -10,13 +10,13 @@ Run unit tests, simulations (800 simulated seconds), and tidy:
 zig build test
 ```
 
-Tests that use io_uring need Linux binaries, which `zig build install-tests` builds.
+Integration and io_uring tests need Linux binaries, which `zig build install-tests` builds.
 
 On a Mac, run them in a Linux container with Apple's `container`:
 
 ```console
 zig build install-tests -Dtarget=aarch64
-container run --rm -v ./zig-out/bin:/work busybox /work/unit_tests
+container run --rm -v ./zig-out/bin:/work busybox sh -c '/work/unit_tests && /work/integration_tests'
 ```
 
 On a Linux host, like a Monad node, copy and run them with `scp` and `ssh`:
@@ -24,7 +24,7 @@ On a Linux host, like a Monad node, copy and run them with `scp` and `ssh`:
 ```console
 zig build install-tests
 scp -r zig-out/bin HOST:/tmp/montop
-ssh HOST /tmp/montop/unit_tests
+ssh HOST 'cd /tmp/montop && ./unit_tests && ./integration_tests'
 ssh HOST 'rm -r /tmp/montop'
 ```
 
@@ -52,6 +52,7 @@ A failed run prints the command that replays it.
 - If a small function has one short test, put the test right under the function.
 - Name a test `test "<action>"` or `test "<action> when <case>"`.
 - The action is the function or `Type.method` that the test calls.
+- In an integration test, the action is the command line, like `montop --json`.
 - The case is a short lowercase clause in the present tense that says what happens, like
   `the text is cut`.
 - Give each action one general test without a case.

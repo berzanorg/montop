@@ -73,9 +73,18 @@ fn addTestStep(b: *std.Build) void {
 }
 
 fn addInstallTestsStep(b: *std.Build, target: std.Build.ResolvedTarget) void {
+    const integration_tests = b.addTest(.{
+        .name = "integration_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/integration_tests.zig"),
+            .target = target,
+        }),
+    });
+
     const step = b.step("install-tests", "Install all the tests and montop");
     step.dependOn(b.getInstallStep());
     step.dependOn(&b.addInstallArtifact(addUnitTests(b, target), .{}).step);
+    step.dependOn(&b.addInstallArtifact(integration_tests, .{}).step);
 }
 
 fn addSimulatorStep(b: *std.Build) void {
