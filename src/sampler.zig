@@ -669,8 +669,7 @@ pub fn SamplerType(comptime IO: type) type {
             assert(sampler.interface_name == null);
             var route_buffer: [network.route_size_max]u8 = undefined;
             const route_text = readFile(io, "/proc/net/route", &route_buffer) orelse return;
-            // A full buffer may hold a cut file, which may hide a lower-metric default route.
-            if (route_text.len == route_buffer.len) return;
+            // Default routes come first (`net/ipv4/fib_trie.c`), so a cut read still has them.
             const route_interface_name = network.parseRoute(route_text) orelse return;
             assert(route_interface_name.len <= network.interface_name_size_max);
             const interface_name = sampler.interface_name_buffer[0..route_interface_name.len];

@@ -6,7 +6,7 @@ const assert = std.debug.assert;
 const constants = @import("constants.zig");
 const stdx = @import("stdx.zig");
 
-/// This fits the header and 31 routes of `/proc/net/route`.
+/// This is the 4 KiB page that one read of `/proc/net/route` fills at most (`fs/seq_file.c`).
 pub const route_size_max = 32 * route_line_size;
 
 /// This is `IFNAMSIZ` without its final zero (`include/uapi/linux/if.h`).

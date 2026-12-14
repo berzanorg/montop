@@ -266,20 +266,16 @@ const route_text = network.buildRouteText(&.{buildRouteLineDefault("enp4s0")});
 /// This is `/proc/net/route` with only a local route, so no default route.
 const route_text_no_default = network.buildRouteText(&.{route_line_local});
 
-/// This is a route file longer than the sampler reads.
-/// Its first page holds whole lines with a default route through `enp4s0`.
-/// A lower-metric default route through `eth1` comes after it, so the first page alone is wrong.
-const route_text_long = text: {
-    var lines: [32][]const u8 = @splat(route_line_local);
+/// This is one read of a long `/proc/net/route`, which ends before the record that fills the page.
+const route_text_cut = text: {
+    var lines: [30][]const u8 = @splat(route_line_local);
     lines[0] = buildRouteLineDefault("enp4s0");
-    lines[31] = "eth1\t00000000\t0101A8C0\t0003\t0\t0\t50\t00000000\t0\t0\t0";
     break :text network.buildRouteText(&lines);
 };
 
 comptime {
-    // The header and 31 lines fill the first page exactly, and the `eth1` line comes after it.
-    assert(route_text_long[network.route_size_max - 1] == '\n');
-    assert(std.mem.startsWith(u8, route_text_long[network.route_size_max..], "eth1\t"));
+    // One more 128-byte line would fill the page, so Linux drops it (`fs/seq_file.c`).
+    assert(route_text_cut.len + 128 == network.route_size_max);
 }
 
 const net_dev_header = "Inter-|   Receive  |  Transmit\n face |bytes    packets errs\n";
@@ -1089,11 +1085,9 @@ test "Sampler.init when the Triedb disk is missing" {
 }
 
 test "Sampler.init when the default route or the net dev file is missing" {
-    // The cases have no route file, a route file that fills the buffer, no default route,
-    // and no `/proc/net/dev`.
+    // The cases have no route file, no default route, and no `/proc/net/dev`.
     const cases = [_]struct { route_contents: ?[]const u8, net_dev_contents: ?[]const u8 }{
         .{ .route_contents = null, .net_dev_contents = net_dev_text },
-        .{ .route_contents = route_text_long, .net_dev_contents = net_dev_text },
         .{ .route_contents = route_text_no_default, .net_dev_contents = net_dev_text },
         .{ .route_contents = route_text, .net_dev_contents = null },
     };
@@ -1114,6 +1108,20 @@ test "Sampler.init when the default route or the net dev file is missing" {
         files[1].contents = route_text;
         try testing.expectEqual(null, tick(&io, &sampler).link_stats);
     }
+}
+
+test "Sampler.init when the route file is cut" {
+    var files = [_]FakeFile{
+        .{ .path = "/proc/net/dev", .contents = net_dev_text },
+        .{ .path = "/proc/net/route", .contents = route_text_cut },
+    };
+    var io = IO.init(&files, .{ .seed = 1 });
+    defer io.deinit();
+    var sampler: Sampler = undefined;
+    sampler.init(&io);
+    defer sampler.deinit(&io);
+
+    try testing.expect(tick(&io, &sampler).link_stats != null);
 }
 
 test "Sampler.init when the frequency file is missing" {
