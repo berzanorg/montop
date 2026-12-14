@@ -1,11 +1,6 @@
 //! This reads the machine's files every tick and makes a `Sample` from them.
-//! At startup it also reads the CPU model.
-//! At startup it also finds the CPU temperature file.
-//! At startup it also reads each online CPU's frequency placeholders and opens its frequency file.
-//! At startup it also finds the Triedb disk.
-//! At startup it also finds the interface of the default route.
-//! It also reads the cgroup files of the Monad services.
-//! It learns of started services by inotify.
+//! At startup it reads what it keeps for the run, like the CPU model and the route's interface.
+//! It learns of started Monad services by inotify.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -22,13 +17,10 @@ const Unit = service.Unit;
 const UnitReading = @import("history.zig").UnitReading;
 const UserData = @import("io.zig").UserData;
 
-/// This is the longest `cpu` or `cpuN` line of `/proc/stat` (`fs/proc/stat.c`).
-/// It starts with `cpu127`.
-/// Each of its 10 numbers has up to 20 digits.
+/// This is the longest CPU line of `/proc/stat`, with 10 numbers of 20 digits (`fs/proc/stat.c`).
 pub const proc_stat_line_size_max = "cpu127".len + 10 * (" ".len + 20) + "\n".len;
 
-/// This is the most bytes of `/proc/stat` that one read copies.
-/// It holds the `cpu` line, 128 `cpuN` lines and the start of the `intr` line.
+/// This is the most bytes of `/proc/stat` that one read copies, enough to reach the `intr` line.
 pub const proc_stat_size_max = 32 * stdx.KiB;
 
 comptime {
@@ -40,10 +32,9 @@ comptime {
 const loadavg_size_max = 128;
 
 comptime {
-    // The kernel writes 3 loads as `%lu.%02lu`, then `%u/%d %d` (`fs/proc/loadavg.c`).
-    // Linux stores each load in a 64-bit `unsigned long` on x86_64.
-    // The `LOAD_INT` macro shifts it right by 11 bits.
-    // The `LOAD_FRAC` macro gives a value from 0 to 99 (`include/linux/sched/loadavg.h`).
+    // Linux writes 3 loads as `%lu.%02lu`, then `%u/%d %d` (`fs/proc/loadavg.c`).
+    // A load's whole part is 64 bits shifted right by 11 (`include/linux/sched/loadavg.h`).
+    // Its fraction is at most 99 (`LOAD_FRAC` in the same file).
     const load = std.fmt.comptimePrint("{d}.99", .{std.math.maxInt(u64) >> 11});
     const unsigned = std.fmt.comptimePrint("{d}", .{std.math.maxInt(u32)});
     const signed = std.fmt.comptimePrint("{d}", .{std.math.minInt(i32)});
@@ -56,12 +47,10 @@ comptime {
 const meminfo_size_max = 4 * stdx.KiB;
 
 comptime {
-    // On x86_64, Linux 6.17 writes at most 49 lines in `fs/proc/meminfo.c`.
-    // It writes at most 1 in `mm/memtest.c` and 6 in `mm/hugetlb.c`.
-    // It writes at most 3 in `arch/x86/mm/pat/set_memory.c`.
+    // On x86_64, Linux 6.17 writes the lines in `fs/proc/meminfo.c`, `mm/memtest.c`,
+    // `mm/hugetlb.c` and `arch/x86/mm/pat/set_memory.c`.
     const line_count_max = 49 + 1 + 6 + 3;
     // No text before a number is longer than `HardwareCorrupted: `.
-    // Each number is a 64-bit `unsigned long` on x86_64.
     const digit_count_max = std.fmt.count("{d}", .{std.math.maxInt(u64)});
     const size_max = line_count_max * ("HardwareCorrupted: ".len + digit_count_max + " kB\n".len);
     assert(meminfo_size_max == std.math.ceilPowerOfTwoAssert(usize, size_max));
@@ -85,11 +74,8 @@ comptime {
 const disk_stat_size_max = 512;
 
 comptime {
-    // Linux writes 17 numbers with a space between each, then a newline (`block/genhd.c`).
-    // Ten are an `unsigned long` or `unsigned long long`, 64 bits on x86_64.
-    // Seven are an `unsigned int`, 32 bits.
-    // Linux pads each number to 8 columns.
-    // The widest numbers are longer, so the padding adds no byte.
+    // Linux writes 10 numbers of 64 bits and 7 of 32 bits (`block/genhd.c`).
+    // The widest numbers are longer than their padding to 8 columns.
     const wide_digit_count_max = std.fmt.count("{d}", .{std.math.maxInt(u64)});
     const narrow_digit_count_max = std.fmt.count("{d}", .{std.math.maxInt(u32)});
     const line_size_max = 10 * wide_digit_count_max + 7 * narrow_digit_count_max +
@@ -97,41 +83,29 @@ comptime {
     assert(disk_stat_size_max == std.math.ceilPowerOfTwoAssert(usize, line_size_max));
 }
 
-/// This is the most bytes of `/proc/net/dev` that one read copies.
-/// It is one page, 4 KiB on x86_64.
-/// A read gives whole lines up to one page (`seq_read_iter` in `fs/seq_file.c`).
-/// So a line past the first page is never seen, and its counters read as `null`.
+/// This is one page, as a read of `/proc/net/dev` gives whole lines up to a page (`fs/seq_file.c`).
+/// An interface past the first page reads as `null`.
 const net_dev_size_max = 4 * stdx.KiB;
 
-/// This is the `stat` file of a block device, by its major and minor numbers.
-/// Linux links the device under `/sys/dev/block` (`device_add` in `drivers/base/core.c`).
+/// This is a block device's `stat`, linked by its numbers (`device_add` in `drivers/base/core.c`).
 const disk_stat_path_format = "/sys/dev/block/{d}:{d}/stat";
 
-/// This is the lowest CPU family whose temperature the sampler reads.
-/// Family 19h holds the Zen 3 CPUs (`drivers/hwmon/k10temp.c`).
-/// Some older CPUs show Tctl with an offset (`tctl_offset_table` in the same file).
-/// The k10temp driver also serves older AMD and Hygon CPUs (`k10temp_id_table`).
-/// So the sampler shows `null` for every older family.
+/// This is Zen 3's family, the lowest whose temperature the sampler reads.
+/// Some older CPUs show Tctl with an offset (`tctl_offset_table` in `drivers/hwmon/k10temp.c`).
 const cpu_family_min = 0x19;
 
-/// This is the path of the Tctl of AMD node 0, PCI device `0000:00:18.3`.
-/// It has the hwmon number to fill in.
-/// AMD puts node N at PCI slot 0x18 + N on bus 0 (`arch/x86/kernel/amd_node.c`).
+/// This is the Tctl of AMD node 0, whose PCI slot is 0x18 (`arch/x86/kernel/amd_node.c`).
+/// Linux binds one k10temp device to each node (`k10temp_probe` in `drivers/hwmon/k10temp.c`).
 /// The path exists only while k10temp is bound to the device (`drivers/base/dd.c`).
-/// Linux puts a hwmon device in a `hwmon` folder under its PCI device (`drivers/base/core.c`).
 const cpu_temperature_path_format =
     "/sys/bus/pci/drivers/k10temp/0000:00:18.3/hwmon/hwmon{d}/temp1_input";
 
-/// This is the folder of the k10temp device of AMD node 1, PCI device `0000:00:19.3`.
-/// With it, the Tctl of AMD node 0 covers only part of the machine.
-/// So the sampler shows `null`.
+/// This is AMD node 1's k10temp device, whose presence makes the temperature `null`.
+/// Node 0's Tctl then covers only part of the machine.
 const k10temp_node_1_path = "/sys/bus/pci/drivers/k10temp/0000:00:19.3";
 
-/// This is the number of hwmon devices the sampler tries, from `hwmon0` to `hwmon127`.
-/// A device at `hwmon128` or above is not seen.
-/// Linux gives each device the lowest free number (`drivers/hwmon/hwmon.c`).
-/// So it gives `hwmon128` only while 128 devices hold the lower numbers.
-/// The search costs at most 128 `open` calls at startup.
+/// This is the number of hwmon devices tried at startup, one `open` each.
+/// Linux gives the lowest free number, so `hwmon128` needs 128 others (`drivers/hwmon/hwmon.c`).
 pub const hwmon_count_max = 128;
 
 /// This is the most bytes of a path that the sampler makes, with its final zero.
@@ -165,10 +139,8 @@ comptime {
     assert(brand_leaves.len * 16 == cpu.brand_size_max);
 }
 
-/// This is the folder of every Monad unit's cgroup.
-/// Systemd makes a service's cgroup in `system.slice`, unless the unit sets `Slice=`
-/// (`man 5 systemd.resource-control`).
-/// No Monad unit sets it (`debian/usr/lib/systemd/system/` in monad-bft).
+/// This is the default folder of a service's cgroup (`man 5 systemd.resource-control`).
+/// No Monad unit sets another with `Slice=` (`debian/usr/lib/systemd/system/` in monad-bft).
 pub const cgroup_system_slice_path = "/sys/fs/cgroup/system.slice";
 
 /// This names each cgroup file read for each unit, in slot order.
@@ -205,9 +177,7 @@ const cgroup_paths: std.EnumArray(Unit, [CgroupFileKind.count][:0]const u8) = pa
 };
 
 /// This is the number of deadlines that try to open a unit's files after an event or a scan.
-/// A controller turned on after the folder is made adds its files later
-/// (`cgroup_apply_control_enable` in `kernel/cgroup/cgroup.c`).
-/// Four deadlines give such a controller 1 s.
+/// A controller turned on after the folder is made adds its files later (`kernel/cgroup/cgroup.c`).
 pub const cgroup_open_try_count_max = 4;
 
 comptime {
@@ -218,25 +188,18 @@ comptime {
 const cgroup_cpu_stat_size_max = 512;
 
 comptime {
-    // Linux 6.8 to 6.17 writes at most 10 lines, with `core_sched.force_idle_usec` the longest key.
-    // The 4 lines `usage_usec`, `user_usec`, `system_usec` and `nice_usec` are in
-    // `cgroup_base_stat_cputime_show` in `kernel/cgroup/rstat.c`.
-    // The 1 line `core_sched.force_idle_usec` is in the same file, with `CONFIG_SCHED_CORE`.
-    // The 5 lines of the cpu controller are in `cpu_extra_stat_show` in `kernel/sched/core.c`.
-    const line_count_max = 4 + 1 + 5;
+    // Linux 6.8 to 6.17 writes at most 5 lines in `kernel/cgroup/rstat.c`.
+    // It writes at most 5 more in `kernel/sched/core.c`.
+    const line_count_max = 5 + 5;
     const digit_count_max = std.fmt.count("{d}", .{std.math.maxInt(u64)});
     const size_max = line_count_max * ("core_sched.force_idle_usec ".len + digit_count_max + 1);
     assert(cgroup_cpu_stat_size_max == std.math.ceilPowerOfTwoAssert(usize, size_max));
 }
 
-/// This is the most bytes of a unit's `memory.stat` that one read copies.
-/// Linux writes it into one 4 KiB buffer (`memory_stat_show` in `mm/memcontrol.c`).
-/// That is `PAGE_SIZE` in 6.8 and `SEQ_BUF_SIZE` in 6.17.
+/// This is the size of the one buffer Linux writes a unit's `memory.stat` into (`mm/memcontrol.c`).
 pub const cgroup_memory_stat_size_max = 4 * stdx.KiB;
 
-/// This names each kind of file that has slots in `Sampler.files`.
-/// A kind has one file or more.
-/// The slots follow this order.
+/// This names each kind of file in `Sampler.files`, whose slots follow this order.
 const FileKind = enum {
     proc_stat,
     loadavg,
@@ -284,9 +247,8 @@ comptime {
     var file_count: u32 = 0;
     for (std.enums.values(FileKind)) |kind| file_count += kind.count();
     assert(file_count == file_count_max);
-    // A slot is a `u16` in `UserData`.
-    assert(file_count_max <= std.math.maxInt(u16));
-    // `completeFile` takes each slot from `calculateSlotFirst` on as a cgroup file.
+    assert(file_count_max <= std.math.maxInt(@FieldType(UserData, "slot")));
+    // The cgroup files come last, as `completeFile` expects.
     assert(FileKind.cgroup.calculateSlotFirst() + FileKind.cgroup.count() == file_count_max);
 }
 
@@ -311,9 +273,7 @@ pub fn SamplerType(comptime IO: type) type {
 
         /// This is one file, kept open and read from offset 0 every tick.
         pub const File = struct {
-            /// This holds the file number while the file is open.
-            /// An idle file holds the size of its last read until `sample` takes it.
-            /// The size is `null` when the read gave no value.
+            /// This keeps an idle file's last read size until `sample` takes it, `null` for none.
             state: union(enum) {
                 closed,
                 idle: struct { fd: i32, size: ?u32 },
@@ -325,7 +285,6 @@ pub fn SamplerType(comptime IO: type) type {
                 assert(@sizeOf(File) == 32);
             }
 
-            /// This leaves the file closed when the open fails.
             fn open(file: *File, io: *IO, path: [:0]const u8) void {
                 assert(file.state == .closed);
                 const fd = io.open(path) orelse return;
@@ -353,9 +312,7 @@ pub fn SamplerType(comptime IO: type) type {
                 }
             }
 
-            /// This takes the result of the file's read.
-            /// An error gives no value.
-            /// A read queued in an earlier tick gives no value.
+            /// This takes the result of the file's read, which gives no value if failed or late.
             fn complete(file: *File, options: struct { result: i32, is_current: bool }) void {
                 assert(file.state == .reading);
                 const fd = file.state.reading;
@@ -366,7 +323,7 @@ pub fn SamplerType(comptime IO: type) type {
             }
 
             /// This returns the bytes of the last read once.
-            /// A full buffer may hold a cut file, and the parser judges it.
+            /// The parser judges a full buffer, which may hold a cut file.
             fn takeText(file: *File) ?[]const u8 {
                 switch (file.state) {
                     .closed, .reading => return null,
@@ -406,25 +363,21 @@ pub fn SamplerType(comptime IO: type) type {
         cgroup_inotify_buffer: [service.event_buffer_size]u8,
         /// This counts the deadlines left to open each unit's files.
         cgroup_open_try_counts_remaining: std.EnumArray(Unit, u32),
-        /// This is the interface of the default route at startup, in `interface_name_buffer`.
-        /// It is `null` when startup found none.
+        /// This is the default route's interface at startup, in `interface_name_buffer`.
         interface_name: ?[]const u8,
         interface_name_buffer: [network.interface_name_size_max]u8,
         /// This points into `cpu_model_buffer`.
         cpu_model: ?[]const u8,
         cpu_model_buffer: [cpu.brand_size_max]u8,
         frequency_placeholders: [cpu.cpu_count_max]?cpu.FrequencyPlaceholders,
-        /// This counts the samples taken.
-        /// It is the `generation` of this tick's reads, and it wraps.
+        /// This is the `generation` of this tick's reads.
         tick: u32,
 
         comptime {
             assert(@sizeOf(Sampler) == 120224);
         }
 
-        /// This fills the sampler in place, as each file's buffer points into it.
-        /// The CPU model and the interface name point into it too.
-        /// Each sample also points at the sampler's frequency placeholders.
+        /// This fills the sampler in place, as file buffers, names and samples point into it.
         pub fn init(sampler: *Sampler, io: *IO) void {
             sampler.* = .{
                 .files = undefined,
@@ -484,8 +437,7 @@ pub fn SamplerType(comptime IO: type) type {
             sampler.openFiles(io);
         }
 
-        /// This opens each file that the sampler reads every tick.
-        /// A file that cannot open stays closed for the run.
+        /// This opens each file outside the cgroups, leaving one that fails closed for the run.
         fn openFiles(sampler: *Sampler, io: *IO) void {
             sampler.getFile(.proc_stat).open(io, "/proc/stat");
             sampler.getFile(.loadavg).open(io, "/proc/loadavg");
@@ -529,10 +481,8 @@ pub fn SamplerType(comptime IO: type) type {
             return slot_first + offset;
         }
 
-        /// This reads the CPU model from the CPUID brand.
-        /// Linux reads the brand the same way (`get_model_name` in `arch/x86/kernel/cpu/common.c`).
-        /// It is `null` without the brand leaves, like on a CPU that is not x86_64.
-        /// It is also `null` when the brand is not from AMD or has no model.
+        /// This reads the CPU model from the brand as Linux does (`arch/x86/kernel/cpu/common.c`).
+        /// It is `null` without an AMD model, as on a CPU that is not x86_64.
         fn readCpuModel(io: *IO, cpu_model_buffer: *[cpu.brand_size_max]u8) ?[]const u8 {
             // Leaf 0x80000000 gives the highest extended leaf in `eax`.
             if (io.readCpuid(0x80000000).eax < brand_leaves[brand_leaves.len - 1]) return null;
@@ -549,8 +499,7 @@ pub fn SamplerType(comptime IO: type) type {
             return cpu.parseModel(&brand, cpu_model_buffer);
         }
 
-        /// This reads the CPU family from `eax` of CPUID leaf 1 (`arch/x86/kernel/cpu/common.c`).
-        /// Linux computes it the same way (`x86_family` in `arch/x86/lib/cpu.c`).
+        /// This reads the CPU family from CPUID leaf 1 as Linux does (`arch/x86/lib/cpu.c`).
         /// It is 0 on a CPU that is not x86_64.
         fn readCpuFamily(io: *IO) u32 {
             const signature = io.readCpuid(1).eax;
@@ -600,18 +549,16 @@ pub fn SamplerType(comptime IO: type) type {
         }
 
         /// This reads each online CPU's placeholders and opens its `scaling_cur_freq`.
-        /// Every CPU stays `null` for the run unless the driver is `amd-pstate-epp`.
-        /// A CPU that is offline at startup stays `null` for the run.
+        /// A CPU stays `null` for the run if offline at startup or without `amd-pstate-epp`.
         fn openCpuFrequencies(sampler: *Sampler, io: *IO) void {
             var path_buffer: [sysfs_path_size_max]u8 = undefined;
             // A longer name has another byte where this one has its newline.
             var driver_buffer: [cpu_frequency_driver.len]u8 = undefined;
-            // CPU 0 stays online on the supported hosts (`arch_cpu_is_hotpluggable`).
-            // So the sampler reads the driver name there.
+            // The driver is read from CPU 0, as it stays online (`arch/x86/kernel/setup.c`).
             const driver_path = formatCpufreqPath(&path_buffer, 0, "scaling_driver");
             const driver = readFile(io, driver_path, &driver_buffer) orelse return;
             if (!std.mem.eql(u8, driver, cpu_frequency_driver)) return;
-            // No queued read uses the buffer of `/proc/stat` during startup.
+            // Startup borrows the buffer of `/proc/stat`, as no read is queued yet.
             assert(sampler.getFile(.proc_stat).state != .reading);
             const proc_stat_text =
                 readFile(io, "/proc/stat", &sampler.proc_stat_buffer) orelse return;
@@ -672,10 +619,8 @@ pub fn SamplerType(comptime IO: type) type {
 
         /// This closes every open file, except an inotify instance whose read runs.
         /// Linux cancels that read when it tears down the ring (`io_uring/io_uring.c`).
-        /// The caller must take every other completion first.
-        /// A pending read can still write its buffer.
-        /// This is only for the tests.
-        /// The program exits without it.
+        /// The caller takes every other completion first, as a pending read writes its buffer.
+        /// Only the tests and the simulator call it, as the program exits without it.
         pub fn deinit(sampler: *Sampler, io: *IO) void {
             for (&sampler.files) |*file| {
                 assert(file.state != .reading);
@@ -685,10 +630,8 @@ pub fn SamplerType(comptime IO: type) type {
         }
 
         /// This queues this tick's reads.
-        /// A closed instance gets a new watch, then a scan.
-        /// The watch comes first to see a unit that starts during the scan.
-        /// The scan gives each unit all its open tries.
-        /// The inotify read goes in the same submit as the file reads.
+        /// A closed instance gets a new watch first, so it sees a unit that starts during the scan.
+        /// The scan gives each unit all its tries, as its open files may be from before a restart.
         pub fn queue(sampler: *Sampler, io: *IO) void {
             if (sampler.cgroup_inotify.state == .closed) {
                 if (io.openInotify(cgroup_system_slice_path)) |fd| {
@@ -700,7 +643,7 @@ pub fn SamplerType(comptime IO: type) type {
             for (&sampler.files, 0..) |*file, index| {
                 file.queue(io, .{
                     .operation = .file_read,
-                    // The index is below `file_count_max`, so it fits a `u16`.
+                    // The index is below `file_count_max`, so it fits a slot.
                     .slot = @intCast(index),
                     .generation = sampler.tick,
                 });
@@ -748,8 +691,7 @@ pub fn SamplerType(comptime IO: type) type {
         }
 
         /// This takes the completion of a file read.
-        /// A failed unit read closes the unit's idle files.
-        /// It also gives the unit one open try.
+        /// A failed unit read closes the unit's idle files to reopen them with at least one try.
         /// A file still reading closes when its read completes.
         fn completeFile(sampler: *Sampler, io: *IO, completion: Completion) void {
             const slot = completion.user_data.slot;
@@ -770,10 +712,8 @@ pub fn SamplerType(comptime IO: type) type {
             try_count_remaining.* = @max(try_count_remaining.*, 1);
         }
 
-        /// This takes the completion of the inotify read.
-        /// Each created unit gets all its open tries.
-        /// An error, an event without a name, or bad bytes close the instance.
-        /// Then the next deadline watches again and scans every unit.
+        /// This takes the completion of the inotify read, giving each created unit all its tries.
+        /// An error or an event without a name closes the instance, so the next deadline rescans.
         fn completeInotify(sampler: *Sampler, io: *IO, completion: Completion) void {
             assert(completion.user_data.slot == 0);
             // An event that arrives in a later tick still counts.
@@ -790,9 +730,7 @@ pub fn SamplerType(comptime IO: type) type {
             if (events.rescan) sampler.cgroup_inotify.close(io);
         }
 
-        /// This parses this tick's reads and ends the tick.
-        /// Each read gives its bytes to one sample only.
-        /// A read that completes later gives no value.
+        /// This parses this tick's reads and ends the tick, so a later read gives no value.
         pub fn sample(sampler: *Sampler, time_ms: u64) Sample {
             const net_dev_text = sampler.getFile(.net_dev).takeText();
             var cpu_frequencies_khz: [cpu.cpu_count_max]?u32 = undefined;
