@@ -100,6 +100,7 @@
           installPhase = "touch $out";
         };
         formatting = self.formatter.${system}.check self;
+        deb = self.packages.${system}.default;
       }
     );
 
