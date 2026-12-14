@@ -35,45 +35,34 @@ pub fn write(json_buffer: *[json_size_max]u8, report: *const Report) []const u8 
 fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.Error!void {
     // If `Report` gets a new field, this fails, so the field is not forgotten below.
     comptime assert(std.meta.fieldNames(Report).len == 9);
-    try writeText(writer, "{\"montop_version\":");
+    try writer.writeAll("{\"montop_version\":");
     try writeValue(writer, report.montop_version, 0);
-    try writeText(writer, ",\"cpu\":");
-    try writeObject(writer, Cpu, &report.cpu);
-    try writeText(writer, ",\"memory\":");
-    if (report.memory) |*memory| {
-        try writeObject(writer, Memory, memory);
-    } else {
-        try writeText(writer, "null");
-    }
-    try writeText(writer, ",\"network\":");
-    try writeObject(writer, Network, &report.network);
-    try writeText(writer, ",\"triedb\":");
-    try writeObject(writer, Triedb, &report.triedb);
+    try writer.writeAll(",\"cpu\":");
+    try writeObject(writer, &report.cpu);
+    try writer.writeAll(",\"memory\":");
+    if (report.memory) |*object| try writeObject(writer, object) else try writer.writeAll("null");
+    try writer.writeAll(",\"network\":");
+    try writeObject(writer, &report.network);
+    try writer.writeAll(",\"triedb\":");
+    try writeObject(writer, &report.triedb);
     // The list's length is `service_count_running`, so that field is not written.
-    try writeText(writer, ",\"services\":[");
+    try writer.writeAll(",\"services\":[");
     const services = report.servicesRunning();
     assert(services.len <= service.service_count);
     for (services, 0..) |*row, index| {
         if (index > 0) try writer.writeByte(',');
-        try writeObject(writer, Service, row);
+        try writeObject(writer, row);
     }
-    try writeText(writer, "],\"others\":");
-    try writeObject(writer, Others, &report.others);
-    try writeText(writer, ",\"node\":");
-    if (report.node) |*node_report| {
-        try writeObject(writer, Node, node_report);
-    } else {
-        try writeText(writer, "null");
-    }
-    try writeText(writer, "}\n");
+    try writer.writeAll("],\"others\":");
+    try writeObject(writer, &report.others);
+    try writer.writeAll(",\"node\":");
+    if (report.node) |*object| try writeObject(writer, object) else try writer.writeAll("null");
+    try writer.writeAll("}\n");
 }
 
 /// This writes one object, like `cpu`, with all its fields in order.
-fn writeObject(
-    writer: *std.Io.Writer,
-    comptime Object: type,
-    object: *const Object,
-) std.Io.Writer.Error!void {
+fn writeObject(writer: *std.Io.Writer, object: anytype) std.Io.Writer.Error!void {
+    const Object = std.meta.Child(@TypeOf(object));
     // These fields are stored as whole numbers and written with decimals, like 210 as 2.10.
     const scales = comptime switch (Object) {
         Cpu => .{
@@ -102,7 +91,7 @@ fn writeObject(
         if (comptime std.mem.cutSuffix(u8, name, "_increase")) |count_name| {
             comptime assert(std.mem.eql(u8, names[index - 1], count_name));
         }
-        try writeText(writer, (if (index == 0) "{\"" else ",\"") ++ name ++ "\":");
+        try writer.writeAll((if (index == 0) "{\"" else ",\"") ++ name ++ "\":");
         const scale = if (@hasField(@TypeOf(scales), name)) @field(scales, name) else 0;
         try writeValue(writer, @field(object, name), scale);
     }
@@ -115,15 +104,13 @@ fn writeValue(
     comptime scale: u8,
 ) std.Io.Writer.Error!void {
     const value = if (@typeInfo(@TypeOf(value_or_null)) == .optional)
-        value_or_null orelse return writeText(writer, "null")
+        value_or_null orelse return writer.writeAll("null")
     else
         value_or_null;
     const Value = @TypeOf(value);
     if (scale > 0) comptime assert(@typeInfo(Value) == .int);
     switch (Value) {
-        u16, u32, u64 => if (scale == 0) {
-            try writer.print("{d}", .{value});
-        } else {
+        u16, u32, u64 => {
             var decimal_buffer: [stdx.format_decimal_size_max]u8 = undefined;
             try writer.writeAll(stdx.formatDecimal(&decimal_buffer, .{
                 .value = value,
@@ -144,25 +131,11 @@ fn writeValue(
     }
 }
 
-/// This writes fixed text faster than `writeAll`, since its length is known at compile time.
-fn writeText(writer: *std.Io.Writer, comptime text: []const u8) std.Io.Writer.Error!void {
-    (try writer.writableArray(text.len)).* = text[0..text.len].*;
-}
-
 /// This writes the CPU model, which holds only printable characters (see `cpu.parseModel`).
 fn writeModel(writer: *std.Io.Writer, model: []const u8) std.Io.Writer.Error!void {
     assert(model.len <= cpu.brand_size_max);
     for (model) |character| assert(std.ascii.isPrint(character));
-    try writer.writeByte('"');
-    var rest = model;
-    // In printable text, JSON escapes only these two (RFC 8259, section 7).
-    while (std.mem.findAny(u8, rest, "\"\\")) |index| {
-        try writer.writeAll(rest[0..index]);
-        try writer.writeAll(&.{ '\\', rest[index] });
-        rest = rest[index + 1 ..];
-    }
-    try writer.writeAll(rest);
-    try writer.writeByte('"');
+    try std.json.Stringify.encodeJsonString(model, .{}, writer);
 }
 
 test "writeModel" {
