@@ -64,22 +64,25 @@
       in {
         inherit montop;
 
-        default = let
-          control = pkgs.writeText "control" ''
-            Package: montop
-            Version: ${montop.version}
-            Architecture: amd64
-            Maintainer: Berzan
-            Description: Terminal system monitor for Monad nodes
-          '';
-        in
+        default =
           pkgs.runCommandWith {
             name = "montop_${montop.version}_amd64.deb";
             stdenv = pkgs.stdenvNoCC;
             derivationArgs.nativeBuildInputs = [pkgs.dpkg];
           } ''
             install -D -m 755 ${lib.getExe montop} deb/usr/bin/montop
-            install -D -m 644 ${control} deb/DEBIAN/control
+            install -D -m 644 ${./LICENSE} deb/usr/share/doc/montop/copyright
+            size=$(find deb -type f -exec cat {} + | wc -c)
+            mkdir deb/DEBIAN
+            cat > deb/DEBIAN/control <<EOF
+            Package: montop
+            Version: ${montop.version}
+            Architecture: amd64
+            Maintainer: Berzan
+            Installed-Size: $(((size + 1023) / 1024))
+            Homepage: https://github.com/berzanorg/montop
+            Description: Terminal system monitor for Monad nodes
+            EOF
             dpkg-deb --root-owner-group --build deb $out
           '';
       }
