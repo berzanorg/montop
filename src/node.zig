@@ -626,7 +626,7 @@ test "Node.fromMetrics when the metrics are random" {
     for (0..10_000) |_| {
         var all: [3]Metrics = undefined;
         for (&all) |*result| {
-            result.* = .{ .values = .initFill(0), .present = .empty };
+            result.* = .empty;
             for (std.enums.values(Metric)) |metric| {
                 if (random.boolean()) continue;
                 const value = if (random.boolean()) random.uintAtMost(u64, 3) else random.int(u64);

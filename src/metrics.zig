@@ -62,6 +62,9 @@ pub const Metrics = struct {
         assert(@sizeOf(Metrics) == 272);
     }
 
+    /// This has no metric.
+    pub const empty: Metrics = .{ .values = .initFill(0), .present = .empty };
+
     /// This is `null` when the metric is missing, repeated, or bad.
     pub fn get(metrics: *const Metrics, metric: Metric) ?u64 {
         return if (metrics.present.contains(metric)) metrics.values.get(metric) else null;
@@ -81,7 +84,7 @@ test "Metrics.get" {
 }
 
 test "Metrics.set" {
-    var metrics: Metrics = .{ .values = .initFill(0), .present = .empty };
+    var metrics: Metrics = .empty;
     metrics.set(.monad_total_uptime_us, 7);
     try std.testing.expectEqual(7, metrics.get(.monad_total_uptime_us));
     try std.testing.expectEqual(1, metrics.present.count());
@@ -164,7 +167,7 @@ pub fn parse(text: []const u8) ParseResult {
     const body = text[header_size..response_size];
     if (!std.mem.endsWith(u8, body, "\n")) return .{ .invalid = .line_end };
 
-    var metrics: Metrics = .{ .values = .initFill(0), .present = .empty };
+    var metrics: Metrics = .empty;
     var metrics_seen: std.enums.EnumSet(Metric) = .empty;
     var uptime_labels: []const u8 = "";
     var lines = body;
@@ -254,7 +257,7 @@ pub const MetricValue = struct { metric: Metric, value: ?u64 };
 
 /// This builds a test response from `values`, with the uptime that every response has.
 pub fn buildResponse(values: []const MetricValue) Response {
-    var metrics: Metrics = .{ .values = .initFill(0), .present = .empty };
+    var metrics: Metrics = .empty;
     metrics.values.set(.monad_total_uptime_us, 1);
     metrics.present.insert(.monad_total_uptime_us);
     for (values) |metric_value| {

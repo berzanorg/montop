@@ -13,6 +13,7 @@ const triedb = @import("triedb.zig");
 const Cpu = cpu.Cpu;
 const History = @import("history.zig").History;
 const Memory = memory.Memory;
+const Metrics = metrics.Metrics;
 const Network = network.Network;
 const Node = node.Node;
 const Others = service.Others;
@@ -46,6 +47,7 @@ pub const Report = struct {
         // Every tick pushes its sample before it builds its report.
         const sample = &history.sample_newest.?;
         const response_newest = if (history.response_newest) |*response| response else null;
+        const metrics_newest = if (response_newest) |now| &now.metrics else &Metrics.empty;
         var report: Report = .{
             .montop_version = montop_version,
             .cpu = .fromSamples(history.cpuSamples(), .{
@@ -63,14 +65,8 @@ pub const Report = struct {
             }),
             // The sizes come from the node, and the rates from the kernel.
             .triedb = .fromSamples(history.diskStatSamples(), .{
-                .disk_size_total = if (response_newest) |now|
-                    now.metrics.get(.monad_triedb_disk_capacity_bytes)
-                else
-                    null,
-                .disk_size_used = if (response_newest) |now|
-                    now.metrics.get(.monad_triedb_disk_used_bytes)
-                else
-                    null,
+                .disk_size_total = metrics_newest.get(.monad_triedb_disk_capacity_bytes),
+                .disk_size_used = metrics_newest.get(.monad_triedb_disk_used_bytes),
             }),
             .services = undefined,
             .service_count_running = 0,
