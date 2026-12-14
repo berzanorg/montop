@@ -58,7 +58,7 @@ test "Simulator.calculateExpectedProcStat" {
     var simulator: Simulator = undefined;
     simulator.init(1);
     defer simulator.deinit();
-    const text = simulator.text_buffer[0..simulator.text_size];
+    const text = simulator.text_buffer[0..simulator.text_size_uncut];
     const parsed = cpu.parseProcStat(text).?;
     // The text keeps the old count of CPU 0's `user` field.
     simulator.cpu_fields[0][0] += 1;

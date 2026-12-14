@@ -29,20 +29,15 @@ const field_count = 10;
 /// This ends the text, as the parser needs the `intr` line after the `cpuN` lines.
 const intr_line = "intr 0\n";
 
-/// This is the chance that a gone file comes back as a new file, each tick.
-const back_chance: Chance = .{ .numerator = 1, .denominator = 8 };
+const proc_stat_back_chance: Chance = .{ .numerator = 1, .denominator = 8 };
 
-/// These are the chances of each unit change, per tick.
 /// Fewer stops than starts keep most units running.
 /// Yet enough stay down for a burst to overflow the inotify queue.
 const unit_start_chance: Chance = .{ .numerator = 1, .denominator = 16 };
 const unit_stop_chance: Chance = .{ .numerator = 1, .denominator = 32 };
 const unit_restart_chance: Chance = .{ .numerator = 1, .denominator = 64 };
-/// This is the chance that every stopped unit starts in the same tick.
 const unit_burst_chance: Chance = .{ .numerator = 1, .denominator = 64 };
-/// This is the chance, at each start, that one file of the unit stays missing.
 const unit_missing_file_chance: Chance = .{ .numerator = 1, .denominator = 8 };
-/// This is the chance that the foreign folder is made again.
 const foreign_start_chance: Chance = .{ .numerator = 1, .denominator = 16 };
 
 /// This is the most ticks after a start at which a missing file appears.
@@ -51,33 +46,24 @@ const missing_tick_count_max = 2 * cgroup_open_try_count_max;
 
 /// This is the most free deadlines of an unchanged unit before the sampler must read it.
 /// A deadline is free when no read of the unit is pending and the fake kernel holds no event.
-/// A slow read keeps the unit's files busy for many ticks, and a late event comes in a later tick.
-/// At the first free deadline, the old files fail to read, or the unit opens.
-/// Once all old reads finish, the next free deadline can open the files.
+/// At the first free deadline, the old files fail to read or the unit opens.
+/// At the second, the files open, as every old file is closed.
 /// Open files give a reading even while their new reads are pending.
-/// Two free deadlines are enough.
 /// The third is a spare.
 const free_deadline_count_max = 3;
 
-/// This is the row of `system.slice` in the file table, after `/proc/stat`.
-const cgroup_system_slice_row = 1;
-
-/// This is the number of rows of a unit: its folder, then its files.
+const proc_stat_slot = 0;
+const proc_stat_row = 0;
+const cgroup_system_slice_row = proc_stat_row + 1;
+const unit_row_first = cgroup_system_slice_row + 1;
 const unit_row_count = 1 + CgroupFileKind.count;
-
-/// This is the row of the first unit's folder.
-const unit_row_first = 2;
-
 /// This is the row of a folder made in `system.slice` that is not a unit.
 const foreign_row = unit_row_first + service.service_count * unit_row_count;
-
-/// This is the number of rows of the file table.
 const row_count = foreign_row + 1;
 
-/// This is the path of each row of the file table.
 const row_paths: [row_count][:0]const u8 = paths: {
     var paths: [row_count][:0]const u8 = undefined;
-    paths[0] = "/proc/stat";
+    paths[proc_stat_row] = "/proc/stat";
     paths[cgroup_system_slice_row] = cgroup_system_slice_path;
     for (std.enums.values(Unit)) |unit| {
         const folder = std.fmt.comptimePrint(
@@ -94,12 +80,10 @@ const row_paths: [row_count][:0]const u8 = paths: {
     break :paths paths;
 };
 
-/// This returns the first row of the unit, its folder.
 fn calculateRowFirstForUnit(unit: Unit) usize {
     return unit_row_first + @as(usize, @backingInt(unit)) * unit_row_count;
 }
 
-/// This is the most bytes of a unit's file that the machine writes.
 const unit_text_size_max = 256;
 
 comptime {
@@ -110,7 +94,7 @@ comptime {
         size += key.len + " ".len + 20 + "\n".len;
     }
     assert(size <= unit_text_size_max);
-    // `expectUnits` and `writeUnit` take the files in this order.
+    // The files are in the order that `expectUnits` and `writeUnit` take them.
     assert(std.mem.eql(
         CgroupFileKind,
         std.enums.values(CgroupFileKind),
@@ -118,23 +102,19 @@ comptime {
     ));
 }
 
-/// This is a unit of the fake machine: what its files say, and when a missing file appears.
 const FakeUnit = struct {
     usage_usec: u64,
     memory_stat: service.MemoryStat,
     thread_count: u32,
-    /// This is the number of ticks until the missing file appears, or 0 when no file is missing.
+    /// This is 0 when no file is missing.
     missing_tick_count_remaining: u32,
-    /// This is the number of free deadlines before the sampler must read the unit.
-    /// It is `null` when the sampler may never open the unit.
+    /// This is `null` when the sampler may never open the unit.
     free_deadline_count_remaining: ?u32,
-    /// These hold the text of each file, in the order of `CgroupFileKind`.
     text_buffers: [CgroupFileKind.count][unit_text_size_max]u8,
 };
 
 /// This counts what happened in the run, to show that each case was reached.
 pub const Coverage = struct {
-    /// This counts the `/proc/stat` readings with a value.
     proc_stat_value_count: u64 = 0,
     /// This counts the ticks without a `/proc/stat` read queued and done in that tick.
     proc_stat_late_count: u64 = 0,
@@ -148,35 +128,24 @@ pub const Coverage = struct {
     unit_start_count: u64 = 0,
     unit_stop_count: u64 = 0,
     unit_restart_count: u64 = 0,
-    /// This counts the starts where a file stays missing.
-    unit_missing_file_count: u64 = 0,
-    /// This counts the missing files that appear after the start.
+    unit_missing_file_start_count: u64 = 0,
     unit_missing_file_appear_count: u64 = 0,
-    /// This counts the starts of a folder that is not a unit.
     foreign_start_count: u64 = 0,
-    /// This counts the ticks that end with a closed inotify instance.
     inotify_closed_tick_count: u64 = 0,
 };
 
-/// This is the number of ticks in one simulated day.
 const tick_count_default = std.time.ms_per_day / constants.tick_ms;
 
 comptime {
     // This makes `cpu127` the longest CPU name.
     assert(cpu.cpu_count_max == 128);
-    // The longest line the writer makes is a `cpu127` line.
-    // The `cpu` line is shorter.
+    // The longest line is a `cpu127` line, as the `cpu` line has a shorter name.
     assert(proc_stat_line_size_max == "cpu127".len + field_count * (" ".len + 20) + "\n".len);
     // So every write fits the buffer.
     assert((cpu.cpu_count_max + 1) * proc_stat_line_size_max + intr_line.len <= proc_stat_size_max);
 }
 
 /// This is one run from a seed, with a fake machine, the fake kernel and the sampler.
-/// The machine's `/proc/stat` changes every tick.
-/// A change can cut the file or remove it.
-/// A removed file can come back as a new file.
-/// A stopped unit has no folder.
-/// A started unit has a new one.
 pub const Simulator = struct {
     generator: std.Random.DefaultPrng,
     cpu_count: u32,
@@ -185,9 +154,7 @@ pub const Simulator = struct {
     cut_chance: Chance,
     gone_chance: Chance,
     text_buffer: [proc_stat_size_max]u8,
-    /// This is the size of the whole text, before any cut.
-    text_size: usize,
-    /// This is the file table of the fake kernel.
+    text_size_uncut: usize,
     files: [row_count]FakeFile,
     units: std.EnumArray(Unit, FakeUnit),
     coverage: Coverage,
@@ -195,7 +162,7 @@ pub const Simulator = struct {
     /// This is the version of the file that the sampler opened.
     replace_count_opened: u32,
 
-    /// This fills the run in place, as its file, fake kernel and sampler point into it.
+    /// This fills the run in place, as the fake kernel and the sampler point into it.
     pub fn init(simulator: *Simulator, seed: u64) void {
         simulator.generator = .init(seed);
         const random = simulator.generator.random();
@@ -205,13 +172,12 @@ pub const Simulator = struct {
             for (fields) |*field| field.* = random.uintLessThan(u64, 1 << 40);
         }
         simulator.cut_chance = drawFaultChance(random);
-        // A gone file gives the sampler no more values.
-        // So the file goes rarely.
+        // The file goes rarely, as the sampler gets no more values once it is gone.
         simulator.gone_chance = .{ .numerator = random.uintAtMost(u32, 1), .denominator = 512 };
         for (&simulator.files, row_paths) |*file, path| {
             file.* = .{ .path = path, .contents = null };
         }
-        simulator.files[0].contents = simulator.writeProcStat();
+        simulator.files[proc_stat_row].contents = simulator.writeProcStat();
         simulator.files[cgroup_system_slice_row].contents = "";
         simulator.files[foreign_row].contents = "";
         simulator.units = .initUndefined();
@@ -220,13 +186,11 @@ pub const Simulator = struct {
             if (random.boolean()) simulator.startUnit(unit, false);
         }
         simulator.harness.init(&simulator.files, .{ .io = drawFaultOptions(random) });
-        // The late check in `step` takes slot 0 as the slot of `/proc/stat`.
         const sampler = &simulator.harness.sampler;
-        assert(sampler.getFile(.proc_stat) == &sampler.files[0]);
-        simulator.replace_count_opened = simulator.files[0].replace_count;
+        assert(sampler.getFile(.proc_stat) == &sampler.files[proc_stat_slot]);
+        simulator.replace_count_opened = simulator.files[proc_stat_row].replace_count;
     }
 
-    /// This takes every pending read, then closes the files.
     pub fn deinit(simulator: *Simulator) void {
         simulator.harness.deinit();
     }
@@ -234,22 +198,19 @@ pub const Simulator = struct {
     /// This runs one tick and checks the sample against the machine.
     pub fn step(simulator: *Simulator) !void {
         const io = &simulator.harness.io;
-        simulator.change();
+        simulator.changeProcStat();
         simulator.changeUnits();
-        // The fake kernel's flag shows whether the read of `/proc/stat` is pending.
-        // The check does not trust the sampler's own state.
-        // With no read pending, the sampler must queue one.
+        // This reads the fake kernel's pending flags, as the check does not trust the sampler.
         const slots_pending_before = io.slots_pending.get(.file_read);
-        const can_queue = !slots_pending_before[0];
+        const must_queue = !slots_pending_before[proc_stat_slot];
         const sample = simulator.harness.sample();
-        const is_done = !io.slots_pending.getPtrConst(.file_read)[0];
-        if (!can_queue or !is_done) simulator.coverage.proc_stat_late_count += 1;
+        const is_done = !io.slots_pending.getPtrConst(.file_read)[proc_stat_slot];
+        if (!must_queue or !is_done) simulator.coverage.proc_stat_late_count += 1;
 
-        // The file changes only before the deadline work.
-        // So a value must show this tick's file.
-        const file = simulator.files[0];
+        // A value must show this tick's file, as the file changes only before the deadline work.
+        const file = simulator.files[proc_stat_row];
         const is_same_file = file.replace_count == simulator.replace_count_opened;
-        const contents = if (can_queue and is_done and is_same_file) file.contents else null;
+        const contents = if (must_queue and is_done and is_same_file) file.contents else null;
         const expected = if (contents) |text| simulator.calculateExpectedProcStat(text) else null;
         try std.testing.expectEqual(expected, sample.proc_stat);
         if (sample.proc_stat != null) simulator.coverage.proc_stat_value_count += 1;
@@ -260,7 +221,6 @@ pub const Simulator = struct {
         if (io.inotify == null) simulator.coverage.inotify_closed_tick_count += 1;
     }
 
-    /// This checks each unit's reading against the machine.
     /// Only a read queued and finished at this deadline can give a value.
     fn expectUnits(
         simulator: *Simulator,
@@ -271,7 +231,8 @@ pub const Simulator = struct {
         for (std.enums.values(Unit)) |unit| {
             const rows = simulator.files[calculateRowFirstForUnit(unit)..][0..unit_row_count];
             const reading = sample.services.get(unit);
-            if (rows[0].contents == null) {
+            const is_stopped = rows[0].contents == null;
+            if (is_stopped) {
                 if (reading) |unit_reading| {
                     try std.testing.expect(simulator.isUnitReadPending(unit));
                     try std.testing.expectEqual(null, unit_reading.usage_usec);
@@ -300,7 +261,6 @@ pub const Simulator = struct {
         }
     }
 
-    /// This is true while a read of any file of the unit is pending in the fake kernel.
     fn isUnitReadPending(simulator: *const Simulator, unit: Unit) bool {
         const slot_first = Sampler.calculateSlotFirstForUnit(unit);
         const slots_pending = simulator.harness.io.slots_pending.getPtrConst(.file_read);
@@ -308,7 +268,6 @@ pub const Simulator = struct {
         return !std.mem.allEqual(bool, slots_pending_for_unit, false);
     }
 
-    /// This counts a free deadline down for a unit that the sampler must read.
     fn countFreeDeadline(simulator: *Simulator, unit: Unit) void {
         assert(simulator.units.getPtrConst(unit).missing_tick_count_remaining == 0);
         if (simulator.harness.io.inotify) |*inotify| {
@@ -318,15 +277,13 @@ pub const Simulator = struct {
         if (simulator.units.getPtr(unit).free_deadline_count_remaining) |*count| count.* -|= 1;
     }
 
-    /// This moves the units one tick ahead.
-    /// A running unit grows, stops or restarts.
-    /// A stopped unit starts, alone or with every other stopped unit in a burst.
     fn changeUnits(simulator: *Simulator) void {
         const random = simulator.generator.random();
         const is_burst = draw(random, unit_burst_chance);
         for (std.enums.values(Unit)) |unit| {
             const rows = simulator.files[calculateRowFirstForUnit(unit)..][0..unit_row_count];
-            if (rows[0].contents == null) {
+            const is_stopped = rows[0].contents == null;
+            if (is_stopped) {
                 if (!is_burst and !draw(random, unit_start_chance)) continue;
                 simulator.startUnit(unit, simulator.harness.io.inotify != null);
                 simulator.coverage.unit_start_count += 1;
@@ -354,7 +311,6 @@ pub const Simulator = struct {
         simulator.coverage.foreign_start_count += 1;
     }
 
-    /// This makes the unit's folder and files new, as when systemd starts the unit.
     /// A new cgroup's CPU time starts at 0 (`cgroup_create` in `kernel/cgroup/cgroup.c`).
     /// One file can stay missing for a while, as when a controller is turned on after the folder.
     fn startUnit(simulator: *Simulator, unit: Unit, is_watched: bool) void {
@@ -386,11 +342,9 @@ pub const Simulator = struct {
         if (missing_tick_count > missing_tick_count_tried_max) {
             fake_unit.free_deadline_count_remaining = null;
         }
-        simulator.coverage.unit_missing_file_count += 1;
+        simulator.coverage.unit_missing_file_start_count += 1;
     }
 
-    /// This writes the text of each file of the unit.
-    /// A missing file stays missing until its ticks are over, then it appears as a new file.
     fn writeUnit(simulator: *Simulator, unit: Unit) void {
         const row_first = calculateRowFirstForUnit(unit);
         assert(simulator.files[row_first].contents != null);
@@ -424,18 +378,16 @@ pub const Simulator = struct {
         }
     }
 
-    /// This moves the machine one tick ahead.
-    fn change(simulator: *Simulator) void {
+    fn changeProcStat(simulator: *Simulator) void {
         const random = simulator.generator.random();
         for (simulator.cpu_fields[0..simulator.cpu_count]) |*fields| {
-            // This draws 0 to 25 from the generator directly.
-            // It skips the indirect call in `random.uintAtMost`, which is slow in Debug.
+            // This skips the indirect call in `random.uintAtMost`, which is slow in Debug.
             for (fields) |*field| field.* += simulator.generator.next() % 26;
         }
         const text = simulator.writeProcStat();
-        const file = &simulator.files[0];
+        const file = &simulator.files[proc_stat_row];
         if (file.contents == null) {
-            if (!draw(random, back_chance)) return;
+            if (!draw(random, proc_stat_back_chance)) return;
             file.replace_count += 1;
             file.contents = text;
             simulator.coverage.proc_stat_back_count += 1;
@@ -450,14 +402,12 @@ pub const Simulator = struct {
         }
     }
 
-    /// This returns what `cpu.parseProcStat` must give for the file's text.
-    /// For a whole text it adds up the machine's own counts.
-    /// This way the check does not trust the parser.
+    /// A whole text gives the machine's own sums, so the check does not trust the parser.
     /// A cut text needs the parser, as its value depends on where the cut falls.
     pub fn calculateExpectedProcStat(simulator: *const Simulator, text: []const u8) ?cpu.ProcStat {
         assert(@intFromPtr(text.ptr) == @intFromPtr(&simulator.text_buffer));
-        assert(text.len <= simulator.text_size);
-        if (text.len < simulator.text_size) return cpu.parseProcStat(text);
+        assert(text.len <= simulator.text_size_uncut);
+        if (text.len < simulator.text_size_uncut) return cpu.parseProcStat(text);
         var expected: cpu.ProcStat = .{
             .time_ticks_busy = 0,
             .time_ticks_total = 0,
@@ -466,8 +416,8 @@ pub const Simulator = struct {
         };
         for (simulator.cpu_fields[0..simulator.cpu_count], 0..) |fields, cpu_number| {
             // The fields are in the order of `man 5 proc`.
-            // `guest` and `guest_nice` are not counted, as Linux counts them inside `user` and
-            // `nice` (`kernel/sched/cputime.c`).
+            // The sums leave out `guest` and `guest_nice`, as Linux counts them inside `user`
+            // and `nice` (`kernel/sched/cputime.c`).
             const user, const nice, const system, const idle, const iowait = fields[0..5].*;
             const irq, const softirq, const steal = fields[5..8].*;
             const busy = user + nice + system + irq + softirq + steal;
@@ -485,7 +435,7 @@ pub const Simulator = struct {
         // The comptime asserts above show that the buffer holds the longest text.
         writeProcStatLines(&writer, cpu_fields) catch unreachable;
         const text = writer.buffered();
-        simulator.text_size = text.len;
+        simulator.text_size_uncut = text.len;
         return text;
     }
 };
@@ -510,14 +460,12 @@ fn writeProcStatLines(
     try writer.writeAll(intr_line);
 }
 
-/// This draws whether an event happens.
 fn draw(random: std.Random, chance: Chance) bool {
     assert(chance.denominator > 0);
     assert(chance.numerator <= chance.denominator);
     return random.uintLessThan(u32, chance.denominator) < chance.numerator;
 }
 
-/// This draws the chance of each fault of the fake kernel.
 fn drawFaultOptions(random: std.Random) io_simulated.Options {
     return .{
         .seed = random.int(u64),
@@ -530,7 +478,6 @@ fn drawFaultOptions(random: std.Random) io_simulated.Options {
     };
 }
 
-/// This draws a chance from never to 1 in 4.
 fn drawFaultChance(random: std.Random) Chance {
     return .{ .numerator = random.uintAtMost(u32, 4), .denominator = 16 };
 }
@@ -549,14 +496,12 @@ pub const SamplerHarness = struct {
         harness.sampler.init(&harness.io);
     }
 
-    /// This takes every pending read, then closes the files.
     pub fn deinit(harness: *SamplerHarness) void {
         harness.finish();
         harness.sampler.deinit(&harness.io);
         harness.io.deinit();
     }
 
-    /// This runs the work of one deadline: queue, submit, take every completion, sample.
     pub fn sample(harness: *SamplerHarness) Sample {
         harness.sampler.queue(&harness.io);
         harness.io.submit();
@@ -564,7 +509,6 @@ pub const SamplerHarness = struct {
         return harness.sampler.sample(harness.io.readClockMs());
     }
 
-    /// This takes every ready completion.
     pub fn drain(harness: *SamplerHarness) void {
         var completion_count: u32 = 0;
         while (harness.io.take()) |completion| : (completion_count += 1) {
@@ -574,11 +518,11 @@ pub const SamplerHarness = struct {
         }
     }
 
-    /// This turns off the faults that delay a read, then takes every pending read.
     /// Only the read of the inotify instance can stay pending, as it waits for an event.
     /// Then `Sampler.deinit` can close the files.
     pub fn finish(harness: *SamplerHarness) void {
         const io = &harness.io;
+        // These are the faults that delay a read.
         io.options.read_slow = .never;
         io.options.submit_partial = .never;
         io.options.wait_early = .never;
@@ -662,7 +606,6 @@ fn printInvalid(invalid: Command.Invalid) void {
     }
 }
 
-/// This holds the inputs needed to replay a run.
 const Replay = struct { tick_count: u32, seed: u64 };
 
 fn printReplay(replay: Replay) void {
@@ -686,7 +629,6 @@ fn panicWithReplay(message: []const u8, address: ?usize) noreturn {
     std.debug.defaultPanic(message, address);
 }
 
-/// This runs one seed and exits with a non-zero code when it fails.
 pub fn main(init: std.process.Init.Minimal) !void {
     const vector = init.args.vector;
     // This skips the program name, when there is one.
