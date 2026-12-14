@@ -1443,6 +1443,31 @@ test "Sampler.queue when a unit restarts after its reads" {
     try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
 }
 
+test "Sampler.queue when a unit restarts without an event" {
+    var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
+    const rows = files[1..5];
+    var fixture: UnitFixture = undefined;
+    fixture.init(&files, .{ .seed = 1 });
+    defer fixture.deinit();
+
+    // A buffer smaller than one event fails the read (`fs/notify/inotify/inotify_user.c`).
+    fixture.sampler.cgroup_inotify.buffer = fixture.sampler.cgroup_inotify_buffer[0..15];
+    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+    testStartUnit(rows);
+    rows[3].contents = null;
+    // The restart's event is lost, as its read fails.
+    fixture.io.submit();
+    drain(&fixture.io, &fixture.sampler);
+    try testing.expect(fixture.sampler.cgroup_inotify.state == .closed);
+    fixture.sampler.cgroup_inotify.buffer = &fixture.sampler.cgroup_inotify_buffer;
+    // The scan gives the unit its tries, as its open files are from the old run.
+    // The old files fail to read, then the first try finds no `pids.current`.
+    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    rows[3].contents = unit_pids_current_text;
+    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+}
+
 test "Sampler.queue when a file is missing" {
     // The file comes after 3 failed tries, and the 4th try opens it.
     // Or it comes after 4 failed tries, and no 5th try happens.
