@@ -19,19 +19,14 @@ const cgroup_system_slice_path = @import("sampler.zig").cgroup_system_slice_path
 const CgroupFileKind = @import("sampler.zig").CgroupFileKind;
 const service = @import("service.zig");
 const Unit = service.Unit;
-const Sample = @import("history.zig").Sample;
 const UnitReading = @import("history.zig").UnitReading;
-const Sampler = @import("sampler.zig").SamplerType(IO);
 const metrics = @import("metrics.zig");
 const Connection = @import("connection.zig").ConnectionType(IO);
 const receive_count_max = @import("connection.zig").receive_count_max;
 const Simulator = @import("simulator.zig").Simulator;
-const UnitCoverage = @import("simulator.zig").UnitCoverage;
-const tick = @import("simulator.zig").tick;
-const drain = @import("simulator.zig").drain;
-const finish = @import("simulator.zig").finish;
-const parseArguments = @import("simulator.zig").parseArguments;
-const Parsed = @import("simulator.zig").Parsed;
+const Coverage = @import("simulator.zig").Coverage;
+const SamplerHarness = @import("simulator.zig").SamplerHarness;
+const Command = @import("simulator.zig").Command;
 const testing = std.testing;
 
 /// These are the seeds that `zig build test` runs.
@@ -42,35 +37,20 @@ const seeds = [_]u64{ 1, 2, 3, 4, 9, 10, 11, 12 };
 const tick_count = 400;
 
 test "Simulator.step" {
-    var value_count: u32 = 0;
-    var late_count: u32 = 0;
-    var cut_count: u32 = 0;
-    var gone_count: u32 = 0;
-    var back_count: u32 = 0;
-    var unit_coverage: UnitCoverage = .{};
+    var coverage: Coverage = .{};
     for (seeds) |seed| {
         var simulator: Simulator = undefined;
         simulator.init(seed);
         defer simulator.deinit();
         errdefer std.debug.print("seed {d} failed\n", .{seed});
         for (0..tick_count) |_| try simulator.step();
-        value_count += simulator.value_count;
-        late_count += simulator.late_count;
-        cut_count += simulator.cut_count;
-        gone_count += simulator.gone_count;
-        back_count += simulator.back_count;
-        inline for (comptime std.meta.fieldNames(UnitCoverage)) |name| {
-            @field(unit_coverage, name) += @field(simulator.unit_coverage, name);
+        inline for (comptime std.meta.fieldNames(Coverage)) |name| {
+            @field(coverage, name) += @field(simulator.coverage, name);
         }
     }
     // Together the seeds reach every case below.
-    try testing.expect(value_count > 0);
-    try testing.expect(late_count > 0);
-    try testing.expect(cut_count > 0);
-    try testing.expect(gone_count > 0);
-    try testing.expect(back_count > 0);
-    inline for (comptime std.meta.fieldNames(UnitCoverage)) |name| {
-        try testing.expect(@field(unit_coverage, name) > 0);
+    inline for (comptime std.meta.fieldNames(Coverage)) |name| {
+        try testing.expect(@field(coverage, name) > 0);
     }
 }
 
@@ -92,7 +72,7 @@ test "Simulator.calculateExpectedProcStat" {
     try testing.expectEqual(parsed, simulator.calculateExpectedProcStat(text[0 .. text.len - 1]));
 }
 
-test "parseArguments" {
+test "Command.fromArguments" {
     // This is the number of ticks in one simulated day.
     const tick_count_default = 345_600;
     const cases = [_]struct { arguments: []const [*:0]const u8, tick_count: u32, seed: ?u64 }{
@@ -108,14 +88,14 @@ test "parseArguments" {
         .{ .arguments = &.{ "--ticks=2", "--seed=0" }, .tick_count = 2, .seed = 0 },
     };
     for (cases) |case| {
-        const parsed: Parsed = .{
-            .arguments = .{ .tick_count = case.tick_count, .seed = case.seed },
+        const command: Command = .{
+            .run = .{ .tick_count = case.tick_count, .seed = case.seed },
         };
-        try testing.expectEqualDeep(parsed, parseArguments(case.arguments));
+        try testing.expectEqualDeep(command, Command.fromArguments(case.arguments));
     }
 }
 
-test "parseArguments when an argument is unexpected" {
+test "Command.fromArguments when an argument is unexpected" {
     const cases = [_]struct { arguments: []const [*:0]const u8, argument: []const u8 }{
         .{ .arguments = &.{""}, .argument = "" },
         .{ .arguments = &.{"-"}, .argument = "-" },
@@ -128,15 +108,15 @@ test "parseArguments when an argument is unexpected" {
         .{ .arguments = &.{ "--days=1", "--ticks=0" }, .argument = "--days=1" },
     };
     for (cases) |case| {
-        const parsed: Parsed = .{ .bad_argument = .{
+        const command: Command = .{ .invalid = .{
             .reason = .unexpected_argument,
             .argument = case.argument,
         } };
-        try testing.expectEqualDeep(parsed, parseArguments(case.arguments));
+        try testing.expectEqualDeep(command, Command.fromArguments(case.arguments));
     }
 }
 
-test "parseArguments when an argument is duplicated" {
+test "Command.fromArguments when an argument is duplicated" {
     const cases = [_]struct { arguments: []const [*:0]const u8, argument: []const u8 }{
         .{ .arguments = &.{ "--ticks=1", "--ticks=2" }, .argument = "--ticks=2" },
         .{ .arguments = &.{ "--seed=1", "--ticks=1", "--seed=1" }, .argument = "--seed=1" },
@@ -144,15 +124,15 @@ test "parseArguments when an argument is duplicated" {
         .{ .arguments = &.{ "--seed=0", "--seed=0" }, .argument = "--seed=0" },
     };
     for (cases) |case| {
-        const parsed: Parsed = .{ .bad_argument = .{
+        const command: Command = .{ .invalid = .{
             .reason = .duplicate_argument,
             .argument = case.argument,
         } };
-        try testing.expectEqualDeep(parsed, parseArguments(case.arguments));
+        try testing.expectEqualDeep(command, Command.fromArguments(case.arguments));
     }
 }
 
-test "parseArguments when the tick count is bad" {
+test "Command.fromArguments when the tick count is bad" {
     for ([_][*:0]const u8{
         "--ticks=0",
         "--ticks=4294967296",
@@ -164,15 +144,15 @@ test "parseArguments when the tick count is bad" {
         "--ticks=1_000",
         "--ticks=1=1",
     }) |argument| {
-        const parsed: Parsed = .{ .bad_argument = .{
+        const command: Command = .{ .invalid = .{
             .reason = .bad_tick_count,
             .argument = std.mem.span(argument),
         } };
-        try testing.expectEqualDeep(parsed, parseArguments(&.{argument}));
+        try testing.expectEqualDeep(command, Command.fromArguments(&.{argument}));
     }
 }
 
-test "parseArguments when the seed is bad" {
+test "Command.fromArguments when the seed is bad" {
     for ([_][*:0]const u8{
         "--seed=18446744073709551616",
         "--seed",
@@ -183,11 +163,11 @@ test "parseArguments when the seed is bad" {
         "--seed=1=1",
         "--seed=0x1",
     }) |argument| {
-        const parsed: Parsed = .{ .bad_argument = .{
+        const command: Command = .{ .invalid = .{
             .reason = .bad_seed,
             .argument = std.mem.span(argument),
         } };
-        try testing.expectEqualDeep(parsed, parseArguments(&.{argument}));
+        try testing.expectEqualDeep(command, Command.fromArguments(&.{argument}));
     }
 }
 
@@ -288,32 +268,6 @@ const link_stats_later = network.parseNetDev(.{
     .interface_name = "enp4s0",
 }).?;
 
-/// This keeps the sampler and its buffers at the same address throughout a test.
-const SamplerFixture = struct {
-    io: IO,
-    sampler: Sampler,
-
-    fn init(fixture: *SamplerFixture, files: []const FakeFile, options: struct {
-        io: io_simulated.Options = .{ .seed = 1 },
-        cpuid_leaves: []const FakeCpuidLeaf = &.{},
-    }) void {
-        fixture.io = IO.init(files, options.io);
-        fixture.io.cpuid_leaves = options.cpuid_leaves;
-        fixture.sampler.init(&fixture.io);
-    }
-
-    fn deinit(fixture: *SamplerFixture) void {
-        // A failed check still leaves no read pending for `Sampler.deinit`.
-        finish(&fixture.io, &fixture.sampler);
-        fixture.sampler.deinit(&fixture.io);
-        fixture.io.deinit();
-    }
-
-    fn sample(fixture: *SamplerFixture) Sample {
-        return tick(&fixture.io, &fixture.sampler);
-    }
-};
-
 test "Sampler.sample" {
     var files = [_]FakeFile{
         .{ .path = "/proc/stat", .contents = proc_stat_text },
@@ -335,12 +289,12 @@ test "Sampler.sample" {
     });
     // This is family 1Ah, like a Ryzen 9 9955HX.
     const leaves = buildSignatureLeaves(0x00b40f40);
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{ .cpuid_leaves = &leaves });
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{ .cpuid_leaves = &leaves });
+    defer harness.deinit();
 
-    const first = fixture.sample();
-    try testing.expectEqual(fixture.io.readClockMs(), first.time_ms);
+    const first = harness.sample();
+    try testing.expectEqual(harness.io.readClockMs(), first.time_ms);
     try testing.expectEqual(proc_stat, first.proc_stat);
     try testing.expectEqual(453, first.thread_count);
     try testing.expectEqual(45125, first.cpu_temperature_millicelsius);
@@ -366,7 +320,7 @@ test "Sampler.sample" {
     // The sampler reads the minimums only at startup.
     files[11].contents = "1500000\n";
     files[13].contents = "4500000\n";
-    const second = fixture.sample();
+    const second = harness.sample();
     try testing.expectEqual(proc_stat_later, second.proc_stat);
     try testing.expectEqual(455, second.thread_count);
     try testing.expectEqual(46250, second.cpu_temperature_millicelsius);
@@ -381,26 +335,26 @@ test "Sampler.sample" {
 
 test "Sampler.sample when no read comes between two samples" {
     const files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{});
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
 
     // A read gives its bytes to one sample only.
-    try testing.expectEqual(proc_stat, fixture.sample().proc_stat);
-    try testing.expectEqual(null, fixture.sampler.sample(fixture.io.readClockMs()).proc_stat);
+    try testing.expectEqual(proc_stat, harness.sample().proc_stat);
+    try testing.expectEqual(null, harness.sampler.sample(harness.io.readClockMs()).proc_stat);
 }
 
 test "Sampler.sample when the tick wraps" {
     const files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{});
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
 
     // The reads before and after the wrap both count.
-    fixture.sampler.tick = std.math.maxInt(@TypeOf(fixture.sampler.tick));
-    try testing.expectEqual(proc_stat, fixture.sample().proc_stat);
-    try testing.expectEqual(0, fixture.sampler.tick);
-    try testing.expectEqual(proc_stat, fixture.sample().proc_stat);
+    harness.sampler.tick = std.math.maxInt(@TypeOf(harness.sampler.tick));
+    try testing.expectEqual(proc_stat, harness.sample().proc_stat);
+    try testing.expectEqual(0, harness.sampler.tick);
+    try testing.expectEqual(proc_stat, harness.sample().proc_stat);
 }
 
 test "Sampler.sample when the interface line is gone" {
@@ -408,17 +362,17 @@ test "Sampler.sample when the interface line is gone" {
         .{ .path = "/proc/net/dev", .contents = net_dev_text },
         .{ .path = "/proc/net/route", .contents = route_text },
     };
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{});
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
 
-    try testing.expectEqual(link_stats, fixture.sample().link_stats);
+    try testing.expectEqual(link_stats, harness.sample().link_stats);
     // Another interface's line is never taken for the missing one.
     files[0].contents = net_dev_header ++ net_dev_line_lo;
-    try testing.expectEqual(null, fixture.sample().link_stats);
+    try testing.expectEqual(null, harness.sample().link_stats);
     // The file stays open, so the line counts again when it comes back.
     files[0].contents = net_dev_text_later;
-    try testing.expectEqual(link_stats_later, fixture.sample().link_stats);
+    try testing.expectEqual(link_stats_later, harness.sample().link_stats);
 }
 
 test "Sampler.sample when the interface name is the longest" {
@@ -435,27 +389,27 @@ test "Sampler.sample when the interface name is the longest" {
             .contents = comptime network.buildRouteText(&.{buildRouteLineDefault(name)}),
         },
     };
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{});
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
 
-    try testing.expectEqual(9, fixture.sample().link_stats.?.tx_bytes);
+    try testing.expectEqual(9, harness.sample().link_stats.?.tx_bytes);
 }
 
 test "Sampler.sample when the file is gone" {
     var files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{});
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
 
-    try testing.expectEqual(proc_stat, fixture.sample().proc_stat);
+    try testing.expectEqual(proc_stat, harness.sample().proc_stat);
     files[0].contents = null;
-    try testing.expectEqual(null, fixture.sample().proc_stat);
+    try testing.expectEqual(null, harness.sample().proc_stat);
     // A file made again at the path is a new file.
     // The old file number never reads it.
     files[0].contents = proc_stat_text;
     files[0].replace_count = 1;
-    try testing.expectEqual(null, fixture.sample().proc_stat);
+    try testing.expectEqual(null, harness.sample().proc_stat);
 }
 
 /// This makes a CPUID table.
@@ -516,12 +470,12 @@ test "Sampler.init" {
     };
     for (cases) |case| {
         const leaves = buildCpuidLeaves(case.leaf_max, case.brand);
-        var fixture: SamplerFixture = undefined;
-        fixture.init(&.{}, .{ .cpuid_leaves = &leaves });
-        defer fixture.deinit();
+        var harness: SamplerHarness = undefined;
+        harness.init(&.{}, .{ .cpuid_leaves = &leaves });
+        defer harness.deinit();
 
-        try testing.expectEqualDeep(case.cpu_model, fixture.sampler.cpu_model);
-        try testing.expectEqual(fixture.sampler.cpu_model, fixture.sample().cpu_model);
+        try testing.expectEqualDeep(case.cpu_model, harness.sampler.cpu_model);
+        try testing.expectEqual(harness.sampler.cpu_model, harness.sample().cpu_model);
     }
 }
 
@@ -556,11 +510,11 @@ test "Sampler.init when the CPU family varies" {
     };
     for (cases) |case| {
         const leaves = buildSignatureLeaves(case.signature);
-        var fixture: SamplerFixture = undefined;
-        fixture.init(&files, .{ .cpuid_leaves = &leaves });
-        defer fixture.deinit();
+        var harness: SamplerHarness = undefined;
+        harness.init(&files, .{ .cpuid_leaves = &leaves });
+        defer harness.deinit();
 
-        const sample = fixture.sample();
+        const sample = harness.sample();
         try testing.expectEqual(case.temperature_millicelsius, sample.cpu_temperature_millicelsius);
     }
 }
@@ -606,11 +560,11 @@ test "Sampler.init when the k10temp files vary" {
     };
     for (cases) |case| {
         const leaves = buildSignatureLeaves(signature_family_19h);
-        var fixture: SamplerFixture = undefined;
-        fixture.init(case.files, .{ .cpuid_leaves = &leaves });
-        defer fixture.deinit();
+        var harness: SamplerHarness = undefined;
+        harness.init(case.files, .{ .cpuid_leaves = &leaves });
+        defer harness.deinit();
 
-        const sample = fixture.sample();
+        const sample = harness.sample();
         try testing.expectEqual(case.temperature_millicelsius, sample.cpu_temperature_millicelsius);
     }
 }
@@ -665,11 +619,11 @@ test "Sampler.init when the cpufreq driver varies" {
     };
     for (cases) |case| {
         files[1].contents = case.driver;
-        var fixture: SamplerFixture = undefined;
-        fixture.init(&files, .{});
-        defer fixture.deinit();
+        var harness: SamplerHarness = undefined;
+        harness.init(&files, .{});
+        defer harness.deinit();
 
-        const sample = fixture.sample();
+        const sample = harness.sample();
         try testing.expectEqual(case.frequency_khz, sample.cpu_frequencies_khz[0]);
         const placeholders: ?cpu.FrequencyPlaceholders =
             if (case.frequency_khz == null) null else placeholders_node;
@@ -726,9 +680,9 @@ test "Sampler.init when CPUs are offline" {
         .cpuinfo_min_freq = "670000\n",
         .scaling_cur_freq = "5100000\n",
     });
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{});
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
 
     var placeholders: [cpu.cpu_count_max]?cpu.FrequencyPlaceholders = @splat(null);
     placeholders[0] = .{ .scaling_min_freq = 1400000, .cpuinfo_min_freq = 600000 };
@@ -738,7 +692,7 @@ test "Sampler.init when CPUs are offline" {
     frequencies_khz[0] = 2191312;
     frequencies_khz[2] = 3200000;
     frequencies_khz[127] = 5100000;
-    const sample = fixture.sample();
+    const sample = harness.sample();
     try testing.expectEqual(placeholders, sample.frequency_placeholders.*);
     try testing.expectEqual(frequencies_khz, sample.cpu_frequencies_khz);
 }
@@ -757,12 +711,12 @@ test "Sampler.init when a CPU number is past the limit" {
         .{ .path = "/proc/stat", .contents = text },
         cpufreq_driver_file,
     } ++ cpufreq_files_cpu_0;
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{});
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
 
     // The sampler cannot tell which CPUs are online.
-    const sample = fixture.sample();
+    const sample = harness.sample();
     try testing.expectEqual(null, sample.frequency_placeholders[0]);
     try testing.expectEqual(null, sample.cpu_frequencies_khz[0]);
 }
@@ -772,18 +726,18 @@ test "Sampler.init when the file is missing" {
         .{ .path = "/proc/stat", .contents = null },
         cpufreq_driver_file,
     } ++ cpufreq_files_cpu_0;
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{});
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
 
-    const first = fixture.sample();
+    const first = harness.sample();
     try testing.expectEqual(null, first.proc_stat);
     // Without `/proc/stat` the sampler knows no online CPU.
     try testing.expectEqual(null, first.frequency_placeholders[0]);
     try testing.expectEqual(null, first.cpu_frequencies_khz[0]);
     // The sampler opens files only at startup.
     files[0].contents = proc_stat_text;
-    try testing.expectEqual(null, fixture.sample().proc_stat);
+    try testing.expectEqual(null, harness.sample().proc_stat);
 }
 
 test "Sampler.init when the loadavg file is missing" {
@@ -791,29 +745,29 @@ test "Sampler.init when the loadavg file is missing" {
         .{ .path = "/proc/stat", .contents = proc_stat_text },
         .{ .path = "/proc/loadavg", .contents = null },
     };
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{});
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
 
-    const first = fixture.sample();
+    const first = harness.sample();
     try testing.expectEqual(proc_stat, first.proc_stat);
     try testing.expectEqual(null, first.thread_count);
     // The sampler opens files only at startup.
     files[1].contents = "6.19 6.26 6.26 7/453 281372\n";
-    try testing.expectEqual(null, fixture.sample().thread_count);
+    try testing.expectEqual(null, harness.sample().thread_count);
 }
 
 test "Sampler.init when the temperature file is missing" {
     var files = [_]FakeFile{buildCpuTemperature(.{ .hwmon = 0, .contents = null })};
     const leaves = buildSignatureLeaves(signature_family_19h);
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{ .cpuid_leaves = &leaves });
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{ .cpuid_leaves = &leaves });
+    defer harness.deinit();
 
-    try testing.expectEqual(null, fixture.sample().cpu_temperature_millicelsius);
+    try testing.expectEqual(null, harness.sample().cpu_temperature_millicelsius);
     // The sampler opens files only at startup.
     files[0].contents = "45125\n";
-    try testing.expectEqual(null, fixture.sample().cpu_temperature_millicelsius);
+    try testing.expectEqual(null, harness.sample().cpu_temperature_millicelsius);
 }
 
 test "Sampler.init when the meminfo file is missing" {
@@ -821,16 +775,16 @@ test "Sampler.init when the meminfo file is missing" {
         .{ .path = "/proc/stat", .contents = proc_stat_text },
         .{ .path = "/proc/meminfo", .contents = null },
     };
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{});
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
 
-    const first = fixture.sample();
+    const first = harness.sample();
     try testing.expectEqual(proc_stat, first.proc_stat);
     try testing.expectEqual(null, first.meminfo);
     // The sampler opens files only at startup.
     files[1].contents = meminfo_text;
-    try testing.expectEqual(null, fixture.sample().meminfo);
+    try testing.expectEqual(null, harness.sample().meminfo);
 }
 
 test "Sampler.init when a free_hugepages file is missing" {
@@ -850,17 +804,17 @@ test "Sampler.init when a free_hugepages file is missing" {
             .{ .path = free_hugepages_2mib_path, .contents = case.text_2mib },
             .{ .path = free_hugepages_1gib_path, .contents = case.text_1gib },
         };
-        var fixture: SamplerFixture = undefined;
-        fixture.init(&files, .{});
-        defer fixture.deinit();
+        var harness: SamplerHarness = undefined;
+        harness.init(&files, .{});
+        defer harness.deinit();
 
-        const first = fixture.sample();
+        const first = harness.sample();
         try testing.expectEqual(case.count_2mib, first.hugepage_count_free_2mib);
         try testing.expectEqual(case.count_1gib, first.hugepage_count_free_1gib);
         // The sampler opens files only at startup.
         files[0].contents = "0\n";
         files[1].contents = "4\n";
-        const second = fixture.sample();
+        const second = harness.sample();
         try testing.expectEqual(case.count_2mib, second.hugepage_count_free_2mib);
         try testing.expectEqual(case.count_1gib, second.hugepage_count_free_1gib);
     }
@@ -889,15 +843,15 @@ test "Sampler.init when the Triedb disk is missing" {
         };
         files[1].contents = case.device_contents;
         files[1].device_number = case.device_number;
-        var fixture: SamplerFixture = undefined;
-        fixture.init(&files, .{});
-        defer fixture.deinit();
+        var harness: SamplerHarness = undefined;
+        harness.init(&files, .{});
+        defer harness.deinit();
 
-        try testing.expectEqual(null, fixture.sample().disk_stat);
+        try testing.expectEqual(null, harness.sample().disk_stat);
         // The sampler finds the disk only at startup.
         files[0].contents = disk_stat_text;
         files[1] = triedb_device_file;
-        try testing.expectEqual(null, fixture.sample().disk_stat);
+        try testing.expectEqual(null, harness.sample().disk_stat);
     }
 }
 
@@ -913,15 +867,15 @@ test "Sampler.init when the default route or the net dev file is missing" {
             .{ .path = "/proc/net/dev", .contents = case.net_dev_contents },
             .{ .path = "/proc/net/route", .contents = case.route_contents },
         };
-        var fixture: SamplerFixture = undefined;
-        fixture.init(&files, .{});
-        defer fixture.deinit();
+        var harness: SamplerHarness = undefined;
+        harness.init(&files, .{});
+        defer harness.deinit();
 
-        try testing.expectEqual(null, fixture.sample().link_stats);
+        try testing.expectEqual(null, harness.sample().link_stats);
         // The sampler finds the interface only at startup.
         files[0].contents = net_dev_text;
         files[1].contents = route_text;
-        try testing.expectEqual(null, fixture.sample().link_stats);
+        try testing.expectEqual(null, harness.sample().link_stats);
     }
 }
 
@@ -930,11 +884,11 @@ test "Sampler.init when the route file is cut" {
         .{ .path = "/proc/net/dev", .contents = net_dev_text },
         .{ .path = "/proc/net/route", .contents = route_text_cut },
     };
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{});
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
 
-    try testing.expect(fixture.sample().link_stats != null);
+    try testing.expect(harness.sample().link_stats != null);
 }
 
 test "Sampler.init when the frequency file is missing" {
@@ -947,56 +901,56 @@ test "Sampler.init when the frequency file is missing" {
         .cpuinfo_min_freq = "600000\n",
         .scaling_cur_freq = null,
     });
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{});
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
 
-    const first = fixture.sample();
+    const first = harness.sample();
     try testing.expectEqual(placeholders_node, first.frequency_placeholders[0]);
     try testing.expectEqual(null, first.cpu_frequencies_khz[0]);
     // The sampler opens files only at startup.
     files[4].contents = "2191312\n";
-    try testing.expectEqual(null, fixture.sample().cpu_frequencies_khz[0]);
+    try testing.expectEqual(null, harness.sample().cpu_frequencies_khz[0]);
 }
 
 test "Sampler.queue when a read is still running" {
     var files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{ .io = .{ .seed = 1, .read_slow = .always } });
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{ .io = .{ .seed = 1, .read_slow = .always } });
+    defer harness.deinit();
 
     // Only a wait moves the clock, so the slow read is still running at the next tick.
     // The fake kernel asserts that the file is not queued twice.
-    const file = fixture.sampler.getFile(.proc_stat);
-    try testing.expectEqual(null, fixture.sample().proc_stat);
+    const file = harness.sampler.getFile(.proc_stat);
+    try testing.expectEqual(null, harness.sample().proc_stat);
     try testing.expect(file.state == .reading);
-    try testing.expectEqual(null, fixture.sample().proc_stat);
+    try testing.expectEqual(null, harness.sample().proc_stat);
     try testing.expect(file.state == .reading);
     // The read ends after its tick.
-    finish(&fixture.io, &fixture.sampler);
+    harness.finish();
     try testing.expect(file.state == .idle);
     // The file changes, so the value shows a fresh read.
     files[0].contents = proc_stat_text_later;
-    try testing.expectEqual(proc_stat_later, fixture.sample().proc_stat);
+    try testing.expectEqual(proc_stat_later, harness.sample().proc_stat);
 }
 
 test "Sampler.complete when the read is from an earlier tick" {
     var files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{ .io = .{ .seed = 1, .submit_partial = .always } });
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{ .io = .{ .seed = 1, .submit_partial = .always } });
+    defer harness.deinit();
 
     // With one read queued, the kernel takes none.
-    const file = fixture.sampler.getFile(.proc_stat);
-    try testing.expectEqual(null, fixture.sample().proc_stat);
+    const file = harness.sampler.getFile(.proc_stat);
+    try testing.expectEqual(null, harness.sample().proc_stat);
     try testing.expect(file.state == .reading);
     // The last tick's read is done at this submit.
-    fixture.io.options.submit_partial = .never;
-    try testing.expectEqual(null, fixture.sample().proc_stat);
+    harness.io.options.submit_partial = .never;
+    try testing.expectEqual(null, harness.sample().proc_stat);
     try testing.expect(file.state == .idle);
     // The file changes, so the value shows a fresh read.
     files[0].contents = proc_stat_text_later;
-    try testing.expectEqual(proc_stat_later, fixture.sample().proc_stat);
+    try testing.expectEqual(proc_stat_later, harness.sample().proc_stat);
 }
 
 const system_slice_file: FakeFile = .{ .path = cgroup_system_slice_path, .contents = "" };
@@ -1097,19 +1051,19 @@ fn fillText(buffer: []u8, size: usize, tail: []const u8) []const u8 {
 test "Sampler.sample when units run at startup" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft) ++
         buildFakeFilesForUnit(.monad_rpc);
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{});
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
 
     // The first tick watches, scans and reads.
-    const first = fixture.sample();
+    const first = harness.sample();
     try testing.expectEqual(unit_reading, first.services.get(.monad_bft));
     try testing.expectEqual(unit_reading, first.services.get(.monad_rpc));
     try testing.expectEqual(null, first.services.get(.monad_execution));
-    try testing.expect(fixture.sampler.cgroup_inotify.state == .reading);
+    try testing.expect(harness.sampler.cgroup_inotify.state == .reading);
     // Each tick reads the files again.
     files[2].contents = "usage_usec 150\n";
-    const second = fixture.sample();
+    const second = harness.sample();
     try testing.expectEqual(150, second.services.get(.monad_bft).?.usage_usec);
     try testing.expectEqual(unit_reading, second.services.get(.monad_rpc));
 }
@@ -1118,21 +1072,21 @@ test "Sampler.queue when a unit starts" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
     const rows = files[1..5];
     testStopUnit(rows);
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{});
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
 
     // The startup scan gives each unit all its tries, one per deadline.
-    const try_counts_remaining = &fixture.sampler.cgroup_open_try_counts_remaining;
+    const try_counts_remaining = &harness.sampler.cgroup_open_try_counts_remaining;
     for (0..cgroup_open_try_count_max) |index| {
-        try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+        try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
         const try_count_remaining = cgroup_open_try_count_max - 1 - index;
         try testing.expectEqual(try_count_remaining, try_counts_remaining.get(.monad_bft));
     }
     testStartUnit(rows);
     // The tick that sees the event opens no file yet.
-    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
-    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
+    try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
     try testing.expectEqual(0, try_counts_remaining.get(.monad_bft));
 }
 
@@ -1141,62 +1095,62 @@ test "Sampler.queue when a folder that is not a unit starts" {
         system_slice_file,
         .{ .path = cgroup_system_slice_path ++ "/foreign.service", .contents = null },
     };
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{});
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
 
     // The tries of the startup scan run out.
-    for (0..cgroup_open_try_count_max) |_| _ = fixture.sample();
-    try testing.expect(fixture.sampler.cgroup_inotify.state == .reading);
+    for (0..cgroup_open_try_count_max) |_| _ = harness.sample();
+    try testing.expect(harness.sampler.cgroup_inotify.state == .reading);
     files[1].contents = "";
     files[1].replace_count += 1;
     // The event ends the read, and no unit gets a try.
-    const sample = fixture.sample();
-    try testing.expect(fixture.sampler.cgroup_inotify.state == .idle);
-    const try_counts_remaining = &fixture.sampler.cgroup_open_try_counts_remaining;
+    const sample = harness.sample();
+    try testing.expect(harness.sampler.cgroup_inotify.state == .idle);
+    const try_counts_remaining = &harness.sampler.cgroup_open_try_counts_remaining;
     try testing.expectEqual(0, std.mem.max(u32, &try_counts_remaining.values));
     for (sample.services.values) |reading| try testing.expectEqual(null, reading);
     // The next deadline arms the read again.
-    _ = fixture.sample();
-    try testing.expect(fixture.sampler.cgroup_inotify.state == .reading);
+    _ = harness.sample();
+    try testing.expect(harness.sampler.cgroup_inotify.state == .reading);
 }
 
 test "Sampler.complete when a read fails" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{});
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
 
-    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
     // The failed read also closes the unit's files that read well.
     files[4].contents = null;
-    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
-    for (fixture.sampler.getFilesForUnit(.monad_bft)) |file| {
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
+    for (harness.sampler.getFilesForUnit(.monad_bft)) |file| {
         try testing.expect(file.state == .closed);
     }
     // The one open try at the next deadline fails, and it leaves no file open.
-    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
-    for (fixture.sampler.getFilesForUnit(.monad_bft)) |file| {
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
+    for (harness.sampler.getFilesForUnit(.monad_bft)) |file| {
         try testing.expect(file.state == .closed);
     }
     // The failed read gave only that one try.
     // The file that comes back stays unread.
     files[4].contents = unit_pids_current_text;
-    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
 }
 
 test "Sampler.queue when a unit restarts" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{});
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
 
-    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
     testStartUnit(files[1..5]);
     files[2].contents = "usage_usec 5\n";
     // The old files fail to read, and the next deadline opens the new ones.
-    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
-    const reading = fixture.sample().services.get(.monad_bft).?;
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
+    const reading = harness.sample().services.get(.monad_bft).?;
     try testing.expectEqual(5, reading.usage_usec);
     try testing.expectEqual(unit_reading.thread_count, reading.thread_count);
 }
@@ -1204,49 +1158,49 @@ test "Sampler.queue when a unit restarts" {
 test "Sampler.queue when a unit restarts after its reads" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
     const rows = files[1..5];
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{});
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
 
-    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
     testStartUnit(rows);
     rows[3].contents = null;
     // The event comes while the old files are open.
     // The unit gets all its tries.
-    fixture.io.submit();
-    drain(&fixture.io, &fixture.sampler);
-    const try_counts_remaining = &fixture.sampler.cgroup_open_try_counts_remaining;
+    harness.io.submit();
+    harness.drain();
+    const try_counts_remaining = &harness.sampler.cgroup_open_try_counts_remaining;
     try testing.expectEqual(cgroup_open_try_count_max, try_counts_remaining.get(.monad_bft));
     // The old reads fail, then the first try finds no `pids.current`.
-    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
-    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
     rows[3].contents = unit_pids_current_text;
-    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
 }
 
 test "Sampler.queue when a unit restarts without an event" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
     const rows = files[1..5];
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{});
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
 
     // A buffer smaller than one event fails the read (`fs/notify/inotify/inotify_user.c`).
-    fixture.sampler.cgroup_inotify.buffer = fixture.sampler.cgroup_inotify_buffer[0..15];
-    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+    harness.sampler.cgroup_inotify.buffer = harness.sampler.cgroup_inotify_buffer[0..15];
+    try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
     testStartUnit(rows);
     rows[3].contents = null;
     // The restart's event is lost, as its read fails.
-    fixture.io.submit();
-    drain(&fixture.io, &fixture.sampler);
-    try testing.expect(fixture.sampler.cgroup_inotify.state == .closed);
-    fixture.sampler.cgroup_inotify.buffer = &fixture.sampler.cgroup_inotify_buffer;
+    harness.io.submit();
+    harness.drain();
+    try testing.expect(harness.sampler.cgroup_inotify.state == .closed);
+    harness.sampler.cgroup_inotify.buffer = &harness.sampler.cgroup_inotify_buffer;
     // The scan gives the unit its tries, as its open files are from the old run.
     // The old files fail to read, then the first try finds no `pids.current`.
-    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
-    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
     rows[3].contents = unit_pids_current_text;
-    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
 }
 
 test "Sampler.queue when a file is missing" {
@@ -1261,23 +1215,23 @@ test "Sampler.queue when a file is missing" {
         var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
         const rows = files[1..5];
         testStopUnit(rows);
-        var fixture: SamplerFixture = undefined;
-        fixture.init(&files, .{});
-        defer fixture.deinit();
+        var harness: SamplerHarness = undefined;
+        harness.init(&files, .{});
+        defer harness.deinit();
 
-        _ = fixture.sample();
+        _ = harness.sample();
         testStartUnit(rows);
         rows[3].contents = null;
         // The first tick sees the event.
         for (0..1 + case.try_count_failed) |_| {
-            try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
-            for (fixture.sampler.getFilesForUnit(.monad_bft)) |file| {
+            try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
+            for (harness.sampler.getFilesForUnit(.monad_bft)) |file| {
                 try testing.expect(file.state == .closed);
             }
         }
         rows[3].contents = unit_pids_current_text;
         for (0..2) |_| {
-            try testing.expectEqual(case.reading, fixture.sample().services.get(.monad_bft));
+            try testing.expectEqual(case.reading, harness.sample().services.get(.monad_bft));
         }
     }
 }
@@ -1298,21 +1252,21 @@ test "Sampler.queue when the event queue overflows" {
             rows.* = buildFakeFilesForUnit(unit);
             testStopUnit(rows);
         }
-        var fixture: SamplerFixture = undefined;
-        fixture.init(&files, .{});
-        defer fixture.deinit();
+        var harness: SamplerHarness = undefined;
+        harness.init(&files, .{});
+        defer harness.deinit();
 
-        _ = fixture.sample();
+        _ = harness.sample();
         for (0..case.unit_count_started) |index| testStartUnit(files[1 + 4 * index ..][0..4]);
-        _ = fixture.sample();
-        try testing.expectEqual(case.is_closed, fixture.sampler.cgroup_inotify.state == .closed);
+        _ = harness.sample();
+        try testing.expectEqual(case.is_closed, harness.sampler.cgroup_inotify.state == .closed);
         // After an overflow, the next deadline watches, scans and arms the read in one tick.
-        const sample = fixture.sample();
+        const sample = harness.sample();
         for (units, 0..) |unit, index| {
             const reading = if (index < case.unit_count_started) unit_reading else null;
             try testing.expectEqual(reading, sample.services.get(unit));
         }
-        try testing.expect(fixture.sampler.cgroup_inotify.state == .reading);
+        try testing.expect(harness.sampler.cgroup_inotify.state == .reading);
     }
 }
 
@@ -1320,78 +1274,78 @@ test "Sampler.queue when the instance cannot open" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
     const rows = files[1..5];
     testStopUnit(rows);
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{ .io = .{ .seed = 1, .inotify_open_fail = true } });
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{ .io = .{ .seed = 1, .inotify_open_fail = true } });
+    defer harness.deinit();
 
-    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
     testStartUnit(rows);
-    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
     testStopUnit(rows);
-    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
     testStartUnit(rows);
-    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
-    try testing.expect(fixture.sampler.cgroup_inotify.state == .closed);
+    try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
+    try testing.expect(harness.sampler.cgroup_inotify.state == .closed);
 
     // The next deadline can watch the folder again.
-    fixture.io.options.inotify_open_fail = false;
-    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
-    try testing.expect(fixture.sampler.cgroup_inotify.state == .reading);
+    harness.io.options.inotify_open_fail = false;
+    try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
+    try testing.expect(harness.sampler.cgroup_inotify.state == .reading);
     // The scan left the open unit its tries.
     // So a stop costs that many failed opens, then no more.
     testStopUnit(rows);
-    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
     for (0..cgroup_open_try_count_max) |_| {
-        try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+        try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
     }
     for (0..2) |_| {
-        const try_counts_remaining = &fixture.sampler.cgroup_open_try_counts_remaining;
+        const try_counts_remaining = &harness.sampler.cgroup_open_try_counts_remaining;
         try testing.expectEqual(0, try_counts_remaining.get(.monad_bft));
-        try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+        try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
     }
-    try testing.expect(fixture.sampler.cgroup_inotify.state == .reading);
+    try testing.expect(harness.sampler.cgroup_inotify.state == .reading);
 }
 
 test "Sampler.complete when the inotify read fails" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
     const rows = files[1..5];
     testStopUnit(rows);
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{});
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
 
     // A buffer smaller than one event fails the read (`fs/notify/inotify/inotify_user.c`).
-    fixture.sampler.cgroup_inotify.buffer = fixture.sampler.cgroup_inotify_buffer[0..15];
+    harness.sampler.cgroup_inotify.buffer = harness.sampler.cgroup_inotify_buffer[0..15];
     // The tries of the startup scan run out.
-    for (0..cgroup_open_try_count_max) |_| _ = fixture.sample();
+    for (0..cgroup_open_try_count_max) |_| _ = harness.sample();
     testStartUnit(rows);
-    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
-    try testing.expect(fixture.sampler.cgroup_inotify.state == .closed);
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
+    try testing.expect(harness.sampler.cgroup_inotify.state == .closed);
     // The next deadline watches again, and its scan finds the unit.
-    fixture.sampler.cgroup_inotify.buffer = &fixture.sampler.cgroup_inotify_buffer;
-    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
-    try testing.expect(fixture.sampler.cgroup_inotify.state == .reading);
+    harness.sampler.cgroup_inotify.buffer = &harness.sampler.cgroup_inotify_buffer;
+    try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
+    try testing.expect(harness.sampler.cgroup_inotify.state == .reading);
     testStopUnit(rows);
-    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
-    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
     testStartUnit(rows);
-    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
-    try testing.expect(fixture.sampler.cgroup_inotify.state == .idle);
-    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
+    try testing.expect(harness.sampler.cgroup_inotify.state == .idle);
+    try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
 }
 
 test "Sampler.complete when a read fails while a sibling read runs" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{ .io = .{ .seed = 1, .read_slow = .always } });
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{ .io = .{ .seed = 1, .read_slow = .always } });
+    defer harness.deinit();
 
     // The three reads of the first tick are slow, and a wait ends the earliest.
-    _ = fixture.sample();
-    const unit_files = fixture.sampler.getFilesForUnit(.monad_bft);
+    _ = harness.sample();
+    const unit_files = harness.sampler.getFilesForUnit(.monad_bft);
     const done_index = done: for (0..2) |_| {
-        fixture.io.submitAndWait(constants.tick_ms);
-        drain(&fixture.io, &fixture.sampler);
+        harness.io.submitAndWait(constants.tick_ms);
+        harness.drain();
         for (unit_files, 0..) |file, index| {
             if (file.state == .idle) break :done index;
         }
@@ -1399,8 +1353,8 @@ test "Sampler.complete when a read fails while a sibling read runs" {
 
     // The next read of that file fails at once, and the others still run.
     files[2 + done_index].contents = null;
-    fixture.io.options.read_slow = .never;
-    try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
+    harness.io.options.read_slow = .never;
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
     try testing.expect(unit_files[done_index].state == .closed);
     var is_running = false;
     for (unit_files) |file| {
@@ -1409,25 +1363,25 @@ test "Sampler.complete when a read fails while a sibling read runs" {
     }
     try testing.expect(is_running);
     // A running read closes its file when it ends, though the file reads well.
-    finish(&fixture.io, &fixture.sampler);
+    harness.finish();
     for (unit_files) |file| try testing.expect(file.state == .closed);
-    try testing.expectEqual(1, fixture.sampler.cgroup_open_try_counts_remaining.get(.monad_bft));
+    try testing.expectEqual(1, harness.sampler.cgroup_open_try_counts_remaining.get(.monad_bft));
 }
 
 test "Sampler.sample when unit reads are late" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
-    var fixture: SamplerFixture = undefined;
-    fixture.init(&files, .{ .io = .{ .seed = 1, .read_slow = .always } });
-    defer fixture.deinit();
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{ .io = .{ .seed = 1, .read_slow = .always } });
+    defer harness.deinit();
 
     // The files are open and have no value, so the unit is running.
-    try testing.expectEqual(unit_reading_late, fixture.sample().services.get(.monad_bft));
-    try testing.expectEqual(unit_reading_late, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(unit_reading_late, harness.sample().services.get(.monad_bft));
+    try testing.expectEqual(unit_reading_late, harness.sample().services.get(.monad_bft));
     // Sample the late completions before queueing fresh reads.
-    finish(&fixture.io, &fixture.sampler);
-    const late = fixture.sampler.sample(fixture.io.readClockMs());
+    harness.finish();
+    const late = harness.sampler.sample(harness.io.readClockMs());
     try testing.expectEqual(unit_reading_late, late.services.get(.monad_bft));
-    try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
+    try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
 }
 
 test "Sampler.sample when the memory.stat file fills the buffer" {
@@ -1442,11 +1396,11 @@ test "Sampler.sample when the memory.stat file fills the buffer" {
     for (cases) |case| {
         var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
         files[3].contents = fillText(&text_buffer, case.size, unit_memory_stat_text);
-        var fixture: SamplerFixture = undefined;
-        fixture.init(&files, .{});
-        defer fixture.deinit();
+        var harness: SamplerHarness = undefined;
+        harness.init(&files, .{});
+        defer harness.deinit();
 
-        const reading = fixture.sample().services.get(.monad_bft).?;
+        const reading = harness.sample().services.get(.monad_bft).?;
         try testing.expectEqual(case.memory_stat, reading.memory_stat);
     }
 }
@@ -1488,52 +1442,52 @@ fn expectMetrics(response: ?metrics.Response) !void {
 }
 
 /// This keeps the connection and its buffers at the same address throughout a test.
-const ConnectionFixture = struct {
+const ConnectionHarness = struct {
     io: IO,
     connection: Connection,
 
     /// This makes a fake kernel whose server sends `metrics_response_text`.
-    fn init(fixture: *ConnectionFixture, options: io_simulated.Options) void {
-        fixture.io = IO.init(&.{}, options);
-        fixture.io.server = .{ .response = metrics_response_text };
-        fixture.connection.init(metrics_port);
+    fn init(harness: *ConnectionHarness, options: io_simulated.Options) void {
+        harness.io = IO.init(&.{}, options);
+        harness.io.server = .{ .response = metrics_response_text };
+        harness.connection.init(metrics_port);
     }
 
     /// This cancels the operation in flight, so the socket can close.
-    fn deinit(fixture: *ConnectionFixture) void {
-        const io = &fixture.io;
+    fn deinit(harness: *ConnectionHarness) void {
+        const io = &harness.io;
         io.options.submit_partial = .never;
-        fixture.complete();
-        switch (fixture.connection.state) {
+        harness.complete();
+        switch (harness.connection.state) {
             .closed, .idle => {},
             .connecting, .sending, .receiving, .closing => {
-                fixture.connection.queue(io, io.readClockMs());
-                fixture.complete();
+                harness.connection.queue(io, io.readClockMs());
+                harness.complete();
             },
         }
-        fixture.connection.deinit(io);
+        harness.connection.deinit(io);
         io.deinit();
     }
 
     /// This runs one tick as the loop will: wait, complete, take, then queue.
-    fn request(fixture: *ConnectionFixture) ?metrics.Response {
-        const io = &fixture.io;
+    fn request(harness: *ConnectionHarness) ?metrics.Response {
+        const io = &harness.io;
         io.submitAndWait(constants.tick_ms);
-        fixture.complete();
+        harness.complete();
         const time_ms = io.readClockMs();
-        const response = fixture.connection.take(time_ms);
-        fixture.connection.queue(io, time_ms);
-        fixture.complete();
+        const response = harness.connection.take(time_ms);
+        harness.connection.queue(io, time_ms);
+        harness.complete();
         return response;
     }
 
     /// This submits, and completes until no completion is ready.
-    fn complete(fixture: *ConnectionFixture) void {
+    fn complete(harness: *ConnectionHarness) void {
         // At most a connect, a send and `receive_count_max` receives complete, then none is ready.
         for (0..receive_count_max + 3) |_| {
-            fixture.io.submit();
-            const completion = fixture.io.take() orelse return;
-            fixture.connection.complete(&fixture.io, completion);
+            harness.io.submit();
+            const completion = harness.io.take() orelse return;
+            harness.connection.complete(&harness.io, completion);
         }
         unreachable;
     }
@@ -1558,28 +1512,28 @@ test "Connection.init" {
 }
 
 test "Connection.deinit" {
-    var fixture: ConnectionFixture = undefined;
-    fixture.init(.{ .seed = 1 });
-    try testing.expectEqual(null, fixture.request());
-    try testing.expect(fixture.connection.state == .idle);
-    fixture.connection.deinit(&fixture.io);
-    try testing.expectEqual(null, fixture.io.socket);
+    var harness: ConnectionHarness = undefined;
+    harness.init(.{ .seed = 1 });
+    try testing.expectEqual(null, harness.request());
+    try testing.expect(harness.connection.state == .idle);
+    harness.connection.deinit(&harness.io);
+    try testing.expectEqual(null, harness.io.socket);
     // A closed connection has no socket to close.
-    fixture.connection.init(metrics_port);
-    fixture.connection.deinit(&fixture.io);
-    fixture.io.deinit();
+    harness.connection.init(metrics_port);
+    harness.connection.deinit(&harness.io);
+    harness.io.deinit();
 }
 
 test "Connection.take" {
-    var fixture: ConnectionFixture = undefined;
-    fixture.init(.{ .seed = 1 });
-    defer fixture.deinit();
+    var harness: ConnectionHarness = undefined;
+    harness.init(.{ .seed = 1 });
+    defer harness.deinit();
 
     // The response of the last tick is taken once.
-    try testing.expectEqual(null, fixture.request());
-    const time_ms = fixture.io.readClockMs();
-    try expectMetrics(fixture.connection.take(time_ms));
-    try testing.expectEqual(null, fixture.connection.take(time_ms));
+    try testing.expectEqual(null, harness.request());
+    const time_ms = harness.io.readClockMs();
+    try expectMetrics(harness.connection.take(time_ms));
+    try testing.expectEqual(null, harness.connection.take(time_ms));
 }
 
 test "Connection.take when the response is old" {
@@ -1589,47 +1543,47 @@ test "Connection.take when the response is old" {
         .{ .age_ms = 3 * constants.tick_ms + 1, .is_taken = false },
     };
     for (cases) |case| {
-        var fixture: ConnectionFixture = undefined;
-        fixture.init(.{ .seed = 1 });
-        defer fixture.deinit();
+        var harness: ConnectionHarness = undefined;
+        harness.init(.{ .seed = 1 });
+        defer harness.deinit();
 
-        try testing.expectEqual(null, fixture.request());
-        const response = fixture.connection.take(fixture.io.readClockMs() + case.age_ms);
+        try testing.expectEqual(null, harness.request());
+        const response = harness.connection.take(harness.io.readClockMs() + case.age_ms);
         try testing.expectEqual(case.is_taken, response != null);
         // The socket stays open for the next request.
-        try testing.expect(fixture.connection.state == .idle);
-        try testing.expectEqual(null, fixture.request());
-        try expectMetrics(fixture.request());
+        try testing.expect(harness.connection.state == .idle);
+        try testing.expectEqual(null, harness.request());
+        try expectMetrics(harness.request());
     }
 }
 
 test "Connection.queue" {
-    var fixture: ConnectionFixture = undefined;
-    fixture.init(.{ .seed = 1 });
-    defer fixture.deinit();
+    var harness: ConnectionHarness = undefined;
+    harness.init(.{ .seed = 1 });
+    defer harness.deinit();
 
     // The first tick connects, and each later tick sends on the same socket.
-    try testing.expectEqual(null, fixture.request());
-    const state = fixture.connection.state;
+    try testing.expectEqual(null, harness.request());
+    const state = harness.connection.state;
     try testing.expect(state == .idle);
     for (0..2) |_| {
-        try expectMetrics(fixture.request());
-        try testing.expectEqual(state, fixture.connection.state);
+        try expectMetrics(harness.request());
+        try testing.expectEqual(state, harness.connection.state);
     }
-    try testing.expectEqual(3 * metrics_response_text.len, fixture.io.socket.?.replied_size);
+    try testing.expectEqual(3 * metrics_response_text.len, harness.io.socket.?.replied_size);
 }
 
 test "Connection.queue when the socket cannot open" {
-    var fixture: ConnectionFixture = undefined;
-    fixture.init(.{ .seed = 1, .socket_fail = .always });
-    defer fixture.deinit();
+    var harness: ConnectionHarness = undefined;
+    harness.init(.{ .seed = 1, .socket_fail = .always });
+    defer harness.deinit();
 
-    try testing.expectEqual(null, fixture.request());
-    try testing.expect(fixture.connection.state == .closed);
+    try testing.expectEqual(null, harness.request());
+    try testing.expect(harness.connection.state == .closed);
     // The next tick tries again.
-    fixture.io.options.socket_fail = .never;
-    try testing.expectEqual(null, fixture.request());
-    try expectMetrics(fixture.request());
+    harness.io.options.socket_fail = .never;
+    try testing.expectEqual(null, harness.request());
+    try expectMetrics(harness.request());
 }
 
 test "Connection.queue when the request is late" {
@@ -1639,32 +1593,32 @@ test "Connection.queue when the request is late" {
         .{ .server = .{ .response = "" }, .state = .receiving },
     };
     for (cases) |case| {
-        var fixture: ConnectionFixture = undefined;
-        fixture.init(.{ .seed = 1 });
-        defer fixture.deinit();
-        fixture.io.server = case.server;
+        var harness: ConnectionHarness = undefined;
+        harness.init(.{ .seed = 1 });
+        defer harness.deinit();
+        harness.io.server = case.server;
 
-        try testing.expectEqual(null, fixture.request());
-        try testing.expectEqual(case.state, std.meta.activeTag(fixture.connection.state));
+        try testing.expectEqual(null, harness.request());
+        try testing.expectEqual(case.state, std.meta.activeTag(harness.connection.state));
         // The next tick cancels the request, and its completion closes the socket.
-        try testing.expectEqual(null, fixture.request());
-        try testing.expect(fixture.connection.state == .closed);
-        try testing.expectEqual(null, fixture.io.socket);
+        try testing.expectEqual(null, harness.request());
+        try testing.expect(harness.connection.state == .closed);
+        try testing.expectEqual(null, harness.io.socket);
         // The tick after connects again.
-        fixture.io.server = .{ .response = metrics_response_text };
-        try testing.expectEqual(null, fixture.request());
-        try expectMetrics(fixture.request());
+        harness.io.server = .{ .response = metrics_response_text };
+        try testing.expectEqual(null, harness.request());
+        try expectMetrics(harness.request());
     }
 }
 
 test "Connection.queue when the kernel has not taken the request" {
     // The cancel finds the connect, or the send, still queued.
     for ([_]bool{ false, true }) |is_connected| {
-        var fixture: ConnectionFixture = undefined;
-        fixture.init(.{ .seed = 1 });
-        defer fixture.deinit();
-        const io = &fixture.io;
-        const connection = &fixture.connection;
+        var harness: ConnectionHarness = undefined;
+        harness.init(.{ .seed = 1 });
+        defer harness.deinit();
+        const io = &harness.io;
+        const connection = &harness.connection;
 
         const time_ms = io.readClockMs();
         connection.queue(io, time_ms);
@@ -1674,7 +1628,7 @@ test "Connection.queue when the kernel has not taken the request" {
         }
         // With one request queued, the kernel takes none.
         io.options.submit_partial = .always;
-        fixture.complete();
+        harness.complete();
         try testing.expectEqual(1, io.queued_count);
         // Each tick cancels again, and finds nothing.
         for (0..2) |_| {
@@ -1684,11 +1638,11 @@ test "Connection.queue when the kernel has not taken the request" {
         }
         // The request is done once the kernel takes it, and its completion closes the socket.
         io.options.submit_partial = .never;
-        fixture.complete();
+        harness.complete();
         try testing.expect(connection.state == .closed);
         try testing.expectEqual(null, io.socket);
-        try testing.expectEqual(null, fixture.request());
-        try expectMetrics(fixture.request());
+        try testing.expectEqual(null, harness.request());
+        try expectMetrics(harness.request());
     }
 }
 
@@ -1706,8 +1660,8 @@ test "Connection.queue when the faults are random" {
         .{ .response = response_text_not_found },
     };
     for (seeds) |seed| {
-        var fixture: ConnectionFixture = undefined;
-        fixture.init(.{
+        var harness: ConnectionHarness = undefined;
+        harness.init(.{
             .seed = seed,
             .socket_fail = rare,
             .connect_slow = rare,
@@ -1717,14 +1671,14 @@ test "Connection.queue when the faults are random" {
             .wait_late = rare,
             .clock_jump = rare,
         });
-        defer fixture.deinit();
+        defer harness.deinit();
 
         // A new server takes effect at the next connect.
         var generator: std.Random.DefaultPrng = .init(seed);
         var value_count: u32 = 0;
         for (0..tick_count) |_| {
-            fixture.io.server = servers[generator.random().uintLessThan(usize, servers.len)];
-            const response = fixture.request() orelse continue;
+            harness.io.server = servers[generator.random().uintLessThan(usize, servers.len)];
+            const response = harness.request() orelse continue;
             try expectMetrics(response);
             value_count += 1;
         }
@@ -1734,14 +1688,14 @@ test "Connection.queue when the faults are random" {
 }
 
 test "Connection.complete" {
-    var fixture: ConnectionFixture = undefined;
-    fixture.init(.{ .seed = 1 });
-    defer fixture.deinit();
+    var harness: ConnectionHarness = undefined;
+    harness.init(.{ .seed = 1 });
+    defer harness.deinit();
 
     // The response comes in 3 pieces.
-    fixture.io.server.piece_size_max = metrics_response_text.len / 3 + 1;
-    try testing.expectEqual(null, fixture.request());
-    try expectMetrics(fixture.request());
+    harness.io.server.piece_size_max = metrics_response_text.len / 3 + 1;
+    try testing.expectEqual(null, harness.request());
+    try expectMetrics(harness.request());
 }
 
 test "Connection.complete when the response has 256 pieces" {
@@ -1754,15 +1708,15 @@ test "Connection.complete when the response has 256 pieces" {
     var text_buffer: [constants.response_size_max]u8 = undefined;
     const text = fillResponseText(&text_buffer);
     for (cases) |case| {
-        var fixture: ConnectionFixture = undefined;
-        fixture.init(.{ .seed = 1 });
-        defer fixture.deinit();
-        fixture.io.server = .{ .response = text, .piece_size_max = case.piece_size_max };
+        var harness: ConnectionHarness = undefined;
+        harness.init(.{ .seed = 1 });
+        defer harness.deinit();
+        harness.io.server = .{ .response = text, .piece_size_max = case.piece_size_max };
 
-        try testing.expectEqual(null, fixture.request());
-        try testing.expectEqual(case.is_whole, fixture.connection.state == .idle);
-        try testing.expectEqual(!case.is_whole, fixture.connection.state == .closed);
-        try testing.expectEqual(case.is_whole, fixture.request() != null);
+        try testing.expectEqual(null, harness.request());
+        try testing.expectEqual(case.is_whole, harness.connection.state == .idle);
+        try testing.expectEqual(!case.is_whole, harness.connection.state == .closed);
+        try testing.expectEqual(case.is_whole, harness.request() != null);
     }
 }
 
@@ -1793,36 +1747,36 @@ test "Connection.complete when the server fails" {
         .{ .response = header_too_big },
         .{ .response = metrics.buildResponseText(body_no_uptime) },
     }) |server| {
-        var fixture: ConnectionFixture = undefined;
-        fixture.init(.{ .seed = 1 });
-        defer fixture.deinit();
-        fixture.io.server = server;
+        var harness: ConnectionHarness = undefined;
+        harness.init(.{ .seed = 1 });
+        defer harness.deinit();
+        harness.io.server = server;
 
-        try testing.expectEqual(null, fixture.request());
-        try testing.expect(fixture.connection.state == .closed);
-        try testing.expectEqual(null, fixture.io.socket);
+        try testing.expectEqual(null, harness.request());
+        try testing.expect(harness.connection.state == .closed);
+        try testing.expectEqual(null, harness.io.socket);
         // A good server gives a value from the next connect.
-        fixture.io.server = .{ .response = metrics_response_text };
-        try testing.expectEqual(null, fixture.request());
-        try expectMetrics(fixture.request());
+        harness.io.server = .{ .response = metrics_response_text };
+        try testing.expectEqual(null, harness.request());
+        try expectMetrics(harness.request());
     }
 }
 
 test "Connection.complete when the server closes an idle connection" {
     // The server ends after its first response, by a close or a reset.
     for ([_]bool{ false, true }) |reset| {
-        var fixture: ConnectionFixture = undefined;
-        fixture.init(.{ .seed = 1 });
-        defer fixture.deinit();
+        var harness: ConnectionHarness = undefined;
+        harness.init(.{ .seed = 1 });
+        defer harness.deinit();
         const end: FakeServer.End = .{ .size = metrics_response_text.len, .reset = reset };
-        fixture.io.server = .{ .response = metrics_response_text, .end = end };
+        harness.io.server = .{ .response = metrics_response_text, .end = end };
 
-        try testing.expectEqual(null, fixture.request());
+        try testing.expectEqual(null, harness.request());
         // The next request finds the end, so the socket closes.
-        try expectMetrics(fixture.request());
-        try testing.expect(fixture.connection.state == .closed);
+        try expectMetrics(harness.request());
+        try testing.expect(harness.connection.state == .closed);
         // The tick after connects again.
-        try testing.expectEqual(null, fixture.request());
-        try expectMetrics(fixture.request());
+        try testing.expectEqual(null, harness.request());
+        try expectMetrics(harness.request());
     }
 }
