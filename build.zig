@@ -43,11 +43,11 @@ fn addMontopSteps(b: *std.Build, target: std.Build.ResolvedTarget) void {
             .optimize = .ReleaseSafe,
             // This removes thread-safety overhead.
             .single_threaded = true,
+            // This removes the debug info for reproducibility.
+            .strip = true,
         }),
     });
     addBuildZon(b, montop.root_module);
-    // This compresses the debug info to save space.
-    montop.compress_debug_sections = .zlib;
     b.installArtifact(montop);
 
     b.step("run", "Run montop").dependOn(&b.addRunArtifact(montop).step);
