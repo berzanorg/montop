@@ -17,6 +17,8 @@
   in {
     packages = eachSystem (
       pkgs: let
+        version = "0.0.0";
+        buildZon = builtins.readFile ./build.zig.zon;
         # This compiles the build runner once, so builds reuse it.
         zigCache =
           pkgs.runCommandWith {
@@ -32,7 +34,8 @@
 
         montop = pkgs.stdenvNoCC.mkDerivation {
           pname = "montop";
-          version = "0.0.0";
+          # This checks that build.zig.zon has the same version.
+          version = assert lib.hasInfix ''.version = "${version}",'' buildZon; version;
 
           src = lib.fileset.toSource {
             root = ./.;
