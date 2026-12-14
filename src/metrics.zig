@@ -258,12 +258,9 @@ pub const MetricValue = struct { metric: Metric, value: ?u64 };
 /// This builds a test response from `values`, with the uptime that every response has.
 pub fn buildResponse(values: []const MetricValue) Response {
     var metrics: Metrics = .empty;
-    metrics.values.set(.monad_total_uptime_us, 1);
-    metrics.present.insert(.monad_total_uptime_us);
+    metrics.set(.monad_total_uptime_us, 1);
     for (values) |metric_value| {
-        const value = metric_value.value orelse continue;
-        metrics.values.set(metric_value.metric, value);
-        metrics.present.insert(metric_value.metric);
+        metrics.set(metric_value.metric, metric_value.value orelse continue);
     }
     return .{ .metrics = metrics, .chain = .mainnet, .service_version = null };
 }
