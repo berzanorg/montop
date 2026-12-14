@@ -29,8 +29,7 @@ const SamplerHarness = @import("simulator.zig").SamplerHarness;
 const Command = @import("simulator.zig").Command;
 const testing = std.testing;
 
-/// These are the seeds that `zig build test` runs.
-/// Together they reach every case that `Simulator.step` counts.
+/// Together the seeds reach every case that `Simulator.step` counts.
 const seeds = [_]u64{ 1, 2, 3, 4, 9, 10, 11, 12 };
 
 /// This is enough ticks for a file to go and come back in some seed.
@@ -48,7 +47,6 @@ test "Simulator.step" {
             @field(coverage, name) += @field(simulator.coverage, name);
         }
     }
-    // Together the seeds reach every case below.
     inline for (comptime std.meta.fieldNames(Coverage)) |name| {
         try testing.expect(@field(coverage, name) > 0);
     }
@@ -67,8 +65,7 @@ test "Simulator.calculateExpectedProcStat" {
     try testing.expectEqual(parsed.time_ticks_busy + 1, whole.time_ticks_busy);
     try testing.expectEqual(parsed.time_ticks_total + 1, whole.time_ticks_total);
     try testing.expectEqual(parsed.cpu_time_ticks_busy[0].? + 1, whole.cpu_time_ticks_busy[0].?);
-    // A text 1 byte short lacks only the last newline.
-    // It gives the parser's value.
+    // A text 1 byte short lacks only the last newline, so it gives the parser's value.
     try testing.expectEqual(parsed, simulator.calculateExpectedProcStat(text[0 .. text.len - 1]));
 }
 
@@ -171,7 +168,6 @@ test "Command.fromArguments when the seed is bad" {
     }
 }
 
-/// These are `/proc/stat` texts of one CPU on two ticks.
 const proc_stat_text =
     \\cpu  1 2 3 4 5 6 7 8 9 10
     \\cpu0 1 2 3 4 5 6 7 8 9 10
@@ -209,8 +205,7 @@ const meminfo_text = buildMeminfoText(261896);
 const free_hugepages_2mib_path = "/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages";
 const free_hugepages_1gib_path = "/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages";
 
-/// This is the node of the Triedb disk.
-/// Its contents only show that it exists.
+/// Its contents only show that the node exists.
 const triedb_device_file: FakeFile = .{
     .path = "/dev/triedb",
     .contents = "",
@@ -226,21 +221,16 @@ const disk_stat_text_later = "200 0 1600 60 40 0 320 80 0 90 140 0 0 0 0 0 0\n";
 const disk_stat = triedb.parseDiskStat(disk_stat_text).?;
 const disk_stat_later = triedb.parseDiskStat(disk_stat_text_later).?;
 
-/// This is a default route line through the interface, with metric 100.
 fn buildRouteLineDefault(comptime interface_name: []const u8) []const u8 {
     return interface_name ++ "\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0";
 }
 
-/// This is a local route line, which is not a default route.
 const route_line_local = "enp4s0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0";
 
-/// This is `/proc/net/route` with the default route through `enp4s0`.
 const route_text = network.buildRouteText(&.{buildRouteLineDefault("enp4s0")});
 
-/// This is `/proc/net/route` with only a local route, so no default route.
 const route_text_no_default = network.buildRouteText(&.{route_line_local});
 
-/// This is one read of a long `/proc/net/route`, which ends before the record that fills the page.
 const route_text_cut = text: {
     var lines: [30][]const u8 = @splat(route_line_local);
     lines[0] = buildRouteLineDefault("enp4s0");
@@ -405,17 +395,12 @@ test "Sampler.sample when the file is gone" {
     try testing.expectEqual(proc_stat, harness.sample().proc_stat);
     files[0].contents = null;
     try testing.expectEqual(null, harness.sample().proc_stat);
-    // A file made again at the path is a new file.
-    // The old file number never reads it.
+    // A file made again at the path is new, so the old file number never reads it.
     files[0].contents = proc_stat_text;
     files[0].replace_count = 1;
     try testing.expectEqual(null, harness.sample().proc_stat);
 }
 
-/// This makes a CPUID table.
-/// Its first row gives the highest extended leaf.
-/// The other rows hold the brand.
-/// Zeros fill the rest of the brand.
 fn buildCpuidLeaves(leaf_max: u32, brand: []const u8) [4]FakeCpuidLeaf {
     assert(brand.len <= cpu.brand_size_max);
     var text: [cpu.brand_size_max]u8 = @splat(0);
@@ -426,7 +411,6 @@ fn buildCpuidLeaves(leaf_max: u32, brand: []const u8) [4]FakeCpuidLeaf {
         .registers = .{ .eax = leaf_max, .ebx = 0, .ecx = 0, .edx = 0 },
     };
     for (leaves[1..], 0..) |*leaf, index| {
-        // Each register holds 4 bytes of the brand, the first in its low byte.
         const bytes = text[index * 16 ..][0..16];
         leaf.* = .{
             .leaf = 0x80000002 + @as(u32, @intCast(index)),
@@ -444,11 +428,8 @@ fn buildCpuidLeaves(leaf_max: u32, brand: []const u8) [4]FakeCpuidLeaf {
 test "Sampler.init" {
     const brand = "AMD Ryzen 9 9955HX 16-Core Processor";
     const spaces: [cpu.brand_size_max]u8 = @splat(' ');
-    // This brand fills all 48 bytes.
-    // Its model is only its last byte.
-    // The case fails if the sampler loses that byte.
+    // Its model is only its last byte, so the case fails if the sampler loses that byte.
     const brand_last: [cpu.brand_size_max]u8 = "AMD".* ++ spaces[4..].* ++ "X".*;
-    // This checks the byte order.
     // The low byte of `eax` holds the `A` of `AMD `.
     try testing.expectEqual(0x20444d41, buildCpuidLeaves(0x80000004, brand)[1].registers.eax);
     const cases = [_]struct { leaf_max: u32, brand: []const u8, cpu_model: ?[]const u8 }{
@@ -456,7 +437,6 @@ test "Sampler.init" {
         .{ .leaf_max = 0x80000003, .brand = brand, .cpu_model = null },
         .{ .leaf_max = 0x80000008, .brand = brand, .cpu_model = "Ryzen 9 9955HX" },
         .{ .leaf_max = 0x80000004, .brand = &brand_last, .cpu_model = "X" },
-        // Another vendor gives no model.
         .{
             .leaf_max = 0x80000004,
             .brand = "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
@@ -464,8 +444,7 @@ test "Sampler.init" {
         },
         .{ .leaf_max = 0x80000004, .brand = "", .cpu_model = null },
         .{ .leaf_max = 0x80000004, .brand = &spaces, .cpu_model = null },
-        // This gives 0 in every register.
-        // The real IO gives the same on a CPU that is not x86_64.
+        // The real IO gives 0 in every register on a CPU that is not x86_64.
         .{ .leaf_max = 0, .brand = "", .cpu_model = null },
     };
     for (cases) |case| {
@@ -479,7 +458,6 @@ test "Sampler.init" {
     }
 }
 
-/// This makes a CPUID table whose leaf 1 gives the CPU signature in `eax`.
 fn buildSignatureLeaves(signature: u32) [1]FakeCpuidLeaf {
     return .{.{ .leaf = 1, .registers = .{ .eax = signature, .ebx = 0, .ecx = 0, .edx = 0 } }};
 }
@@ -487,7 +465,6 @@ fn buildSignatureLeaves(signature: u32) [1]FakeCpuidLeaf {
 /// This is the CPU signature of family 19h, base family 0xf plus extended family 0xa.
 const signature_family_19h = 0x00a00f00;
 
-/// This makes the temperature file of one hwmon device of k10temp at `0000:00:18.3`.
 fn buildCpuTemperature(comptime options: struct { hwmon: usize, contents: ?[]const u8 }) FakeFile {
     return .{
         .path = std.fmt.comptimePrint(
@@ -504,8 +481,7 @@ test "Sampler.init when the CPU family varies" {
         // This is family 18h, base family 0xf plus extended family 9.
         .{ .signature = 0x00900f00, .temperature_millicelsius = null },
         .{ .signature = signature_family_19h, .temperature_millicelsius = 45125 },
-        // This is family 8Fh, base family 0xf plus extended family 0x80.
-        // It sets bit 27, the highest bit of the extended family.
+        // This is family 8Fh, base family 0xf plus extended family 0x80, the field's highest bit.
         .{ .signature = 0x08000f00, .temperature_millicelsius = 45125 },
     };
     for (cases) |case| {
@@ -521,8 +497,7 @@ test "Sampler.init when the CPU family varies" {
 
 test "Sampler.init when the k10temp files vary" {
     comptime assert(hwmon_count_max == 128);
-    // Only the file that the sampler must read holds 45125.
-    // So a case fails when the sampler reads another file.
+    // Only the file that the sampler must read holds 45125, so a wrong read fails.
     const temperature = "45125\n";
     // The fake kernel opens a folder like a file.
     const k10temp_node_1: FakeFile = .{
@@ -569,13 +544,11 @@ test "Sampler.init when the k10temp files vary" {
     }
 }
 
-/// This is the cpufreq driver file of a machine with `amd-pstate-epp`.
 const cpufreq_driver_file: FakeFile = .{
     .path = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver",
     .contents = "amd-pstate-epp\n",
 };
 
-/// This makes the minimum and current frequency files of one CPU.
 /// A `null` file is missing.
 fn buildCpufreqFiles(comptime options: struct {
     cpu: u32,
@@ -670,8 +643,8 @@ test "Sampler.init when CPUs are offline" {
         .scaling_cur_freq = "3300000\n",
     }) ++ buildCpufreqFiles(.{
         .cpu = 4,
-        // This file gives no value, as when the CPU goes offline between the two reads.
         .scaling_min_freq = "1440000\n",
+        // This file gives no value, as when the CPU goes offline between the two reads.
         .cpuinfo_min_freq = null,
         .scaling_cur_freq = "3400000\n",
     }) ++ buildCpufreqFiles(.{
@@ -821,7 +794,6 @@ test "Sampler.init when a free_hugepages file is missing" {
 }
 
 test "Sampler.init when the Triedb disk is missing" {
-    // The cases have no node, a node that is not a block device, and no `stat` file.
     const device_number = triedb_device_file.device_number;
     const cases = [_]struct {
         device_contents: ?[]const u8,
@@ -856,7 +828,6 @@ test "Sampler.init when the Triedb disk is missing" {
 }
 
 test "Sampler.init when the default route or the net dev file is missing" {
-    // The cases have no route file, no default route, and no `/proc/net/dev`.
     const cases = [_]struct { route_contents: ?[]const u8, net_dev_contents: ?[]const u8 }{
         .{ .route_contents = null, .net_dev_contents = net_dev_text },
         .{ .route_contents = route_text_no_default, .net_dev_contents = net_dev_text },
@@ -995,7 +966,6 @@ const unit_reading_late: UnitReading = .{
     .thread_count = null,
 };
 
-/// This makes the folder of a running unit, then its `cpu.stat`, `memory.stat` and `pids.current`.
 /// The tables of the tests hold `system.slice`, then these 4 rows for each unit.
 fn buildFakeFilesForUnit(comptime unit: Unit) [4]FakeFile {
     const folder = comptime std.fmt.comptimePrint(
@@ -1104,7 +1074,7 @@ test "Sampler.queue when a folder that is not a unit starts" {
     try testing.expect(harness.sampler.cgroup_inotify.state == .reading);
     files[1].contents = "";
     files[1].replace_count += 1;
-    // The event ends the read, and no unit gets a try.
+    // The event ends the read. No unit gets a try.
     const sample = harness.sample();
     try testing.expect(harness.sampler.cgroup_inotify.state == .idle);
     const try_counts_remaining = &harness.sampler.cgroup_open_try_counts_remaining;
@@ -1128,13 +1098,12 @@ test "Sampler.complete when a read fails" {
     for (harness.sampler.getFilesForUnit(.monad_bft)) |file| {
         try testing.expect(file.state == .closed);
     }
-    // The one open try at the next deadline fails, and it leaves no file open.
+    // The one open try at the next deadline fails, so no file stays open.
     try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
     for (harness.sampler.getFilesForUnit(.monad_bft)) |file| {
         try testing.expect(file.state == .closed);
     }
-    // The failed read gave only that one try.
-    // The file that comes back stays unread.
+    // The failed read gave only that one try, so the file that comes back stays unread.
     files[4].contents = unit_pids_current_text;
     try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
 }
@@ -1148,7 +1117,7 @@ test "Sampler.queue when a unit restarts" {
     try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
     testStartUnit(files[1..5]);
     files[2].contents = "usage_usec 5\n";
-    // The old files fail to read, and the next deadline opens the new ones.
+    // The old files fail to read, so the next deadline opens the new ones.
     try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
     const reading = harness.sample().services.get(.monad_bft).?;
     try testing.expectEqual(5, reading.usage_usec);
@@ -1165,8 +1134,7 @@ test "Sampler.queue when a unit restarts after its reads" {
     try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
     testStartUnit(rows);
     rows[3].contents = null;
-    // The event comes while the old files are open.
-    // The unit gets all its tries.
+    // The event gives the unit all its tries, even while the old files are open.
     harness.io.submit();
     harness.drain();
     const try_counts_remaining = &harness.sampler.cgroup_open_try_counts_remaining;
@@ -1204,8 +1172,7 @@ test "Sampler.queue when a unit restarts without an event" {
 }
 
 test "Sampler.queue when a file is missing" {
-    // The file comes after 3 failed tries, and the 4th try opens it.
-    // Or it comes after 4 failed tries, and no 5th try happens.
+    // The 4th try is the last, so a file that comes after it stays unread.
     const cases = [_]struct { try_count_failed: u32, reading: ?UnitReading }{
         .{ .try_count_failed = 3, .reading = unit_reading },
         .{ .try_count_failed = 4, .reading = null },
@@ -1237,7 +1204,7 @@ test "Sampler.queue when a file is missing" {
 }
 
 test "Sampler.queue when the event queue overflows" {
-    // The fake queues 4 folders, and the 5th makes the overflow event.
+    // The fake queues 4 folders, so the 5th makes the overflow event.
     comptime assert(io_simulated.inotify_event_count_max == 4);
     const cases = [_]struct { unit_count_started: u32, is_closed: bool }{
         .{ .unit_count_started = 4, .is_closed = false },
@@ -1291,8 +1258,7 @@ test "Sampler.queue when the instance cannot open" {
     harness.io.options.inotify_open_fail = false;
     try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
     try testing.expect(harness.sampler.cgroup_inotify.state == .reading);
-    // The scan left the open unit its tries.
-    // So a stop costs that many failed opens, then no more.
+    // The scan left the open unit its tries, so a stop costs that many failed opens.
     testStopUnit(rows);
     try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
     for (0..cgroup_open_try_count_max) |_| {
@@ -1321,7 +1287,7 @@ test "Sampler.complete when the inotify read fails" {
     testStartUnit(rows);
     try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
     try testing.expect(harness.sampler.cgroup_inotify.state == .closed);
-    // The next deadline watches again, and its scan finds the unit.
+    // The next deadline watches again, so its scan finds the unit.
     harness.sampler.cgroup_inotify.buffer = &harness.sampler.cgroup_inotify_buffer;
     try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
     try testing.expect(harness.sampler.cgroup_inotify.state == .reading);
@@ -1340,7 +1306,7 @@ test "Sampler.complete when a read fails while a sibling read runs" {
     harness.init(&files, .{ .io = .{ .seed = 1, .read_slow = .always } });
     defer harness.deinit();
 
-    // The three reads of the first tick are slow, and a wait ends the earliest.
+    // The three reads of the first tick are slow. A wait ends the earliest.
     _ = harness.sample();
     const unit_files = harness.sampler.getFilesForUnit(.monad_bft);
     const done_index = done: for (0..2) |_| {
@@ -1351,7 +1317,7 @@ test "Sampler.complete when a read fails while a sibling read runs" {
         }
     } else return error.TestUnexpectedResult;
 
-    // The next read of that file fails at once, and the others still run.
+    // The next read of that file fails at once. The others still run.
     files[2 + done_index].contents = null;
     harness.io.options.read_slow = .never;
     try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
@@ -1407,7 +1373,7 @@ test "Sampler.sample when the memory.stat file fills the buffer" {
 
 const metrics_port = (FakeServer{}).port;
 
-/// This is a body with the uptime, which every response needs, and one more value.
+/// Every response needs the uptime.
 const metrics_body =
     \\monad_total_uptime_us 412328239137
     \\monad_execution_ledger_block_num 126006777
@@ -1418,12 +1384,11 @@ const metrics_response_text = metrics.buildResponseText(metrics_body);
 
 const response_text_not_found = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
 
-/// This is the header of `fillResponseText`, with six digits for any content length.
+/// The padding to six digits keeps the header size the same for any content length.
 const response_header_format = "HTTP/1.1 200 OK\r\ncontent-length: {d: >6}\r\n\r\n";
 
 const response_header_size = std.fmt.comptimePrint(response_header_format, .{0}).len;
 
-/// This fills the buffer with a whole response: a line of `x`, then `metrics_body`.
 fn fillResponseText(buffer: []u8) []const u8 {
     const body_size = buffer.len - response_header_size;
     assert(body_size < 1_000_000);
@@ -1433,7 +1398,6 @@ fn fillResponseText(buffer: []u8) []const u8 {
     return buffer;
 }
 
-/// This checks that a response holds the values of `metrics_body`.
 fn expectMetrics(response: ?metrics.Response) !void {
     try testing.expect(response != null);
     const response_metrics = response.?.metrics;
@@ -1446,7 +1410,6 @@ const ConnectionHarness = struct {
     io: IO,
     connection: Connection,
 
-    /// This makes a fake kernel whose server sends `metrics_response_text`.
     fn init(harness: *ConnectionHarness, options: io_simulated.Options) void {
         harness.io = IO.init(&.{}, options);
         harness.io.server = .{ .response = metrics_response_text };
@@ -1469,7 +1432,7 @@ const ConnectionHarness = struct {
         io.deinit();
     }
 
-    /// This runs one tick as the loop will: wait, complete, take, then queue.
+    /// This runs one tick as the loop will.
     fn request(harness: *ConnectionHarness) ?metrics.Response {
         const io = &harness.io;
         io.submitAndWait(constants.tick_ms);
@@ -1481,7 +1444,6 @@ const ConnectionHarness = struct {
         return response;
     }
 
-    /// This submits, and completes until no completion is ready.
     fn complete(harness: *ConnectionHarness) void {
         // At most a connect, a send and `receive_count_max` receives complete, then none is ready.
         for (0..receive_count_max + 3) |_| {
@@ -1562,7 +1524,7 @@ test "Connection.queue" {
     harness.init(.{ .seed = 1 });
     defer harness.deinit();
 
-    // The first tick connects, and each later tick sends on the same socket.
+    // The first tick connects, so each later tick sends on the same socket.
     try testing.expectEqual(null, harness.request());
     const state = harness.connection.state;
     try testing.expect(state == .idle);
@@ -1600,7 +1562,7 @@ test "Connection.queue when the request is late" {
 
         try testing.expectEqual(null, harness.request());
         try testing.expectEqual(case.state, std.meta.activeTag(harness.connection.state));
-        // The next tick cancels the request, and its completion closes the socket.
+        // The next tick cancels the request, so its completion closes the socket.
         try testing.expectEqual(null, harness.request());
         try testing.expect(harness.connection.state == .closed);
         try testing.expectEqual(null, harness.io.socket);
@@ -1630,13 +1592,13 @@ test "Connection.queue when the kernel has not taken the request" {
         io.options.submit_partial = .always;
         harness.complete();
         try testing.expectEqual(1, io.queued_count);
-        // Each tick cancels again, and finds nothing.
+        // Each tick cancels again but finds nothing.
         for (0..2) |_| {
             connection.queue(io, time_ms);
             try testing.expect(connection.state == .closing);
             try testing.expectEqual(1, io.queued_count);
         }
-        // The request is done once the kernel takes it, and its completion closes the socket.
+        // The request is done once the kernel takes it. Its completion closes the socket.
         io.options.submit_partial = .never;
         harness.complete();
         try testing.expect(connection.state == .closed);
@@ -1700,7 +1662,7 @@ test "Connection.complete" {
 
 test "Connection.complete when the response has 256 pieces" {
     comptime assert(receive_count_max == 256);
-    // Pieces of 1,024 bytes fill the largest response in 256 pieces, and of 1,023 in 257.
+    // The largest response takes 256 pieces of 1,024 bytes, so pieces of 1,023 need one too many.
     const cases = [_]struct { piece_size_max: u32, is_whole: bool }{
         .{ .piece_size_max = 1024, .is_whole = true },
         .{ .piece_size_max = 1023, .is_whole = false },
@@ -1723,13 +1685,11 @@ test "Connection.complete when the response has 256 pieces" {
 test "Connection.complete when the server fails" {
     const ok = "HTTP/1.1 200 OK\r\n";
     const text = metrics_response_text;
-    // The server ends at once, or after 10 bytes of the response, by a close or a reset.
     const close_at_once: FakeServer.End = .{ .size = 0, .reset = false };
     const reset_at_once: FakeServer.End = .{ .size = 0, .reset = true };
     const close_early: FakeServer.End = .{ .size = 10, .reset = false };
     const reset_early: FakeServer.End = .{ .size = 10, .reset = true };
     const content_length_size_max = constants.response_size_max - response_header_size;
-    // This content length is 1 byte over what fits.
     const header_too_big =
         std.fmt.comptimePrint(response_header_format, .{content_length_size_max + 1});
     const body_no_uptime = "monad_execution_ledger_block_num 9\n";
