@@ -1,4 +1,4 @@
-//! This builds `Report`, everything montop shows in one tick, from `History`.
+//! This builds `Report`, everything shown in one tick, from `History`.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -25,7 +25,7 @@ const Triedb = triedb.Triedb;
 const Unit = service.Unit;
 const UnitReading = @import("history.zig").UnitReading;
 
-/// The build fails unless the version starts with three numbers.
+/// This fails the build unless the version starts with three numbers.
 const montop_version = metrics.Version.parse(@import("build_zon").version).?;
 
 /// This holds every value of one tick, with `null` for an unknown value.
@@ -35,7 +35,7 @@ pub const Report = struct {
     memory: ?Memory,
     network: Network,
     triedb: Triedb,
-    /// This is set only in the first `service_count_running` rows, busiest first.
+    /// This is set only in the first `service_count_running` rows.
     services: [service.service_count]Service,
     service_count_running: u32,
     others: Others,
@@ -65,7 +65,6 @@ pub const Report = struct {
             .network = .fromSamples(history.networkSamples(), .{
                 .baseline = history.link_stats_baseline,
             }),
-            // The sizes come from the node, and the rates from the kernel.
             .triedb = .fromSamples(history.diskStatSamples(), .{
                 .disk_size_total = metrics_newest.get(.monad_triedb_disk_capacity_bytes),
                 .disk_size_used = metrics_newest.get(.monad_triedb_disk_used_bytes),
@@ -132,7 +131,7 @@ fn buildUnitReading(options: struct { usage_usec: u64, anon: u64, thread_count: 
     };
 }
 
-/// This is a sample with every source, whose counters grow by the same step in every tick.
+/// This builds a full sample whose counters grow by a fixed step per tick.
 fn buildSampleKnown(tick: u64) Sample {
     assert(tick <= constants.sample_count_max);
     var sample = buildSample(tick * 250);
@@ -196,7 +195,7 @@ fn buildResponseKnown(tick: u64) metrics.Response {
     const commit_count: u64 = if (tick == 0) 0 else 100 + tick;
     return metrics.buildResponse(&.{
         .{ .metric = .monad_total_uptime_us, .value = 10_000_000 + 250_000 * tick },
-        // The block number last changes in tick 12.
+        // The block number stops at tick 12, so the block age is one tick.
         .{ .metric = .monad_execution_ledger_block_num, .value = 100 + @as(u64, @min(tick, 12)) },
         .{ .metric = .monad_execution_ledger_num_commits, .value = commit_count },
         .{ .metric = .monad_state_consensus_events_local_timeout, .value = 3 + 2 * tick },
@@ -286,7 +285,6 @@ test "Report.fromHistory when the node answers" {
     try std.testing.expectEqual(.mainnet, node_report.chain);
     try std.testing.expectEqual(112, node_report.block_number);
     try std.testing.expectEqual(250, node_report.block_age_ms);
-    // This is 250.0 ms.
     try std.testing.expectEqual(2500, node_report.block_time_ms);
     try std.testing.expectEqual(29, node_report.local_timeout_count);
     try std.testing.expectEqual(26, node_report.local_timeout_count_increase);
