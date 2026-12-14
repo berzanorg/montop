@@ -29,8 +29,8 @@
             cp ${./build.zig.zon} build.zig.zon
             zig build --help
           '';
-      in {
-        default = pkgs.stdenvNoCC.mkDerivation {
+
+        montop = pkgs.stdenvNoCC.mkDerivation {
           pname = "montop";
           version = "0.0.0";
 
@@ -61,6 +61,27 @@
             mainProgram = "montop";
           };
         };
+      in {
+        inherit montop;
+
+        default = let
+          control = pkgs.writeText "control" ''
+            Package: montop
+            Version: ${montop.version}
+            Architecture: amd64
+            Maintainer: Berzan
+            Description: Terminal system monitor for Monad nodes
+          '';
+        in
+          pkgs.runCommandWith {
+            name = "montop_${montop.version}_amd64.deb";
+            stdenv = pkgs.stdenvNoCC;
+            derivationArgs.nativeBuildInputs = [pkgs.dpkg];
+          } ''
+            install -D -m 755 ${lib.getExe montop} deb/usr/bin/montop
+            install -D -m 644 ${control} deb/DEBIAN/control
+            dpkg-deb --root-owner-group --build deb $out
+          '';
       }
     );
 
@@ -68,7 +89,7 @@
       pkgs: let
         inherit (pkgs.stdenv.hostPlatform) system;
       in {
-        tests = self.packages.${system}.default.overrideAttrs {
+        tests = self.packages.${system}.montop.overrideAttrs {
           buildPhase = "zig build test";
           installPhase = "touch $out";
         };
