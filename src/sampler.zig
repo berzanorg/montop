@@ -37,7 +37,7 @@ comptime {
 }
 
 /// This is the most bytes of `/proc/loadavg` that one read copies.
-pub const loadavg_size_max = 128;
+const loadavg_size_max = 128;
 
 comptime {
     // The kernel writes 3 loads as `%lu.%02lu`, then `%u/%d %d` (`fs/proc/loadavg.c`).
@@ -53,7 +53,7 @@ comptime {
 }
 
 /// This is the most bytes of `/proc/meminfo` that one read copies.
-pub const meminfo_size_max = 4 * stdx.KiB;
+const meminfo_size_max = 4 * stdx.KiB;
 
 comptime {
     // On x86_64, Linux 6.17 writes at most 49 lines in `fs/proc/meminfo.c`.
@@ -82,7 +82,7 @@ comptime {
 }
 
 /// This is the most bytes of a block device's `stat` that one read copies.
-pub const disk_stat_size_max = 512;
+const disk_stat_size_max = 512;
 
 comptime {
     // Linux writes 17 numbers with a space between each, then a newline (`block/genhd.c`).
@@ -101,7 +101,7 @@ comptime {
 /// It is one page, 4 KiB on x86_64.
 /// A read gives whole lines up to one page (`seq_read_iter` in `fs/seq_file.c`).
 /// So a line past the first page is never seen, and its counters read as `null`.
-pub const net_dev_size_max = 4 * stdx.KiB;
+const net_dev_size_max = 4 * stdx.KiB;
 
 /// This is the `stat` file of a block device, by its major and minor numbers.
 /// Linux links the device under `/sys/dev/block` (`device_add` in `drivers/base/core.c`).
@@ -215,7 +215,7 @@ comptime {
 }
 
 /// This is the most bytes of a unit's `cpu.stat` that one read copies.
-pub const cgroup_cpu_stat_size_max = 512;
+const cgroup_cpu_stat_size_max = 512;
 
 comptime {
     // Linux 6.8 to 6.17 writes at most 10 lines, with `core_sched.force_idle_usec` the longest key.
