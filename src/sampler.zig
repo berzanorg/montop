@@ -13,14 +13,14 @@ const constants = @import("constants.zig");
 const cpu = @import("cpu.zig");
 const memory = @import("memory.zig");
 const network = @import("network.zig");
-const triedb = @import("triedb.zig");
 const service = @import("service.zig");
 const stdx = @import("stdx.zig");
-const Sample = @import("history.zig").Sample;
-const UnitReading = @import("history.zig").UnitReading;
-const Unit = service.Unit;
-const UserData = @import("io.zig").UserData;
+const triedb = @import("triedb.zig");
 const Completion = @import("io.zig").Completion;
+const Sample = @import("history.zig").Sample;
+const Unit = service.Unit;
+const UnitReading = @import("history.zig").UnitReading;
+const UserData = @import("io.zig").UserData;
 
 /// This is the longest `cpu` or `cpuN` line of `/proc/stat` (`fs/proc/stat.c`).
 /// It starts with `cpu127`.
@@ -29,18 +29,14 @@ pub const proc_stat_line_size_max = "cpu127".len + 10 * (" ".len + 20) + "\n".le
 
 /// This is the most bytes of `/proc/stat` that one read copies.
 /// It holds the `cpu` line, 128 `cpuN` lines and the start of the `intr` line.
-/// The next smaller power of two is too small.
 pub const proc_stat_size_max = 32 * stdx.KiB;
 
 comptime {
     const size_max = (cpu.cpu_count_max + 1) * proc_stat_line_size_max + "intr ".len;
-    assert(size_max <= proc_stat_size_max);
-    // This shows that no smaller power of two holds them.
-    assert(size_max > proc_stat_size_max / 2);
+    assert(proc_stat_size_max == std.math.ceilPowerOfTwoAssert(usize, size_max));
 }
 
 /// This is the most bytes of `/proc/loadavg` that one read copies.
-/// It is the smallest power of two that holds the widest line the field types allow.
 pub const loadavg_size_max = 128;
 
 comptime {
@@ -53,13 +49,10 @@ comptime {
     const signed = std.fmt.comptimePrint("{d}", .{std.math.minInt(i32)});
     const line = load ++ " " ++ load ++ " " ++ load ++ " " ++ unsigned ++ "/" ++ signed ++ " " ++
         signed ++ "\n";
-    assert(line.len <= loadavg_size_max);
-    // This shows that no smaller power of two holds the bound.
-    assert(line.len > loadavg_size_max / 2);
+    assert(loadavg_size_max == std.math.ceilPowerOfTwoAssert(usize, line.len));
 }
 
 /// This is the most bytes of `/proc/meminfo` that one read copies.
-/// It is the smallest power of two that holds the widest text the line limits allow.
 pub const meminfo_size_max = 4 * stdx.KiB;
 
 comptime {
@@ -71,13 +64,10 @@ comptime {
     // Each number is a 64-bit `unsigned long` on x86_64.
     const digit_count_max = std.fmt.count("{d}", .{std.math.maxInt(u64)});
     const size_max = line_count_max * ("HardwareCorrupted: ".len + digit_count_max + " kB\n".len);
-    assert(size_max <= meminfo_size_max);
-    // This shows that no smaller power of two holds the bound.
-    assert(size_max > meminfo_size_max / 2);
+    assert(meminfo_size_max == std.math.ceilPowerOfTwoAssert(usize, size_max));
 }
 
 /// This is the most bytes of a file with one 64-bit number that one read copies.
-/// It is the smallest power of two that holds the widest number line.
 const number_size_max = 32;
 
 comptime {
@@ -88,13 +78,10 @@ comptime {
     // Linux writes `pids.current` with `%lld` (`cgroup_seqfile_show` in `kernel/cgroup/cgroup.c`).
     const pids_current_line = std.fmt.comptimePrint("{d}\n", .{std.math.minInt(i64)});
     const line_size_max = @max(temperature_line.len, count_line.len, pids_current_line.len);
-    assert(line_size_max <= number_size_max);
-    // This shows that no smaller power of two holds the bound.
-    assert(line_size_max > number_size_max / 2);
+    assert(number_size_max == std.math.ceilPowerOfTwoAssert(usize, line_size_max));
 }
 
 /// This is the most bytes of a block device's `stat` that one read copies.
-/// It is the smallest power of two that holds the widest line the field types allow.
 pub const disk_stat_size_max = 512;
 
 comptime {
@@ -107,9 +94,7 @@ comptime {
     const narrow_digit_count_max = std.fmt.count("{d}", .{std.math.maxInt(u32)});
     const line_size_max = 10 * wide_digit_count_max + 7 * narrow_digit_count_max +
         16 * " ".len + "\n".len;
-    assert(line_size_max <= disk_stat_size_max);
-    // This shows that no smaller power of two holds the bound.
-    assert(line_size_max > disk_stat_size_max / 2);
+    assert(disk_stat_size_max == std.math.ceilPowerOfTwoAssert(usize, line_size_max));
 }
 
 /// This is the most bytes of `/proc/net/dev` that one read copies.
@@ -150,26 +135,20 @@ const k10temp_node_1_path = "/sys/bus/pci/drivers/k10temp/0000:00:19.3";
 pub const hwmon_count_max = 128;
 
 /// This is the most bytes of a path that the sampler makes, with its final zero.
-/// It is the smallest power of two that holds the longest path.
 const sysfs_path_size_max = 128;
 
 comptime {
     const path = std.fmt.comptimePrint(cpu_temperature_path_format, .{hwmon_count_max - 1});
-    assert(path.len < sysfs_path_size_max);
-    // This shows that no smaller power of two holds the path and its zero.
-    assert(path.len >= sysfs_path_size_max / 2);
+    assert(sysfs_path_size_max == std.math.ceilPowerOfTwoAssert(usize, path.len + 1));
 }
 
 /// This is the most bytes of a cpufreq file that one read copies.
-/// It is the smallest power of two that holds the widest number line.
 const cpu_frequency_size_max = 16;
 
 comptime {
     // Linux writes a frequency with `%u` (`drivers/cpufreq/cpufreq.c`).
     const line = std.fmt.comptimePrint("{d}\n", .{std.math.maxInt(u32)});
-    assert(line.len <= cpu_frequency_size_max);
-    // This shows that no smaller power of two holds the bound.
-    assert(line.len > cpu_frequency_size_max / 2);
+    assert(cpu_frequency_size_max == std.math.ceilPowerOfTwoAssert(usize, line.len));
 }
 
 /// This is the only cpufreq driver whose idle readings are known (`cpu.FrequencyPlaceholders`).
@@ -236,7 +215,6 @@ comptime {
 }
 
 /// This is the most bytes of a unit's `cpu.stat` that one read copies.
-/// It is the smallest power of two that holds the bound below.
 pub const cgroup_cpu_stat_size_max = 512;
 
 comptime {
@@ -248,9 +226,7 @@ comptime {
     const line_count_max = 4 + 1 + 5;
     const digit_count_max = std.fmt.count("{d}", .{std.math.maxInt(u64)});
     const size_max = line_count_max * ("core_sched.force_idle_usec ".len + digit_count_max + 1);
-    assert(size_max <= cgroup_cpu_stat_size_max);
-    // This shows that no smaller power of two holds the bound.
-    assert(size_max > cgroup_cpu_stat_size_max / 2);
+    assert(cgroup_cpu_stat_size_max == std.math.ceilPowerOfTwoAssert(usize, size_max));
 }
 
 /// This is the most bytes of a unit's `memory.stat` that one read copies.
@@ -400,6 +376,14 @@ pub fn SamplerType(comptime IO: type) type {
                         return file.buffer[0..size];
                     },
                 }
+            }
+
+            /// This returns the parsed bytes of the last read once.
+            fn takeValue(
+                file: *File,
+                comptime parse: anytype,
+            ) @typeInfo(@TypeOf(parse)).@"fn".return_type.? {
+                return parse(file.takeText() orelse return null);
             }
         };
 
@@ -585,7 +569,7 @@ pub fn SamplerType(comptime IO: type) type {
             }
             for (0..hwmon_count_max) |hwmon| {
                 var path_buffer: [sysfs_path_size_max]u8 = undefined;
-                // The asserts after `sysfs_path_size_max` show that the path and its zero fit.
+                // The assert after `sysfs_path_size_max` shows that the path and its zero fit.
                 const path = std.mem.printSentinel(
                     &path_buffer,
                     cpu_temperature_path_format,
@@ -810,17 +794,10 @@ pub fn SamplerType(comptime IO: type) type {
         /// Each read gives its bytes to one sample only.
         /// A read that completes later gives no value.
         pub fn sample(sampler: *Sampler, time_ms: u64) Sample {
-            const proc_stat_text = sampler.getFile(.proc_stat).takeText();
-            const loadavg_text = sampler.getFile(.loadavg).takeText();
-            const cpu_temperature_text = sampler.getFile(.cpu_temperature).takeText();
-            const meminfo_text = sampler.getFile(.meminfo).takeText();
-            const free_hugepages_2mib_text = sampler.getFile(.free_hugepages_2mib).takeText();
-            const free_hugepages_1gib_text = sampler.getFile(.free_hugepages_1gib).takeText();
-            const disk_stat_text = sampler.getFile(.disk_stat).takeText();
             const net_dev_text = sampler.getFile(.net_dev).takeText();
             var cpu_frequencies_khz: [cpu.cpu_count_max]?u32 = undefined;
             for (&cpu_frequencies_khz, sampler.getFiles(.cpu_frequency)) |*frequency_khz, *file| {
-                frequency_khz.* = if (file.takeText()) |text| cpu.parseFrequency(text) else null;
+                frequency_khz.* = file.takeValue(cpu.parseFrequency);
             }
             var services: std.EnumArray(Unit, ?UnitReading) = undefined;
             for (&services.values, std.enums.values(Unit)) |*reading, unit| {
@@ -831,28 +808,22 @@ pub fn SamplerType(comptime IO: type) type {
                 .time_ms = time_ms,
                 .cpu_model = sampler.cpu_model,
                 .frequency_placeholders = &sampler.frequency_placeholders,
-                .proc_stat = if (proc_stat_text) |text| cpu.parseProcStat(text) else null,
-                .thread_count = if (loadavg_text) |text| cpu.parseLoadavg(text) else null,
+                .proc_stat = sampler.getFile(.proc_stat).takeValue(cpu.parseProcStat),
+                .thread_count = sampler.getFile(.loadavg).takeValue(cpu.parseLoadavg),
                 .cpu_frequencies_khz = cpu_frequencies_khz,
-                .cpu_temperature_millicelsius = if (cpu_temperature_text) |text|
-                    cpu.parseTemperature(text)
-                else
-                    null,
-                .meminfo = if (meminfo_text) |text| memory.parseMeminfo(text) else null,
-                .hugepage_count_free_2mib = if (free_hugepages_2mib_text) |text|
-                    stdx.parseDecimalLine(text)
-                else
-                    null,
-                .hugepage_count_free_1gib = if (free_hugepages_1gib_text) |text|
-                    stdx.parseDecimalLine(text)
-                else
-                    null,
+                .cpu_temperature_millicelsius = sampler.getFile(.cpu_temperature)
+                    .takeValue(cpu.parseTemperature),
+                .meminfo = sampler.getFile(.meminfo).takeValue(memory.parseMeminfo),
+                .hugepage_count_free_2mib = sampler.getFile(.free_hugepages_2mib)
+                    .takeValue(stdx.parseDecimalLine),
+                .hugepage_count_free_1gib = sampler.getFile(.free_hugepages_1gib)
+                    .takeValue(stdx.parseDecimalLine),
                 // A text needs an open file, which needs the interface (`openNetDev`).
                 .link_stats = if (net_dev_text) |text| network.parseNetDev(.{
                     .text = text,
                     .interface_name = sampler.interface_name.?,
                 }) else null,
-                .disk_stat = if (disk_stat_text) |text| triedb.parseDiskStat(text) else null,
+                .disk_stat = sampler.getFile(.disk_stat).takeValue(triedb.parseDiskStat),
                 .services = services,
             };
         }
@@ -862,18 +833,16 @@ pub fn SamplerType(comptime IO: type) type {
         /// A field is `null` when its read is late.
         fn takeUnitReading(files: *[CgroupFileKind.count]File) ?UnitReading {
             // Each text is taken, even with no reading, so no text is left for the next tick.
-            const cpu_stat_text = files[@backingInt(CgroupFileKind.cpu_stat)].takeText();
-            const memory_stat_text = files[@backingInt(CgroupFileKind.memory_stat)].takeText();
-            const pids_current_text = files[@backingInt(CgroupFileKind.pids_current)].takeText();
-            if (countFilesClosed(files) > 0) return null;
-            return .{
-                .usage_usec = if (cpu_stat_text) |text| service.parseCpuStat(text) else null,
-                .memory_stat = if (memory_stat_text) |text| service.parseMemoryStat(text) else null,
-                .thread_count = if (pids_current_text) |text|
-                    service.parsePidsCurrent(text)
-                else
-                    null,
+            const reading: UnitReading = .{
+                .usage_usec = files[@backingInt(CgroupFileKind.cpu_stat)]
+                    .takeValue(service.parseCpuStat),
+                .memory_stat = files[@backingInt(CgroupFileKind.memory_stat)]
+                    .takeValue(service.parseMemoryStat),
+                .thread_count = files[@backingInt(CgroupFileKind.pids_current)]
+                    .takeValue(service.parsePidsCurrent),
             };
+            if (countFilesClosed(files) > 0) return null;
+            return reading;
         }
     };
 }
