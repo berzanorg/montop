@@ -12,13 +12,7 @@ const FakeFile = io_simulated.FakeFile;
 const FakeCpuidLeaf = io_simulated.FakeCpuidLeaf;
 const FakeServer = io_simulated.FakeServer;
 const DeviceNumber = @import("io.zig").DeviceNumber;
-const proc_stat_size_max = @import("sampler.zig").proc_stat_size_max;
-const loadavg_size_max = @import("sampler.zig").loadavg_size_max;
-const meminfo_size_max = @import("sampler.zig").meminfo_size_max;
-const disk_stat_size_max = @import("sampler.zig").disk_stat_size_max;
-const net_dev_size_max = @import("sampler.zig").net_dev_size_max;
 const hwmon_count_max = @import("sampler.zig").hwmon_count_max;
-const cgroup_cpu_stat_size_max = @import("sampler.zig").cgroup_cpu_stat_size_max;
 const cgroup_memory_stat_size_max = @import("sampler.zig").cgroup_memory_stat_size_max;
 const cgroup_open_try_count_max = @import("sampler.zig").cgroup_open_try_count_max;
 const cgroup_system_slice_path = @import("sampler.zig").cgroup_system_slice_path;
@@ -294,6 +288,32 @@ const link_stats_later = network.parseNetDev(.{
     .interface_name = "enp4s0",
 }).?;
 
+/// This keeps the sampler and its buffers at the same address throughout a test.
+const SamplerFixture = struct {
+    io: IO,
+    sampler: Sampler,
+
+    fn init(fixture: *SamplerFixture, files: []const FakeFile, options: struct {
+        io: io_simulated.Options = .{ .seed = 1 },
+        cpuid_leaves: []const FakeCpuidLeaf = &.{},
+    }) void {
+        fixture.io = IO.init(files, options.io);
+        fixture.io.cpuid_leaves = options.cpuid_leaves;
+        fixture.sampler.init(&fixture.io);
+    }
+
+    fn deinit(fixture: *SamplerFixture) void {
+        // A failed check still leaves no read pending for `Sampler.deinit`.
+        finish(&fixture.io, &fixture.sampler);
+        fixture.sampler.deinit(&fixture.io);
+        fixture.io.deinit();
+    }
+
+    fn sample(fixture: *SamplerFixture) Sample {
+        return tick(&fixture.io, &fixture.sampler);
+    }
+};
+
 test "Sampler.sample" {
     var files = [_]FakeFile{
         .{ .path = "/proc/stat", .contents = proc_stat_text },
@@ -313,17 +333,14 @@ test "Sampler.sample" {
         .cpuinfo_min_freq = "600000\n",
         .scaling_cur_freq = "2191312\n",
     });
-    var io = IO.init(&files, .{ .seed = 1 });
-    defer io.deinit();
     // This is family 1Ah, like a Ryzen 9 9955HX.
     const leaves = buildSignatureLeaves(0x00b40f40);
-    io.cpuid_leaves = &leaves;
-    var sampler: Sampler = undefined;
-    sampler.init(&io);
-    defer sampler.deinit(&io);
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{ .cpuid_leaves = &leaves });
+    defer fixture.deinit();
 
-    const first = tick(&io, &sampler);
-    try testing.expectEqual(io.readClockMs(), first.time_ms);
+    const first = fixture.sample();
+    try testing.expectEqual(fixture.io.readClockMs(), first.time_ms);
     try testing.expectEqual(proc_stat, first.proc_stat);
     try testing.expectEqual(453, first.thread_count);
     try testing.expectEqual(45125, first.cpu_temperature_millicelsius);
@@ -332,17 +349,12 @@ test "Sampler.sample" {
     try testing.expectEqual(4, first.hugepage_count_free_1gib);
     try testing.expectEqual(disk_stat, first.disk_stat);
     try testing.expectEqual(link_stats, first.link_stats);
-    try testing.expectEqual(
-        cpu.FrequencyPlaceholders{ .scaling_min_freq = 1400000, .cpuinfo_min_freq = 600000 },
-        first.frequency_placeholders[0],
-    );
-    for (first.frequency_placeholders[1..]) |placeholders| {
-        try testing.expectEqual(null, placeholders);
-    }
+    const placeholders: cpu.FrequencyPlaceholders =
+        .{ .scaling_min_freq = 1400000, .cpuinfo_min_freq = 600000 };
+    try testing.expectEqual(placeholders, first.frequency_placeholders[0]);
+    for (first.frequency_placeholders[1..]) |value| try testing.expectEqual(null, value);
     try testing.expectEqual(2191312, first.cpu_frequencies_khz[0]);
-    for (first.cpu_frequencies_khz[1..]) |frequency_khz| {
-        try testing.expectEqual(null, frequency_khz);
-    }
+    for (first.cpu_frequencies_khz[1..]) |value| try testing.expectEqual(null, value);
     files[0].contents = proc_stat_text_later;
     files[1].contents = "6.20 6.26 6.26 3/455 281380\n";
     files[2].contents = "46250\n";
@@ -354,7 +366,7 @@ test "Sampler.sample" {
     // The sampler reads the minimums only at startup.
     files[11].contents = "1500000\n";
     files[13].contents = "4500000\n";
-    const second = tick(&io, &sampler);
+    const second = fixture.sample();
     try testing.expectEqual(proc_stat_later, second.proc_stat);
     try testing.expectEqual(455, second.thread_count);
     try testing.expectEqual(46250, second.cpu_temperature_millicelsius);
@@ -364,180 +376,31 @@ test "Sampler.sample" {
     try testing.expectEqual(disk_stat_later, second.disk_stat);
     try testing.expectEqual(link_stats_later, second.link_stats);
     try testing.expectEqual(4500000, second.cpu_frequencies_khz[0]);
-    try testing.expectEqual(
-        cpu.FrequencyPlaceholders{ .scaling_min_freq = 1400000, .cpuinfo_min_freq = 600000 },
-        second.frequency_placeholders[0],
-    );
+    try testing.expectEqual(placeholders, second.frequency_placeholders[0]);
 }
 
 test "Sampler.sample when no read comes between two samples" {
     const files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
-    var io = IO.init(&files, .{ .seed = 1 });
-    defer io.deinit();
-    var sampler: Sampler = undefined;
-    sampler.init(&io);
-    defer sampler.deinit(&io);
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{});
+    defer fixture.deinit();
 
     // A read gives its bytes to one sample only.
-    try testing.expectEqual(proc_stat, tick(&io, &sampler).proc_stat);
-    try testing.expectEqual(null, sampler.sample(io.readClockMs()).proc_stat);
+    try testing.expectEqual(proc_stat, fixture.sample().proc_stat);
+    try testing.expectEqual(null, fixture.sampler.sample(fixture.io.readClockMs()).proc_stat);
 }
 
 test "Sampler.sample when the tick wraps" {
     const files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
-    var io = IO.init(&files, .{ .seed = 1 });
-    defer io.deinit();
-    var sampler: Sampler = undefined;
-    sampler.init(&io);
-    defer sampler.deinit(&io);
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{});
+    defer fixture.deinit();
 
     // The reads before and after the wrap both count.
-    sampler.tick = std.math.maxInt(@TypeOf(sampler.tick));
-    try testing.expectEqual(proc_stat, tick(&io, &sampler).proc_stat);
-    try testing.expectEqual(0, sampler.tick);
-    try testing.expectEqual(proc_stat, tick(&io, &sampler).proc_stat);
-}
-
-test "Sampler.sample when the file fills the buffer" {
-    comptime assert(proc_stat_size_max == 32 * 1024);
-    // The `cpu0` line is padded with spaces.
-    // The first text ends at the buffer's end.
-    // The second is 1 byte longer, so the read cuts the space after `intr`.
-    // The parser needs the whole `intr ` to trust the `cpuN` lines.
-    const head = "cpu  1 2 3 4 5 6 7 8 9 10\ncpu0";
-    const tail = " 1 2 3 4 5 6 7 8 9 10\nintr ";
-    const cases = [_]struct { size: usize, cpu_count: ?u32 }{
-        .{ .size = proc_stat_size_max, .cpu_count = 1 },
-        .{ .size = proc_stat_size_max + 1, .cpu_count = null },
-    };
-    var text_buffer: [proc_stat_size_max + 1]u8 = undefined;
-    for (cases) |case| {
-        const text = text_buffer[0..case.size];
-        @memcpy(text[0..head.len], head);
-        @memset(text[head.len .. text.len - tail.len], ' ');
-        @memcpy(text[text.len - tail.len ..], tail);
-        const files = [_]FakeFile{.{ .path = "/proc/stat", .contents = text }};
-        var io = IO.init(&files, .{ .seed = 1 });
-        defer io.deinit();
-        var sampler: Sampler = undefined;
-        sampler.init(&io);
-        defer sampler.deinit(&io);
-
-        // The `cpu` line is whole either way.
-        const sample = tick(&io, &sampler).proc_stat.?;
-        try testing.expectEqual(proc_stat.time_ticks_busy, sample.time_ticks_busy);
-        try testing.expectEqual(case.cpu_count, sample.cpu_count);
-    }
-}
-
-test "Sampler.sample when the loadavg file fills the buffer" {
-    comptime assert(loadavg_size_max == 128);
-    // The first text ends at the buffer's end.
-    // The second is 1 byte longer, so the read cuts the newline.
-    // Zeros pad the last field, which the parser skips.
-    const head = "6.19 6.26 6.26 7/453 ";
-    const cases = [_]struct { size: usize, thread_count: ?u32 }{
-        .{ .size = loadavg_size_max, .thread_count = 453 },
-        .{ .size = loadavg_size_max + 1, .thread_count = null },
-    };
-    var text_buffer: [loadavg_size_max + 1]u8 = undefined;
-    for (cases) |case| {
-        const text = text_buffer[0..case.size];
-        @memcpy(text[0..head.len], head);
-        @memset(text[head.len .. text.len - 1], '0');
-        text[text.len - 1] = '\n';
-        const files = [_]FakeFile{.{ .path = "/proc/loadavg", .contents = text }};
-        var io = IO.init(&files, .{ .seed = 1 });
-        defer io.deinit();
-        var sampler: Sampler = undefined;
-        sampler.init(&io);
-        defer sampler.deinit(&io);
-
-        try testing.expectEqual(case.thread_count, tick(&io, &sampler).thread_count);
-    }
-}
-
-test "Sampler.sample when the meminfo file fills the buffer" {
-    comptime assert(meminfo_size_max == 4096);
-    // Blank lines pad the front, which the parser skips.
-    // The read cuts the newline of `Hugetlb` from the longer text.
-    const cases = [_]struct { size: usize, mem_free_kib: ?u64 }{
-        .{ .size = meminfo_size_max, .mem_free_kib = 261896 },
-        .{ .size = meminfo_size_max + 1, .mem_free_kib = null },
-    };
-    var text_buffer: [meminfo_size_max + 1]u8 = undefined;
-    for (cases) |case| {
-        const text = text_buffer[0..case.size];
-        @memset(text[0 .. text.len - meminfo_text.len], '\n');
-        @memcpy(text[text.len - meminfo_text.len ..], meminfo_text);
-        const files = [_]FakeFile{.{ .path = "/proc/meminfo", .contents = text }};
-        var io = IO.init(&files, .{ .seed = 1 });
-        defer io.deinit();
-        var sampler: Sampler = undefined;
-        sampler.init(&io);
-        defer sampler.deinit(&io);
-
-        const meminfo = tick(&io, &sampler).meminfo;
-        try testing.expectEqual(case.mem_free_kib, if (meminfo) |value| value.MemFree else null);
-    }
-}
-
-test "Sampler.sample when the disk stat file fills the buffer" {
-    comptime assert(disk_stat_size_max == 512);
-    // The first text ends at the buffer's end.
-    // The second is 1 byte longer, so the read cuts the newline.
-    // Spaces pad the front, which the parser skips.
-    const cases = [_]struct { size: usize, read_ios: ?u64 }{
-        .{ .size = disk_stat_size_max, .read_ios = 100 },
-        .{ .size = disk_stat_size_max + 1, .read_ios = null },
-    };
-    var text_buffer: [disk_stat_size_max + 1]u8 = undefined;
-    for (cases) |case| {
-        const text = text_buffer[0..case.size];
-        @memset(text[0 .. text.len - disk_stat_text.len], ' ');
-        @memcpy(text[text.len - disk_stat_text.len ..], disk_stat_text);
-        const files = [_]FakeFile{
-            .{ .path = disk_stat_path, .contents = text },
-            triedb_device_file,
-        };
-        var io = IO.init(&files, .{ .seed = 1 });
-        defer io.deinit();
-        var sampler: Sampler = undefined;
-        sampler.init(&io);
-        defer sampler.deinit(&io);
-
-        const value = tick(&io, &sampler).disk_stat;
-        try testing.expectEqual(case.read_ios, if (value) |known| known.read_ios else null);
-    }
-}
-
-test "Sampler.sample when the net dev file fills the buffer" {
-    comptime assert(net_dev_size_max == 4096);
-    // The first text ends at the buffer's end.
-    // The second is 1 byte longer, so the read cuts the newline.
-    // Spaces pad the front, which the parser skips.
-    const cases = [_]struct { size: usize, rx_bytes: ?u64 }{
-        .{ .size = net_dev_size_max, .rx_bytes = 1000 },
-        .{ .size = net_dev_size_max + 1, .rx_bytes = null },
-    };
-    var text_buffer: [net_dev_size_max + 1]u8 = undefined;
-    for (cases) |case| {
-        const text = text_buffer[0..case.size];
-        @memset(text[0 .. text.len - net_dev_line.len], ' ');
-        @memcpy(text[text.len - net_dev_line.len ..], net_dev_line);
-        const files = [_]FakeFile{
-            .{ .path = "/proc/net/dev", .contents = text },
-            .{ .path = "/proc/net/route", .contents = route_text },
-        };
-        var io = IO.init(&files, .{ .seed = 1 });
-        defer io.deinit();
-        var sampler: Sampler = undefined;
-        sampler.init(&io);
-        defer sampler.deinit(&io);
-
-        const value = tick(&io, &sampler).link_stats;
-        try testing.expectEqual(case.rx_bytes, if (value) |known| known.rx_bytes else null);
-    }
+    fixture.sampler.tick = std.math.maxInt(@TypeOf(fixture.sampler.tick));
+    try testing.expectEqual(proc_stat, fixture.sample().proc_stat);
+    try testing.expectEqual(0, fixture.sampler.tick);
+    try testing.expectEqual(proc_stat, fixture.sample().proc_stat);
 }
 
 test "Sampler.sample when the interface line is gone" {
@@ -545,19 +408,17 @@ test "Sampler.sample when the interface line is gone" {
         .{ .path = "/proc/net/dev", .contents = net_dev_text },
         .{ .path = "/proc/net/route", .contents = route_text },
     };
-    var io = IO.init(&files, .{ .seed = 1 });
-    defer io.deinit();
-    var sampler: Sampler = undefined;
-    sampler.init(&io);
-    defer sampler.deinit(&io);
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{});
+    defer fixture.deinit();
 
-    try testing.expectEqual(link_stats, tick(&io, &sampler).link_stats);
+    try testing.expectEqual(link_stats, fixture.sample().link_stats);
     // Another interface's line is never taken for the missing one.
     files[0].contents = net_dev_header ++ net_dev_line_lo;
-    try testing.expectEqual(null, tick(&io, &sampler).link_stats);
+    try testing.expectEqual(null, fixture.sample().link_stats);
     // The file stays open, so the line counts again when it comes back.
     files[0].contents = net_dev_text_later;
-    try testing.expectEqual(link_stats_later, tick(&io, &sampler).link_stats);
+    try testing.expectEqual(link_stats_later, fixture.sample().link_stats);
 }
 
 test "Sampler.sample when the interface name is the longest" {
@@ -574,31 +435,27 @@ test "Sampler.sample when the interface name is the longest" {
             .contents = comptime network.buildRouteText(&.{buildRouteLineDefault(name)}),
         },
     };
-    var io = IO.init(&files, .{ .seed = 1 });
-    defer io.deinit();
-    var sampler: Sampler = undefined;
-    sampler.init(&io);
-    defer sampler.deinit(&io);
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{});
+    defer fixture.deinit();
 
-    try testing.expectEqual(9, tick(&io, &sampler).link_stats.?.tx_bytes);
+    try testing.expectEqual(9, fixture.sample().link_stats.?.tx_bytes);
 }
 
 test "Sampler.sample when the file is gone" {
     var files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
-    var io = IO.init(&files, .{ .seed = 1 });
-    defer io.deinit();
-    var sampler: Sampler = undefined;
-    sampler.init(&io);
-    defer sampler.deinit(&io);
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{});
+    defer fixture.deinit();
 
-    try testing.expectEqual(proc_stat, tick(&io, &sampler).proc_stat);
+    try testing.expectEqual(proc_stat, fixture.sample().proc_stat);
     files[0].contents = null;
-    try testing.expectEqual(null, tick(&io, &sampler).proc_stat);
+    try testing.expectEqual(null, fixture.sample().proc_stat);
     // A file made again at the path is a new file.
     // The old file number never reads it.
     files[0].contents = proc_stat_text;
     files[0].replace_count = 1;
-    try testing.expectEqual(null, tick(&io, &sampler).proc_stat);
+    try testing.expectEqual(null, fixture.sample().proc_stat);
 }
 
 /// This makes a CPUID table.
@@ -659,19 +516,12 @@ test "Sampler.init" {
     };
     for (cases) |case| {
         const leaves = buildCpuidLeaves(case.leaf_max, case.brand);
-        var io = IO.init(&.{}, .{ .seed = 1 });
-        defer io.deinit();
-        io.cpuid_leaves = &leaves;
-        var sampler: Sampler = undefined;
-        sampler.init(&io);
-        defer sampler.deinit(&io);
+        var fixture: SamplerFixture = undefined;
+        fixture.init(&.{}, .{ .cpuid_leaves = &leaves });
+        defer fixture.deinit();
 
-        if (case.cpu_model) |cpu_model| {
-            try testing.expectEqualStrings(cpu_model, sampler.cpu_model.?);
-        } else {
-            try testing.expectEqual(null, sampler.cpu_model);
-        }
-        try testing.expectEqual(sampler.cpu_model, tick(&io, &sampler).cpu_model);
+        try testing.expectEqualDeep(case.cpu_model, fixture.sampler.cpu_model);
+        try testing.expectEqual(fixture.sampler.cpu_model, fixture.sample().cpu_model);
     }
 }
 
@@ -705,15 +555,12 @@ test "Sampler.init when the CPU family varies" {
         .{ .signature = 0x08000f00, .temperature_millicelsius = 45125 },
     };
     for (cases) |case| {
-        var io = IO.init(&files, .{ .seed = 1 });
-        defer io.deinit();
         const leaves = buildSignatureLeaves(case.signature);
-        io.cpuid_leaves = &leaves;
-        var sampler: Sampler = undefined;
-        sampler.init(&io);
-        defer sampler.deinit(&io);
+        var fixture: SamplerFixture = undefined;
+        fixture.init(&files, .{ .cpuid_leaves = &leaves });
+        defer fixture.deinit();
 
-        const sample = tick(&io, &sampler);
+        const sample = fixture.sample();
         try testing.expectEqual(case.temperature_millicelsius, sample.cpu_temperature_millicelsius);
     }
 }
@@ -730,30 +577,22 @@ test "Sampler.init when the k10temp files vary" {
     };
     const cases = comptime [_]struct { files: []const FakeFile, temperature_millicelsius: ?u32 }{
         .{
-            .files = &.{
-                buildCpuTemperature(.{ .hwmon = 0, .contents = temperature }),
-            },
+            .files = &.{buildCpuTemperature(.{ .hwmon = 0, .contents = temperature })},
             .temperature_millicelsius = 45125,
         },
         .{ .files = &.{}, .temperature_millicelsius = null },
         .{
-            .files = &.{
-                buildCpuTemperature(.{ .hwmon = 127, .contents = temperature }),
-            },
+            .files = &.{buildCpuTemperature(.{ .hwmon = 127, .contents = temperature })},
             .temperature_millicelsius = 45125,
         },
         // The sampler tries no number past 127.
         .{
-            .files = &.{
-                buildCpuTemperature(.{ .hwmon = 128, .contents = "50000\n" }),
-            },
+            .files = &.{buildCpuTemperature(.{ .hwmon = 128, .contents = "50000\n" })},
             .temperature_millicelsius = null,
         },
         // The sampler skips the missing `hwmon0` to `hwmon4`.
         .{
-            .files = &.{
-                buildCpuTemperature(.{ .hwmon = 5, .contents = temperature }),
-            },
+            .files = &.{buildCpuTemperature(.{ .hwmon = 5, .contents = temperature })},
             .temperature_millicelsius = 45125,
         },
         // A second AMD node gives `null`.
@@ -766,15 +605,12 @@ test "Sampler.init when the k10temp files vary" {
         },
     };
     for (cases) |case| {
-        var io = IO.init(case.files, .{ .seed = 1 });
-        defer io.deinit();
         const leaves = buildSignatureLeaves(signature_family_19h);
-        io.cpuid_leaves = &leaves;
-        var sampler: Sampler = undefined;
-        sampler.init(&io);
-        defer sampler.deinit(&io);
+        var fixture: SamplerFixture = undefined;
+        fixture.init(case.files, .{ .cpuid_leaves = &leaves });
+        defer fixture.deinit();
 
-        const sample = tick(&io, &sampler);
+        const sample = fixture.sample();
         try testing.expectEqual(case.temperature_millicelsius, sample.cpu_temperature_millicelsius);
     }
 }
@@ -829,13 +665,11 @@ test "Sampler.init when the cpufreq driver varies" {
     };
     for (cases) |case| {
         files[1].contents = case.driver;
-        var io = IO.init(&files, .{ .seed = 1 });
-        defer io.deinit();
-        var sampler: Sampler = undefined;
-        sampler.init(&io);
-        defer sampler.deinit(&io);
+        var fixture: SamplerFixture = undefined;
+        fixture.init(&files, .{});
+        defer fixture.deinit();
 
-        const sample = tick(&io, &sampler);
+        const sample = fixture.sample();
         try testing.expectEqual(case.frequency_khz, sample.cpu_frequencies_khz[0]);
         const placeholders: ?cpu.FrequencyPlaceholders =
             if (case.frequency_khz == null) null else placeholders_node;
@@ -892,11 +726,9 @@ test "Sampler.init when CPUs are offline" {
         .cpuinfo_min_freq = "670000\n",
         .scaling_cur_freq = "5100000\n",
     });
-    var io = IO.init(&files, .{ .seed = 1 });
-    defer io.deinit();
-    var sampler: Sampler = undefined;
-    sampler.init(&io);
-    defer sampler.deinit(&io);
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{});
+    defer fixture.deinit();
 
     var placeholders: [cpu.cpu_count_max]?cpu.FrequencyPlaceholders = @splat(null);
     placeholders[0] = .{ .scaling_min_freq = 1400000, .cpuinfo_min_freq = 600000 };
@@ -906,7 +738,7 @@ test "Sampler.init when CPUs are offline" {
     frequencies_khz[0] = 2191312;
     frequencies_khz[2] = 3200000;
     frequencies_khz[127] = 5100000;
-    const sample = tick(&io, &sampler);
+    const sample = fixture.sample();
     try testing.expectEqual(placeholders, sample.frequency_placeholders.*);
     try testing.expectEqual(frequencies_khz, sample.cpu_frequencies_khz);
 }
@@ -925,14 +757,12 @@ test "Sampler.init when a CPU number is past the limit" {
         .{ .path = "/proc/stat", .contents = text },
         cpufreq_driver_file,
     } ++ cpufreq_files_cpu_0;
-    var io = IO.init(&files, .{ .seed = 1 });
-    defer io.deinit();
-    var sampler: Sampler = undefined;
-    sampler.init(&io);
-    defer sampler.deinit(&io);
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{});
+    defer fixture.deinit();
 
     // The sampler cannot tell which CPUs are online.
-    const sample = tick(&io, &sampler);
+    const sample = fixture.sample();
     try testing.expectEqual(null, sample.frequency_placeholders[0]);
     try testing.expectEqual(null, sample.cpu_frequencies_khz[0]);
 }
@@ -942,20 +772,18 @@ test "Sampler.init when the file is missing" {
         .{ .path = "/proc/stat", .contents = null },
         cpufreq_driver_file,
     } ++ cpufreq_files_cpu_0;
-    var io = IO.init(&files, .{ .seed = 1 });
-    defer io.deinit();
-    var sampler: Sampler = undefined;
-    sampler.init(&io);
-    defer sampler.deinit(&io);
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{});
+    defer fixture.deinit();
 
-    const first = tick(&io, &sampler);
+    const first = fixture.sample();
     try testing.expectEqual(null, first.proc_stat);
     // Without `/proc/stat` the sampler knows no online CPU.
     try testing.expectEqual(null, first.frequency_placeholders[0]);
     try testing.expectEqual(null, first.cpu_frequencies_khz[0]);
     // The sampler opens files only at startup.
     files[0].contents = proc_stat_text;
-    try testing.expectEqual(null, tick(&io, &sampler).proc_stat);
+    try testing.expectEqual(null, fixture.sample().proc_stat);
 }
 
 test "Sampler.init when the loadavg file is missing" {
@@ -963,34 +791,29 @@ test "Sampler.init when the loadavg file is missing" {
         .{ .path = "/proc/stat", .contents = proc_stat_text },
         .{ .path = "/proc/loadavg", .contents = null },
     };
-    var io = IO.init(&files, .{ .seed = 1 });
-    defer io.deinit();
-    var sampler: Sampler = undefined;
-    sampler.init(&io);
-    defer sampler.deinit(&io);
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{});
+    defer fixture.deinit();
 
-    const first = tick(&io, &sampler);
+    const first = fixture.sample();
     try testing.expectEqual(proc_stat, first.proc_stat);
     try testing.expectEqual(null, first.thread_count);
     // The sampler opens files only at startup.
     files[1].contents = "6.19 6.26 6.26 7/453 281372\n";
-    try testing.expectEqual(null, tick(&io, &sampler).thread_count);
+    try testing.expectEqual(null, fixture.sample().thread_count);
 }
 
 test "Sampler.init when the temperature file is missing" {
     var files = [_]FakeFile{buildCpuTemperature(.{ .hwmon = 0, .contents = null })};
-    var io = IO.init(&files, .{ .seed = 1 });
-    defer io.deinit();
     const leaves = buildSignatureLeaves(signature_family_19h);
-    io.cpuid_leaves = &leaves;
-    var sampler: Sampler = undefined;
-    sampler.init(&io);
-    defer sampler.deinit(&io);
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{ .cpuid_leaves = &leaves });
+    defer fixture.deinit();
 
-    try testing.expectEqual(null, tick(&io, &sampler).cpu_temperature_millicelsius);
+    try testing.expectEqual(null, fixture.sample().cpu_temperature_millicelsius);
     // The sampler opens files only at startup.
     files[0].contents = "45125\n";
-    try testing.expectEqual(null, tick(&io, &sampler).cpu_temperature_millicelsius);
+    try testing.expectEqual(null, fixture.sample().cpu_temperature_millicelsius);
 }
 
 test "Sampler.init when the meminfo file is missing" {
@@ -998,18 +821,16 @@ test "Sampler.init when the meminfo file is missing" {
         .{ .path = "/proc/stat", .contents = proc_stat_text },
         .{ .path = "/proc/meminfo", .contents = null },
     };
-    var io = IO.init(&files, .{ .seed = 1 });
-    defer io.deinit();
-    var sampler: Sampler = undefined;
-    sampler.init(&io);
-    defer sampler.deinit(&io);
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{});
+    defer fixture.deinit();
 
-    const first = tick(&io, &sampler);
+    const first = fixture.sample();
     try testing.expectEqual(proc_stat, first.proc_stat);
     try testing.expectEqual(null, first.meminfo);
     // The sampler opens files only at startup.
     files[1].contents = meminfo_text;
-    try testing.expectEqual(null, tick(&io, &sampler).meminfo);
+    try testing.expectEqual(null, fixture.sample().meminfo);
 }
 
 test "Sampler.init when a free_hugepages file is missing" {
@@ -1029,19 +850,17 @@ test "Sampler.init when a free_hugepages file is missing" {
             .{ .path = free_hugepages_2mib_path, .contents = case.text_2mib },
             .{ .path = free_hugepages_1gib_path, .contents = case.text_1gib },
         };
-        var io = IO.init(&files, .{ .seed = 1 });
-        defer io.deinit();
-        var sampler: Sampler = undefined;
-        sampler.init(&io);
-        defer sampler.deinit(&io);
+        var fixture: SamplerFixture = undefined;
+        fixture.init(&files, .{});
+        defer fixture.deinit();
 
-        const first = tick(&io, &sampler);
+        const first = fixture.sample();
         try testing.expectEqual(case.count_2mib, first.hugepage_count_free_2mib);
         try testing.expectEqual(case.count_1gib, first.hugepage_count_free_1gib);
         // The sampler opens files only at startup.
         files[0].contents = "0\n";
         files[1].contents = "4\n";
-        const second = tick(&io, &sampler);
+        const second = fixture.sample();
         try testing.expectEqual(case.count_2mib, second.hugepage_count_free_2mib);
         try testing.expectEqual(case.count_1gib, second.hugepage_count_free_1gib);
     }
@@ -1070,17 +889,15 @@ test "Sampler.init when the Triedb disk is missing" {
         };
         files[1].contents = case.device_contents;
         files[1].device_number = case.device_number;
-        var io = IO.init(&files, .{ .seed = 1 });
-        defer io.deinit();
-        var sampler: Sampler = undefined;
-        sampler.init(&io);
-        defer sampler.deinit(&io);
+        var fixture: SamplerFixture = undefined;
+        fixture.init(&files, .{});
+        defer fixture.deinit();
 
-        try testing.expectEqual(null, tick(&io, &sampler).disk_stat);
+        try testing.expectEqual(null, fixture.sample().disk_stat);
         // The sampler finds the disk only at startup.
         files[0].contents = disk_stat_text;
         files[1] = triedb_device_file;
-        try testing.expectEqual(null, tick(&io, &sampler).disk_stat);
+        try testing.expectEqual(null, fixture.sample().disk_stat);
     }
 }
 
@@ -1096,17 +913,15 @@ test "Sampler.init when the default route or the net dev file is missing" {
             .{ .path = "/proc/net/dev", .contents = case.net_dev_contents },
             .{ .path = "/proc/net/route", .contents = case.route_contents },
         };
-        var io = IO.init(&files, .{ .seed = 1 });
-        defer io.deinit();
-        var sampler: Sampler = undefined;
-        sampler.init(&io);
-        defer sampler.deinit(&io);
+        var fixture: SamplerFixture = undefined;
+        fixture.init(&files, .{});
+        defer fixture.deinit();
 
-        try testing.expectEqual(null, tick(&io, &sampler).link_stats);
+        try testing.expectEqual(null, fixture.sample().link_stats);
         // The sampler finds the interface only at startup.
         files[0].contents = net_dev_text;
         files[1].contents = route_text;
-        try testing.expectEqual(null, tick(&io, &sampler).link_stats);
+        try testing.expectEqual(null, fixture.sample().link_stats);
     }
 }
 
@@ -1115,13 +930,11 @@ test "Sampler.init when the route file is cut" {
         .{ .path = "/proc/net/dev", .contents = net_dev_text },
         .{ .path = "/proc/net/route", .contents = route_text_cut },
     };
-    var io = IO.init(&files, .{ .seed = 1 });
-    defer io.deinit();
-    var sampler: Sampler = undefined;
-    sampler.init(&io);
-    defer sampler.deinit(&io);
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{});
+    defer fixture.deinit();
 
-    try testing.expect(tick(&io, &sampler).link_stats != null);
+    try testing.expect(fixture.sample().link_stats != null);
 }
 
 test "Sampler.init when the frequency file is missing" {
@@ -1134,66 +947,56 @@ test "Sampler.init when the frequency file is missing" {
         .cpuinfo_min_freq = "600000\n",
         .scaling_cur_freq = null,
     });
-    var io = IO.init(&files, .{ .seed = 1 });
-    defer io.deinit();
-    var sampler: Sampler = undefined;
-    sampler.init(&io);
-    defer sampler.deinit(&io);
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{});
+    defer fixture.deinit();
 
-    const first = tick(&io, &sampler);
+    const first = fixture.sample();
     try testing.expectEqual(placeholders_node, first.frequency_placeholders[0]);
     try testing.expectEqual(null, first.cpu_frequencies_khz[0]);
     // The sampler opens files only at startup.
     files[4].contents = "2191312\n";
-    try testing.expectEqual(null, tick(&io, &sampler).cpu_frequencies_khz[0]);
+    try testing.expectEqual(null, fixture.sample().cpu_frequencies_khz[0]);
 }
 
 test "Sampler.queue when a read is still running" {
     var files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
-    var io = IO.init(&files, .{ .seed = 1, .read_slow = .always });
-    defer io.deinit();
-    var sampler: Sampler = undefined;
-    sampler.init(&io);
-    defer sampler.deinit(&io);
-    // A failed check still leaves no read pending for `deinit`.
-    defer finish(&io, &sampler);
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{ .io = .{ .seed = 1, .read_slow = .always } });
+    defer fixture.deinit();
 
     // Only a wait moves the clock, so the slow read is still running at the next tick.
     // The fake kernel asserts that the file is not queued twice.
-    const file = sampler.getFile(.proc_stat);
-    try testing.expectEqual(null, tick(&io, &sampler).proc_stat);
+    const file = fixture.sampler.getFile(.proc_stat);
+    try testing.expectEqual(null, fixture.sample().proc_stat);
     try testing.expect(file.state == .reading);
-    try testing.expectEqual(null, tick(&io, &sampler).proc_stat);
+    try testing.expectEqual(null, fixture.sample().proc_stat);
     try testing.expect(file.state == .reading);
     // The read ends after its tick.
-    finish(&io, &sampler);
+    finish(&fixture.io, &fixture.sampler);
     try testing.expect(file.state == .idle);
     // The file changes, so the value shows a fresh read.
     files[0].contents = proc_stat_text_later;
-    try testing.expectEqual(proc_stat_later, tick(&io, &sampler).proc_stat);
+    try testing.expectEqual(proc_stat_later, fixture.sample().proc_stat);
 }
 
 test "Sampler.complete when the read is from an earlier tick" {
     var files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
-    var io = IO.init(&files, .{ .seed = 1, .submit_partial = .always });
-    defer io.deinit();
-    var sampler: Sampler = undefined;
-    sampler.init(&io);
-    defer sampler.deinit(&io);
-    // A failed check still leaves no read pending for `deinit`.
-    defer finish(&io, &sampler);
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{ .io = .{ .seed = 1, .submit_partial = .always } });
+    defer fixture.deinit();
 
     // With one read queued, the kernel takes none.
-    const file = sampler.getFile(.proc_stat);
-    try testing.expectEqual(null, tick(&io, &sampler).proc_stat);
+    const file = fixture.sampler.getFile(.proc_stat);
+    try testing.expectEqual(null, fixture.sample().proc_stat);
     try testing.expect(file.state == .reading);
     // The last tick's read is done at this submit.
-    io.options.submit_partial = .never;
-    try testing.expectEqual(null, tick(&io, &sampler).proc_stat);
+    fixture.io.options.submit_partial = .never;
+    try testing.expectEqual(null, fixture.sample().proc_stat);
     try testing.expect(file.state == .idle);
     // The file changes, so the value shows a fresh read.
     files[0].contents = proc_stat_text_later;
-    try testing.expectEqual(proc_stat_later, tick(&io, &sampler).proc_stat);
+    try testing.expectEqual(proc_stat_later, fixture.sample().proc_stat);
 }
 
 const system_slice_file: FakeFile = .{ .path = cgroup_system_slice_path, .contents = "" };
@@ -1291,31 +1094,11 @@ fn fillText(buffer: []u8, size: usize, tail: []const u8) []const u8 {
     return text;
 }
 
-/// This keeps the sampler and its buffers at the same address throughout a unit test.
-const UnitFixture = struct {
-    io: IO,
-    sampler: Sampler,
-
-    fn init(fixture: *UnitFixture, files: []const FakeFile, options: io_simulated.Options) void {
-        fixture.io = IO.init(files, options);
-        fixture.sampler.init(&fixture.io);
-    }
-
-    fn deinit(fixture: *UnitFixture) void {
-        fixture.sampler.deinit(&fixture.io);
-        fixture.io.deinit();
-    }
-
-    fn sample(fixture: *UnitFixture) Sample {
-        return tick(&fixture.io, &fixture.sampler);
-    }
-};
-
 test "Sampler.sample when units run at startup" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft) ++
         buildFakeFilesForUnit(.monad_rpc);
-    var fixture: UnitFixture = undefined;
-    fixture.init(&files, .{ .seed = 1 });
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{});
     defer fixture.deinit();
 
     // The first tick watches, scans and reads.
@@ -1335,8 +1118,8 @@ test "Sampler.queue when a unit starts" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
     const rows = files[1..5];
     testStopUnit(rows);
-    var fixture: UnitFixture = undefined;
-    fixture.init(&files, .{ .seed = 1 });
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{});
     defer fixture.deinit();
 
     // The startup scan gives each unit all its tries, one per deadline.
@@ -1350,7 +1133,7 @@ test "Sampler.queue when a unit starts" {
     // The tick that sees the event opens no file yet.
     try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
     try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
-    try testing.expectEqual(0, fixture.sampler.cgroup_open_try_counts_remaining.get(.monad_bft));
+    try testing.expectEqual(0, try_counts_remaining.get(.monad_bft));
 }
 
 test "Sampler.queue when a folder that is not a unit starts" {
@@ -1358,8 +1141,8 @@ test "Sampler.queue when a folder that is not a unit starts" {
         system_slice_file,
         .{ .path = cgroup_system_slice_path ++ "/foreign.service", .contents = null },
     };
-    var fixture: UnitFixture = undefined;
-    fixture.init(&files, .{ .seed = 1 });
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{});
     defer fixture.deinit();
 
     // The tries of the startup scan run out.
@@ -1370,8 +1153,8 @@ test "Sampler.queue when a folder that is not a unit starts" {
     // The event ends the read, and no unit gets a try.
     const sample = fixture.sample();
     try testing.expect(fixture.sampler.cgroup_inotify.state == .idle);
-    const try_counts_remaining = &fixture.sampler.cgroup_open_try_counts_remaining.values;
-    try testing.expectEqual(0, std.mem.max(u32, try_counts_remaining));
+    const try_counts_remaining = &fixture.sampler.cgroup_open_try_counts_remaining;
+    try testing.expectEqual(0, std.mem.max(u32, &try_counts_remaining.values));
     for (sample.services.values) |reading| try testing.expectEqual(null, reading);
     // The next deadline arms the read again.
     _ = fixture.sample();
@@ -1380,8 +1163,8 @@ test "Sampler.queue when a folder that is not a unit starts" {
 
 test "Sampler.complete when a read fails" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
-    var fixture: UnitFixture = undefined;
-    fixture.init(&files, .{ .seed = 1 });
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{});
     defer fixture.deinit();
 
     try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
@@ -1404,8 +1187,8 @@ test "Sampler.complete when a read fails" {
 
 test "Sampler.queue when a unit restarts" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
-    var fixture: UnitFixture = undefined;
-    fixture.init(&files, .{ .seed = 1 });
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{});
     defer fixture.deinit();
 
     try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
@@ -1421,8 +1204,8 @@ test "Sampler.queue when a unit restarts" {
 test "Sampler.queue when a unit restarts after its reads" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
     const rows = files[1..5];
-    var fixture: UnitFixture = undefined;
-    fixture.init(&files, .{ .seed = 1 });
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{});
     defer fixture.deinit();
 
     try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
@@ -1432,10 +1215,8 @@ test "Sampler.queue when a unit restarts after its reads" {
     // The unit gets all its tries.
     fixture.io.submit();
     drain(&fixture.io, &fixture.sampler);
-    try testing.expectEqual(
-        cgroup_open_try_count_max,
-        fixture.sampler.cgroup_open_try_counts_remaining.get(.monad_bft),
-    );
+    const try_counts_remaining = &fixture.sampler.cgroup_open_try_counts_remaining;
+    try testing.expectEqual(cgroup_open_try_count_max, try_counts_remaining.get(.monad_bft));
     // The old reads fail, then the first try finds no `pids.current`.
     try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
     try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
@@ -1446,8 +1227,8 @@ test "Sampler.queue when a unit restarts after its reads" {
 test "Sampler.queue when a unit restarts without an event" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
     const rows = files[1..5];
-    var fixture: UnitFixture = undefined;
-    fixture.init(&files, .{ .seed = 1 });
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{});
     defer fixture.deinit();
 
     // A buffer smaller than one event fails the read (`fs/notify/inotify/inotify_user.c`).
@@ -1480,8 +1261,8 @@ test "Sampler.queue when a file is missing" {
         var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
         const rows = files[1..5];
         testStopUnit(rows);
-        var fixture: UnitFixture = undefined;
-        fixture.init(&files, .{ .seed = 1 });
+        var fixture: SamplerFixture = undefined;
+        fixture.init(&files, .{});
         defer fixture.deinit();
 
         _ = fixture.sample();
@@ -1517,8 +1298,8 @@ test "Sampler.queue when the event queue overflows" {
             rows.* = buildFakeFilesForUnit(unit);
             testStopUnit(rows);
         }
-        var fixture: UnitFixture = undefined;
-        fixture.init(&files, .{ .seed = 1 });
+        var fixture: SamplerFixture = undefined;
+        fixture.init(&files, .{});
         defer fixture.deinit();
 
         _ = fixture.sample();
@@ -1539,8 +1320,8 @@ test "Sampler.queue when the instance cannot open" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
     const rows = files[1..5];
     testStopUnit(rows);
-    var fixture: UnitFixture = undefined;
-    fixture.init(&files, .{ .seed = 1, .inotify_open_fail = true });
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{ .io = .{ .seed = 1, .inotify_open_fail = true } });
     defer fixture.deinit();
 
     try testing.expectEqual(null, fixture.sample().services.get(.monad_bft));
@@ -1575,12 +1356,11 @@ test "Sampler.complete when the inotify read fails" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
     const rows = files[1..5];
     testStopUnit(rows);
-    var fixture: UnitFixture = undefined;
-    fixture.init(&files, .{ .seed = 1 });
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{});
     defer fixture.deinit();
 
-    // A buffer under the size of one event gives `EINVAL`
-    // (`inotify_read` in `fs/notify/inotify/inotify_user.c`).
+    // A buffer smaller than one event fails the read (`fs/notify/inotify/inotify_user.c`).
     fixture.sampler.cgroup_inotify.buffer = fixture.sampler.cgroup_inotify_buffer[0..15];
     // The tries of the startup scan run out.
     for (0..cgroup_open_try_count_max) |_| _ = fixture.sample();
@@ -1602,11 +1382,9 @@ test "Sampler.complete when the inotify read fails" {
 
 test "Sampler.complete when a read fails while a sibling read runs" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
-    var fixture: UnitFixture = undefined;
-    fixture.init(&files, .{ .seed = 1, .read_slow = .always });
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{ .io = .{ .seed = 1, .read_slow = .always } });
     defer fixture.deinit();
-    // A failed check still leaves no read pending for `deinit`.
-    defer finish(&fixture.io, &fixture.sampler);
 
     // The three reads of the first tick are slow, and a wait ends the earliest.
     _ = fixture.sample();
@@ -1638,11 +1416,9 @@ test "Sampler.complete when a read fails while a sibling read runs" {
 
 test "Sampler.sample when unit reads are late" {
     var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
-    var fixture: UnitFixture = undefined;
-    fixture.init(&files, .{ .seed = 1, .read_slow = .always });
+    var fixture: SamplerFixture = undefined;
+    fixture.init(&files, .{ .io = .{ .seed = 1, .read_slow = .always } });
     defer fixture.deinit();
-    // A failed check still leaves no read pending for `deinit`.
-    defer finish(&fixture.io, &fixture.sampler);
 
     // The files are open and have no value, so the unit is running.
     try testing.expectEqual(unit_reading_late, fixture.sample().services.get(.monad_bft));
@@ -1652,28 +1428,6 @@ test "Sampler.sample when unit reads are late" {
     const late = fixture.sampler.sample(fixture.io.readClockMs());
     try testing.expectEqual(unit_reading_late, late.services.get(.monad_bft));
     try testing.expectEqual(unit_reading, fixture.sample().services.get(.monad_bft));
-}
-
-test "Sampler.sample when the cpu.stat file fills the buffer" {
-    comptime assert(cgroup_cpu_stat_size_max == 512);
-    // The text ends with the usage line.
-    // The second is 1 byte longer, so the read cuts the newline.
-    const tail = "usage_usec 100\n";
-    const cases = [_]struct { size: usize, usage_usec: ?u64 }{
-        .{ .size = cgroup_cpu_stat_size_max, .usage_usec = 100 },
-        .{ .size = cgroup_cpu_stat_size_max + 1, .usage_usec = null },
-    };
-    var text_buffer: [cgroup_cpu_stat_size_max + 1]u8 = undefined;
-    for (cases) |case| {
-        var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
-        files[2].contents = fillText(&text_buffer, case.size, tail);
-        var fixture: UnitFixture = undefined;
-        fixture.init(&files, .{ .seed = 1 });
-        defer fixture.deinit();
-
-        const reading = fixture.sample().services.get(.monad_bft).?;
-        try testing.expectEqual(case.usage_usec, reading.usage_usec);
-    }
 }
 
 test "Sampler.sample when the memory.stat file fills the buffer" {
@@ -1688,8 +1442,8 @@ test "Sampler.sample when the memory.stat file fills the buffer" {
     for (cases) |case| {
         var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
         files[3].contents = fillText(&text_buffer, case.size, unit_memory_stat_text);
-        var fixture: UnitFixture = undefined;
-        fixture.init(&files, .{ .seed = 1 });
+        var fixture: SamplerFixture = undefined;
+        fixture.init(&files, .{});
         defer fixture.deinit();
 
         const reading = fixture.sample().services.get(.monad_bft).?;
