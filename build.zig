@@ -1,10 +1,29 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    const target = b.resolveTargetQuery(.{
-        // This matches the CPU Monad targets (`scripts/build-binaries` in monad-bft).
-        .cpu_arch = .x86_64,
-        .cpu_model = .{ .explicit = &std.Target.x86.cpu.haswell },
+    const target = resolveTarget(b);
+    addMontopSteps(b, target);
+    addTestStep(b);
+    addInstallTestsStep(b, target);
+    addSimulatorStep(b);
+}
+
+fn resolveTarget(b: *std.Build) std.Build.ResolvedTarget {
+    const cpu = b.option(
+        enum { x86_64, aarch64 },
+        "target",
+        "Build for this CPU (default: x86_64)",
+    ) orelse .x86_64;
+    return b.resolveTargetQuery(.{
+        .cpu_arch = switch (cpu) {
+            .x86_64 => .x86_64,
+            .aarch64 => .aarch64,
+        },
+        .cpu_model = switch (cpu) {
+            // This matches the CPU Monad targets (`scripts/build-binaries` in monad-bft).
+            .x86_64 => .{ .explicit = &std.Target.x86.cpu.haswell },
+            .aarch64 => .baseline,
+        },
         // This is the only system Monad ships for (`debian/` in monad-bft).
         .os_tag = .linux,
         // This is the kernel of Ubuntu 24.04, which Monad supports (`a816ed0d6` in monad-services).
@@ -12,7 +31,9 @@ pub fn build(b: *std.Build) void {
         // This means no libc.
         .abi = .none,
     });
+}
 
+fn addMontopSteps(b: *std.Build, target: std.Build.ResolvedTarget) void {
     const montop = b.addExecutable(.{
         .name = "montop",
         .root_module = b.createModule(.{
@@ -22,7 +43,6 @@ pub fn build(b: *std.Build) void {
             .optimize = .ReleaseSafe,
             // This removes thread-safety overhead.
             .single_threaded = true,
-            .link_libc = false,
         }),
     });
     addBuildZon(b, montop.root_module);
@@ -30,9 +50,10 @@ pub fn build(b: *std.Build) void {
     montop.compress_debug_sections = .zlib;
     b.installArtifact(montop);
 
-    const run = b.step("run", "Run montop");
-    run.dependOn(&b.addRunArtifact(montop).step);
+    b.step("run", "Run montop").dependOn(&b.addRunArtifact(montop).step);
+}
 
+fn addTestStep(b: *std.Build) void {
     const tidy = b.addTest(.{
         .name = "tidy",
         .root_module = b.createModule(.{
@@ -46,43 +67,18 @@ pub fn build(b: *std.Build) void {
     // This ignores the cache on every tidy run.
     run_tidy.has_side_effects = true;
 
-    const unit_tests = b.addTest(.{
-        .name = "unit_tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/unit_tests.zig"),
-            // This makes the tests run where the build runs.
-            .target = b.graph.host,
-            // This keeps the tests on one thread, so on Linux another thread is an io_uring worker.
-            .single_threaded = true,
-        }),
-    });
-    addBuildZon(b, unit_tests.root_module);
-    const run_unit_tests = b.addRunArtifact(unit_tests);
+    const step = b.step("test", "Run unit tests, simulations, and tidy");
+    step.dependOn(&run_tidy.step);
+    step.dependOn(&b.addRunArtifact(addUnitTests(b, b.graph.host)).step);
+}
 
-    // This builds the same tests for Linux, where the tests in `src/io_linux.zig` run.
-    // It installs `zig-out/test/unit_tests_linux` and does not run it.
-    const linux_test_arch = b.option(
-        enum { x86_64, aarch64 },
-        "linux-test-arch",
-        "Build the Linux tests for this CPU, like aarch64 for an Arm container (default x86_64)",
-    ) orelse .x86_64;
-    const linux_tests = b.addTest(.{
-        .name = "unit_tests_linux",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/unit_tests.zig"),
-            .target = switch (linux_test_arch) {
-                .x86_64 => target,
-                .aarch64 => b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux }),
-            },
-            // This keeps the tests on one thread, as above.
-            .single_threaded = true,
-        }),
-    });
-    addBuildZon(b, linux_tests.root_module);
-    const install_linux_tests = b.addInstallArtifact(linux_tests, .{
-        .dest_dir = .{ .override = .{ .custom = "test" } },
-    });
+fn addInstallTestsStep(b: *std.Build, target: std.Build.ResolvedTarget) void {
+    const step = b.step("install-tests", "Install all the tests and montop");
+    step.dependOn(b.getInstallStep());
+    step.dependOn(&b.addInstallArtifact(addUnitTests(b, target), .{}).step);
+}
 
+fn addSimulatorStep(b: *std.Build) void {
     const simulator = b.addExecutable(.{
         .name = "simulator",
         .root_module = b.createModule(.{
@@ -97,12 +93,22 @@ pub fn build(b: *std.Build) void {
     addBuildZon(b, simulator.root_module);
     const run_simulator = b.addRunArtifact(simulator);
     run_simulator.addPassthruArgs();
-    b.step("simulator", "Run the simulator on one seed").dependOn(&run_simulator.step);
 
-    const @"test" = b.step("test", "Run the tests and build them for Linux");
-    @"test".dependOn(&run_tidy.step);
-    @"test".dependOn(&run_unit_tests.step);
-    @"test".dependOn(&install_linux_tests.step);
+    b.step("simulator", "Run the simulator").dependOn(&run_simulator.step);
+}
+
+fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.Compile {
+    const unit_tests = b.addTest(.{
+        .name = "unit_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/unit_tests.zig"),
+            .target = target,
+            // This keeps the tests on one thread, so on Linux another thread is an io_uring worker.
+            .single_threaded = true,
+        }),
+    });
+    addBuildZon(b, unit_tests.root_module);
+    return unit_tests;
 }
 
 /// This lets the code read the version in `build.zig.zon`, so `src/` has no copy of it.
