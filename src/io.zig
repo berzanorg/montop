@@ -34,6 +34,9 @@ pub const CpuidRegisters = struct { eax: u32, ebx: u32, ecx: u32, edx: u32 };
 /// This is the number of a device, as `statx` gives it.
 pub const DeviceNumber = struct { major: u32, minor: u32 };
 
+/// This is the size of a terminal in characters (`man 2 ioctl_tty`).
+pub const Dimensions = struct { row_count: u16, column_count: u16 };
+
 /// This returns the name of a public function that differs between two IOs, or `null`.
 /// Each public function must have a function of the same name in the other IO.
 /// Two functions match when their return types and their parameters after the first are the same.

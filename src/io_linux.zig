@@ -15,7 +15,16 @@ const UserData = @import("io.zig").UserData;
 const Completion = @import("io.zig").Completion;
 const CpuidRegisters = @import("io.zig").CpuidRegisters;
 const DeviceNumber = @import("io.zig").DeviceNumber;
+const Dimensions = @import("io.zig").Dimensions;
 const stdx = @import("stdx.zig");
+
+/// With `O_NONBLOCK`, a write to a full terminal fails instead of waiting.
+const terminal_flags: linux.O = .{
+    .ACCMODE = .RDWR,
+    .NOCTTY = true,
+    .NONBLOCK = true,
+    .CLOEXEC = true,
+};
 
 /// This says why the ring could not be made.
 pub const InitError = error{
@@ -407,7 +416,106 @@ pub const IO = struct {
         const nanoseconds: u64 = @intCast(time.nsec);
         return seconds * std.time.ms_per_s + nanoseconds / std.time.ns_per_ms;
     }
+
+    /// This opens the controlling terminal, or returns `null` when the process has none
+    /// (`tty_open_current_tty` in `drivers/tty/tty_io.c`).
+    pub fn openTerminal(io: *IO) ?i32 {
+        _ = io;
+        const result = linux.open("/dev/tty", terminal_flags, 0);
+        switch (linux.errno(result)) {
+            .SUCCESS => {},
+            // The program gives the path and no `dirfd`, so `EFAULT` and `EBADF` are bugs.
+            .FAULT, .BADF => unreachable,
+            else => return null,
+        }
+        assert(result <= std.math.maxInt(i32));
+        return @intCast(result);
+    }
+
+    /// This reads the size of a terminal, or returns `null` when the call fails.
+    pub fn readDimensions(io: *IO, fd: i32) ?Dimensions {
+        _ = io;
+        assert(fd >= 0);
+        var winsize: std.posix.winsize = undefined;
+        const result = linux.ioctl(fd, linux.T.IOCGWINSZ, @intFromPtr(&winsize));
+        if (!isIoctlSuccessful(result)) return null;
+        return .{ .row_count = winsize.row, .column_count = winsize.col };
+    }
+
+    /// This says if this process is in the foreground, or `null` when it cannot tell.
+    pub fn readForeground(io: *IO, fd: i32) ?bool {
+        _ = io;
+        assert(fd >= 0);
+        var foreground_group: linux.pid_t = undefined;
+        if (!isIoctlSuccessful(linux.tcgetpgrp(fd, &foreground_group))) return null;
+        assert(foreground_group >= 0);
+        // A process can always read its own group (`getpgid` in `kernel/sys.c`).
+        const result = linux.getpgid(0);
+        assert(linux.errno(result) == .SUCCESS);
+        assert(result <= std.math.maxInt(linux.pid_t));
+        const group: linux.pid_t = @intCast(result);
+        // A process group outside our PID namespace reads as 0 (`pid_nr_ns` in `kernel/pid.c`).
+        if (group == 0) return null;
+        return foreground_group == group;
+    }
+
+    /// This reads the settings of a terminal, or returns `null` when the call fails.
+    pub fn readTermios(io: *IO, fd: i32) ?linux.termios {
+        _ = io;
+        assert(fd >= 0);
+        // The kernel fills only the start of the struct (`include/uapi/asm-generic/termbits.h`).
+        var termios = std.mem.zeroes(linux.termios);
+        if (!isIoctlSuccessful(linux.tcgetattr(fd, &termios))) return null;
+        return termios;
+    }
+
+    /// This applies the new settings right away, if it can.
+    pub fn writeTermios(io: *IO, fd: i32, termios: linux.termios) void {
+        _ = io;
+        assert(fd >= 0);
+        _ = isIoctlSuccessful(linux.tcsetattr(fd, .NOW, &termios));
+    }
+
+    /// This throws away output the terminal has not shown yet, if it can.
+    pub fn discardTerminalOutput(io: *IO, fd: i32) void {
+        _ = io;
+        assert(fd >= 0);
+        // Zig's std lacks this Linux constant (`include/uapi/asm-generic/termbits-common.h`).
+        const TCOFLUSH = 1;
+        // Linux drops the output in `__tty_perform_flush` (`drivers/tty/tty_ioctl.c`).
+        _ = isIoctlSuccessful(linux.ioctl(fd, linux.T.CFLSH, TCOFLUSH));
+    }
+
+    /// This writes to a terminal once, or returns `null` when the write fails.
+    /// A write can take only the first bytes.
+    pub fn writeTerminal(io: *IO, fd: i32, buffer: []const u8) ?usize {
+        _ = io;
+        assert(fd >= 0);
+        assert(buffer.len > 0);
+        const result = linux.write(fd, buffer.ptr, buffer.len);
+        switch (linux.errno(result)) {
+            .SUCCESS => {},
+            // The buffer and the file come from the program, so these are bugs.
+            .FAULT, .BADF => unreachable,
+            // A full terminal gives `EAGAIN` (`n_tty_write` in `drivers/tty/n_tty.c`).
+            // A hung up terminal gives `EIO` (`hung_up_tty_write` in `drivers/tty/tty_io.c`).
+            else => return null,
+        }
+        assert(result <= buffer.len);
+        return result;
+    }
 };
+
+/// This says if a terminal `ioctl` worked, which a hang up or the background can stop.
+/// A hung up terminal gives `EIO` (`hung_up_tty_ioctl` in `drivers/tty/tty_io.c`).
+fn isIoctlSuccessful(result: usize) bool {
+    return switch (linux.errno(result)) {
+        .SUCCESS => true,
+        // The buffer and the file come from the program, so these are bugs.
+        .FAULT, .BADF => unreachable,
+        else => false,
+    };
+}
 
 const testing = std.testing;
 
@@ -1203,4 +1311,322 @@ test "IO.readClockMs" {
     const first_ms = io.readClockMs();
     try testing.expect(first_ms > 0);
     try testing.expect(io.readClockMs() >= first_ms);
+}
+
+/// This opens a pseudoterminal, or skips the test where the system has none.
+/// The slave is the terminal the program sees, and the master plays the user's window.
+/// Opening the pair leaves the test's own terminal alone.
+fn openPseudoterminal(io: *IO) !struct { master: i32, slave: i32 } {
+    // The master blocks, so a read waits for bytes that the kernel passes on later.
+    const master_flags: linux.O = .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true };
+    const master_result = linux.open("/dev/ptmx", master_flags, 0);
+    switch (linux.errno(master_result)) {
+        .NOENT, .ACCES, .PERM => return error.SkipZigTest,
+        else => {},
+    }
+    try testing.expectEqual(.SUCCESS, linux.errno(master_result));
+    assert(master_result <= std.math.maxInt(i32));
+    const master: i32 = @intCast(master_result);
+    errdefer io.close(master);
+    // A new slave is locked until the master unlocks it (`pty_set_lock` in `drivers/tty/pty.c`).
+    const lock: c_int = 0;
+    const lock_result = linux.ioctl(master, linux.T.IOCSPTLCK, @intFromPtr(&lock));
+    try testing.expectEqual(.SUCCESS, linux.errno(lock_result));
+    var number: c_uint = undefined;
+    const number_result = linux.ioctl(master, linux.T.IOCGPTN, @intFromPtr(&number));
+    try testing.expectEqual(.SUCCESS, linux.errno(number_result));
+
+    var path_buffer: [32]u8 = undefined;
+    const path = try std.mem.printSentinel(&path_buffer, "/dev/pts/{d}", .{number}, 0);
+    const slave_result = linux.open(path, terminal_flags, 0);
+    switch (linux.errno(slave_result)) {
+        .NOENT, .ACCES, .PERM => return error.SkipZigTest,
+        else => {},
+    }
+    try testing.expectEqual(.SUCCESS, linux.errno(slave_result));
+    assert(slave_result <= std.math.maxInt(i32));
+    return .{ .master = master, .slave = @intCast(slave_result) };
+}
+
+/// This opens a pseudoterminal and closes its master, which hangs up the slave
+/// (`pty_close` in `drivers/tty/pty.c`).
+fn openHungUpPseudoterminal(io: *IO) !i32 {
+    const pseudoterminal = try openPseudoterminal(io);
+    io.close(pseudoterminal.master);
+    return pseudoterminal.slave;
+}
+
+/// This sets the size of a pseudoterminal through its master, as a terminal window does.
+fn writeDimensions(master: i32, dimensions: Dimensions) !void {
+    const winsize: std.posix.winsize = .{
+        .row = dimensions.row_count,
+        .col = dimensions.column_count,
+        .xpixel = 0,
+        .ypixel = 0,
+    };
+    const result = linux.ioctl(master, linux.T.IOCSWINSZ, @intFromPtr(&winsize));
+    try testing.expectEqual(.SUCCESS, linux.errno(result));
+}
+
+/// This forks a child that leads a new session, and returns 0 in the child.
+/// The child takes `slave` as its controlling terminal when it is given
+/// (`tiocsctty` in `drivers/tty/tty_jobctrl.c`).
+/// The child must end with `exitChild`, so it never runs the other tests.
+fn forkSession(slave: ?i32) !linux.pid_t {
+    const result = linux.fork();
+    try testing.expectEqual(.SUCCESS, linux.errno(result));
+    assert(result <= std.math.maxInt(linux.pid_t));
+    const pid: linux.pid_t = @intCast(result);
+    if (pid > 0) return pid;
+    // A child leads no group, so `setsid` works (`ksys_setsid` in `kernel/sys.c`).
+    assert(linux.errno(linux.setsid()) == .SUCCESS);
+    if (slave) |fd| assert(linux.errno(linux.ioctl(fd, linux.T.IOCSCTTY, 0)) == .SUCCESS);
+    return pid;
+}
+
+/// This ends the child with status 0 when its check passed.
+fn exitChild(is_passed: bool) noreturn {
+    linux.exit_group(if (is_passed) 0 else 1);
+}
+
+/// This waits for the child and checks that it ended with status 0.
+fn expectChildPassed(pid: linux.pid_t) !void {
+    assert(pid > 0);
+    var status: i32 = undefined;
+    const result = linux.waitpid(pid, &status, 0);
+    try testing.expectEqual(.SUCCESS, linux.errno(result));
+    try testing.expect(linux.W.IFEXITED(@bitCast(status)));
+    try testing.expectEqual(0, linux.W.EXITSTATUS(@bitCast(status)));
+}
+
+test "IO.openTerminal" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const pseudoterminal = try openPseudoterminal(&io);
+    defer io.close(pseudoterminal.master);
+    defer io.close(pseudoterminal.slave);
+    const dimensions: Dimensions = .{ .row_count = 50, .column_count = 132 };
+    try writeDimensions(pseudoterminal.master, dimensions);
+
+    // The size shows that `/dev/tty` opened the pseudoterminal.
+    const pid = try forkSession(pseudoterminal.slave);
+    if (pid == 0) {
+        const fd = io.openTerminal() orelse exitChild(false);
+        exitChild(std.meta.eql(io.readDimensions(fd), dimensions));
+    }
+    try expectChildPassed(pid);
+}
+
+test "IO.openTerminal when the process has no terminal" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+
+    const pid = try forkSession(null);
+    if (pid == 0) exitChild(io.openTerminal() == null);
+    try expectChildPassed(pid);
+}
+
+test "IO.readDimensions" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const pseudoterminal = try openPseudoterminal(&io);
+    defer io.close(pseudoterminal.master);
+    defer io.close(pseudoterminal.slave);
+
+    // A new pseudoterminal has no size until its window sets one.
+    const dimensions_new: Dimensions = .{ .row_count = 0, .column_count = 0 };
+    try testing.expectEqual(dimensions_new, io.readDimensions(pseudoterminal.slave));
+    const dimensions: Dimensions = .{ .row_count = 50, .column_count = 132 };
+    try writeDimensions(pseudoterminal.master, dimensions);
+    try testing.expectEqual(dimensions, io.readDimensions(pseudoterminal.slave));
+}
+
+test "IO.readDimensions when the terminal hangs up" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const slave = try openHungUpPseudoterminal(&io);
+    defer io.close(slave);
+
+    try testing.expectEqual(null, io.readDimensions(slave));
+}
+
+test "IO.readForeground" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const pseudoterminal = try openPseudoterminal(&io);
+    defer io.close(pseudoterminal.master);
+    defer io.close(pseudoterminal.slave);
+
+    // A session leader that takes a terminal puts its group in the foreground.
+    const pid = try forkSession(pseudoterminal.slave);
+    if (pid == 0) exitChild(io.readForeground(pseudoterminal.slave) orelse false);
+    try expectChildPassed(pid);
+}
+
+test "IO.readForeground when no group is in the foreground" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const pseudoterminal = try openPseudoterminal(&io);
+    defer io.close(pseudoterminal.master);
+    defer io.close(pseudoterminal.slave);
+
+    // The master reads the foreground group of the slave, which no session holds.
+    // A slave with no foreground group reads as 0 (`tiocgpgrp` in `drivers/tty/tty_jobctrl.c`).
+    try testing.expectEqual(false, io.readForeground(pseudoterminal.master));
+}
+
+test "IO.readForeground when the terminal is not the controlling terminal" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const pseudoterminal = try openPseudoterminal(&io);
+    defer io.close(pseudoterminal.master);
+    defer io.close(pseudoterminal.slave);
+
+    try testing.expectEqual(null, io.readForeground(pseudoterminal.slave));
+}
+
+test "IO.readForeground when the terminal hangs up" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const slave = try openHungUpPseudoterminal(&io);
+    defer io.close(slave);
+
+    try testing.expectEqual(null, io.readForeground(slave));
+}
+
+test "IO.readTermios" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const pseudoterminal = try openPseudoterminal(&io);
+    defer io.close(pseudoterminal.master);
+    defer io.close(pseudoterminal.slave);
+
+    // A new terminal reads lines and echoes (`tty_std_termios` in `drivers/tty/tty_io.c`).
+    const termios = io.readTermios(pseudoterminal.slave).?;
+    try testing.expect(termios.lflag.ICANON);
+    try testing.expect(termios.lflag.ECHO);
+    try testing.expectEqual(std.mem.zeroes(linux.speed_t), termios.ispeed);
+    try testing.expectEqual(std.mem.zeroes(linux.speed_t), termios.ospeed);
+}
+
+test "IO.readTermios when the terminal hangs up" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const slave = try openHungUpPseudoterminal(&io);
+    defer io.close(slave);
+
+    try testing.expectEqual(null, io.readTermios(slave));
+}
+
+test "IO.writeTermios" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const pseudoterminal = try openPseudoterminal(&io);
+    defer io.close(pseudoterminal.master);
+    defer io.close(pseudoterminal.slave);
+
+    var termios = io.readTermios(pseudoterminal.slave).?;
+    termios.lflag.ICANON = false;
+    termios.lflag.ECHO = false;
+    io.writeTermios(pseudoterminal.slave, termios);
+    try testing.expectEqual(termios, io.readTermios(pseudoterminal.slave).?);
+}
+
+test "IO.writeTermios when the terminal hangs up" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const slave = try openHungUpPseudoterminal(&io);
+    defer io.close(slave);
+
+    // The call must not crash on a hung up terminal.
+    io.writeTermios(slave, std.mem.zeroes(linux.termios));
+}
+
+test "IO.discardTerminalOutput" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const pseudoterminal = try openPseudoterminal(&io);
+    defer io.close(pseudoterminal.master);
+    defer io.close(pseudoterminal.slave);
+
+    const flags: linux.O = .{ .ACCMODE = .RDWR, .NONBLOCK = true };
+    const flags_bits: u32 = @bitCast(flags);
+    const flags_result = linux.fcntl(pseudoterminal.master, linux.F.SETFL, flags_bits);
+    try testing.expectEqual(.SUCCESS, linux.errno(flags_result));
+    const packet: c_int = 1;
+    const packet_result = linux.ioctl(pseudoterminal.master, linux.T.IOCPKT, @intFromPtr(&packet));
+    try testing.expectEqual(.SUCCESS, linux.errno(packet_result));
+
+    // In packet mode a discard sends one status byte (`pty_flush_buffer` in `drivers/tty/pty.c`).
+    io.discardTerminalOutput(pseudoterminal.slave);
+    var buffer: [8]u8 = undefined;
+    const result = linux.read(pseudoterminal.master, &buffer, buffer.len);
+    try testing.expectEqual(.SUCCESS, linux.errno(result));
+    try testing.expectEqualSlices(u8, &.{linux.T.IOCPKT_FLUSHWRITE}, buffer[0..result]);
+}
+
+test "IO.discardTerminalOutput when the terminal hangs up" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const slave = try openHungUpPseudoterminal(&io);
+    defer io.close(slave);
+
+    // The call must not crash on a hung up terminal.
+    io.discardTerminalOutput(slave);
+}
+
+test "IO.writeTerminal" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const pseudoterminal = try openPseudoterminal(&io);
+    defer io.close(pseudoterminal.master);
+    defer io.close(pseudoterminal.slave);
+
+    try testing.expectEqual(3, io.writeTerminal(pseudoterminal.slave, "abc"));
+    var buffer: [8]u8 = undefined;
+    const result = linux.read(pseudoterminal.master, &buffer, buffer.len);
+    try testing.expectEqual(.SUCCESS, linux.errno(result));
+    try testing.expectEqualStrings("abc", buffer[0..result]);
+}
+
+test "IO.writeTerminal when the terminal is full" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const pseudoterminal = try openPseudoterminal(&io);
+    defer io.close(pseudoterminal.master);
+    defer io.close(pseudoterminal.slave);
+
+    // A full terminal makes the write fail instead of waiting.
+    const buffer: [4096]u8 = @splat('a');
+    try testing.expectEqual(buffer.len, io.writeTerminal(pseudoterminal.slave, &buffer));
+    // The 64 writes give 256 KiB, and a pseudoterminal holds about 12 KiB (`pty_common_install`).
+    for (0..64) |_| {
+        if (io.writeTerminal(pseudoterminal.slave, &buffer) == null) break;
+    } else return error.TestUnexpectedResult;
+}
+
+test "IO.writeTerminal when the terminal hangs up" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const slave = try openHungUpPseudoterminal(&io);
+    defer io.close(slave);
+
+    try testing.expectEqual(null, io.writeTerminal(slave, "abc"));
 }

@@ -4,6 +4,7 @@
 //! Its inotify reports the folders made in the table.
 //! Its one socket talks to a fake server that the test sets.
 //! Its standard output goes to a writer that the test sets.
+//! Its terminal is a struct that the test sets.
 //! Its faults and clock come from one seed, so a run repeats exactly.
 
 const std = @import("std");
@@ -17,6 +18,7 @@ const Address = @import("io.zig").Address;
 const Completion = @import("io.zig").Completion;
 const CpuidRegisters = @import("io.zig").CpuidRegisters;
 const DeviceNumber = @import("io.zig").DeviceNumber;
+const Dimensions = @import("io.zig").Dimensions;
 const findDifferentFunction = @import("io.zig").findDifferentFunction;
 const io_linux = @import("io_linux.zig");
 
@@ -129,6 +131,19 @@ pub const FakeServer = struct {
     pub const End = struct { size: u64, reset: bool };
 };
 
+/// This is the controlling terminal.
+/// A test may change it between calls.
+pub const FakeTerminal = struct {
+    dimensions: Dimensions = .{ .row_count = 24, .column_count = 80 },
+    /// This is `false` while another process group is in the foreground.
+    is_foreground: bool = true,
+    termios: linux.termios = std.mem.zeroes(linux.termios),
+    /// This takes the bytes of `writeTerminal`, through a writer that the test owns.
+    output: ?*std.Io.Writer = null,
+    /// This makes every call on the terminal fail, as after a hang up.
+    is_hung_up: bool = false,
+};
+
 /// This is the chance of a fault, as a fraction.
 pub const Chance = struct {
     numerator: u32,
@@ -166,9 +181,9 @@ pub const Options = struct {
     clock_jump: Chance = .never,
     /// This posts the completions that a `submitAndWait` call makes ready in random order.
     completion_shuffle: Chance = .never,
-    /// This makes a write take only some of its bytes, like an almost full pipe.
+    /// This makes a write take only some of its bytes, like an almost full pipe or terminal.
     write_short: Chance = .never,
-    /// This makes a write fail, like on a full disk.
+    /// This makes a write fail, like on a full disk or terminal.
     write_fail: Chance = .never,
 };
 
@@ -186,6 +201,8 @@ const OpenFile = union(enum) {
     socket,
     /// This marks standard output, which has no number in `open_files`.
     stdout,
+    /// This is the terminal, whose state is in `IO.terminal`.
+    terminal,
 };
 
 /// This is the one inotify instance.
@@ -425,6 +442,9 @@ pub const IO = struct {
     inotify: ?Inotify,
     /// This takes the bytes of standard output, through a writer that the test owns.
     stdout: ?*std.Io.Writer,
+    /// This is `null` while the process has no terminal.
+    /// A test may set it.
+    terminal: ?FakeTerminal,
 
     /// This makes a fake kernel over a file table that the test owns.
     pub fn init(files: []const FakeFile, options: Options) IO {
@@ -452,6 +472,7 @@ pub const IO = struct {
             .queued_count = 0,
             .inotify = null,
             .stdout = null,
+            .terminal = null,
         };
     }
 
@@ -471,7 +492,8 @@ pub const IO = struct {
     pub fn queueRead(io: *IO, user_data: UserData, fd: i32, buffer: []u8) void {
         assert(buffer.len > 0);
         assert(buffer.len <= std.math.maxInt(u32));
-        assert(io.getOpenFile(fd).* != .socket);
+        const open_file = io.getOpenFile(fd).*;
+        assert(open_file == .file or open_file == .inotify);
         @memset(buffer, junk);
         io.queue(user_data, fd, .{ .read = buffer });
     }
@@ -535,7 +557,7 @@ pub const IO = struct {
         assert(io.getOpenFile(fd).* == .socket);
         const running_requests = io.requests[io.completed_count..][0..io.running_count];
         for (running_requests, 0..) |*running, index| switch (running.open_file) {
-            .file, .inotify, .stdout => {},
+            .file, .inotify, .stdout, .terminal => {},
             .socket => {
                 running.result = result_canceled;
                 // The index is below `submission_entry_count`, so it fits in `u32`.
@@ -592,6 +614,8 @@ pub const IO = struct {
                 .file => taken.ready_ms = io.drawReadyMs(io.options.read_slow),
                 .inotify => taken.ready_ms = std.math.maxInt(u64),
                 .stdout => taken.ready_ms = io.clock_ms,
+                // The `openTerminal` call asserts that no queued request has the terminal's number.
+                .terminal => unreachable,
                 .socket => {
                     const socket = &io.socket.?;
                     switch (taken.kind) {
@@ -701,6 +725,8 @@ pub const IO = struct {
                 running.result = inotify.read(running.kind.read);
             },
             .stdout => running.result = io.writeStdout(running.kind.write),
+            // The `submit` call asserts that no request lands on the terminal.
+            .terminal => unreachable,
             .socket => {
                 // The `close` call asserts that no request of a closed socket runs.
                 const socket = &io.socket.?;
@@ -801,7 +827,7 @@ pub const IO = struct {
         const taken = io.requests[0 .. io.completed_count + io.running_count];
         const queued = io.requests[taken.len..][0..io.queued_count];
         switch (io.open_files[index].?) {
-            .file => {},
+            .file, .terminal => {},
             .inotify => {
                 // Unlike Linux, the fake drops an instance that a ring read holds.
                 // A done read whose completion is not taken is fine.
@@ -885,6 +911,67 @@ pub const IO = struct {
         return io.clock_ms;
     }
 
+    /// This opens the terminal, or returns `null` when there is none or it hung up.
+    /// It gives the lowest free number, as `open` does.
+    pub fn openTerminal(io: *IO) ?i32 {
+        const terminal = io.terminal orelse return null;
+        if (terminal.is_hung_up) return null;
+        const fd = io.insertOpenFile(.terminal);
+        const taken = io.requests[0 .. io.completed_count + io.running_count];
+        const queued = io.requests[taken.len..][0..io.queued_count];
+        for (queued) |request| assert(request.fd != fd);
+        return fd;
+    }
+
+    /// This returns the size of the terminal, or `null` after a hang up.
+    pub fn readDimensions(io: *IO, fd: i32) ?Dimensions {
+        const terminal = io.getTerminal(fd) orelse return null;
+        return terminal.dimensions;
+    }
+
+    /// This says if the process group is in the foreground, or returns `null` after a hang up.
+    pub fn readForeground(io: *IO, fd: i32) ?bool {
+        const terminal = io.getTerminal(fd) orelse return null;
+        return terminal.is_foreground;
+    }
+
+    /// This returns the settings of the terminal, or `null` after a hang up.
+    pub fn readTermios(io: *IO, fd: i32) ?linux.termios {
+        const terminal = io.getTerminal(fd) orelse return null;
+        return terminal.termios;
+    }
+
+    /// This sets the settings of the terminal, unless it hung up.
+    pub fn writeTermios(io: *IO, fd: i32, termios: linux.termios) void {
+        const terminal = io.getTerminal(fd) orelse return;
+        terminal.termios = termios;
+    }
+
+    /// Writes go out at once here, so nothing is left to throw away.
+    pub fn discardTerminalOutput(io: *IO, fd: i32) void {
+        _ = io.getTerminal(fd);
+    }
+
+    /// This writes to the terminal's `output`, or only the first bytes when the write is short.
+    /// It returns `null` when the write fails or after a hang up.
+    pub fn writeTerminal(io: *IO, fd: i32, buffer: []const u8) ?usize {
+        assert(buffer.len > 0);
+        const terminal = io.getTerminal(fd) orelse return null;
+        if (io.drawFault(io.options.write_fail)) return null;
+        const size = io.drawWriteSize(buffer.len);
+        // The test's writer has room for every byte it expects.
+        terminal.output.?.writeAll(buffer[0..size]) catch unreachable;
+        return size;
+    }
+
+    /// This returns the terminal of a number, or `null` after a hang up.
+    /// It asserts that the number is the terminal's.
+    fn getTerminal(io: *IO, fd: i32) ?*FakeTerminal {
+        assert(io.getOpenFile(fd).* == .terminal);
+        const terminal = &io.terminal.?;
+        return if (terminal.is_hung_up) null else terminal;
+    }
+
     /// This queues the new or replaced rows in the watched folder, in table order.
     fn submitInotifyEvents(io: *IO) void {
         if (io.inotify == null) return;
@@ -908,14 +995,19 @@ pub const IO = struct {
     /// This writes the bytes to `stdout`, or only the first ones when the write is short.
     fn writeStdout(io: *IO, buffer: []const u8) i32 {
         if (io.drawFault(io.options.write_fail)) return result_no_space;
-        var size = buffer.len;
-        if (size > 1 and io.drawFault(io.options.write_short)) {
-            size = io.generator.random().intRangeLessThan(usize, 1, size);
-        }
+        const size = io.drawWriteSize(buffer.len);
         // The test's writer has room for every byte it expects.
         io.stdout.?.writeAll(buffer[0..size]) catch unreachable;
         assert(size <= std.math.maxInt(i32));
         return @intCast(size);
+    }
+
+    /// This returns how many bytes a write of `size` bytes takes.
+    /// It takes all, or 1 to `size - 1` when `write_short` draws.
+    fn drawWriteSize(io: *IO, size: usize) usize {
+        assert(size > 0);
+        if (size == 1 or !io.drawFault(io.options.write_short)) return size;
+        return io.generator.random().intRangeLessThan(usize, 1, size);
     }
 
     /// This returns what an open file number points to.
@@ -2348,4 +2440,220 @@ test "IO.readClockMs" {
     io.submit();
     try testing.expectEqual(start_ms, io.readClockMs());
     try testing.expectEqual(1, io.take().?.result);
+}
+
+/// This makes a fake kernel with the terminal and opens it.
+fn testOpenTerminal(terminal: FakeTerminal, options: Options) struct { io: IO, fd: i32 } {
+    var io = IO.init(&.{}, options);
+    io.terminal = terminal;
+    const fd = io.openTerminal().?;
+    return .{ .io = io, .fd = fd };
+}
+
+test "IO.openTerminal" {
+    var io = IO.init(&test_files, .{ .seed = 1 });
+    defer io.deinit();
+    io.terminal = .{};
+
+    // Files and the terminal share the numbers.
+    const file_fd = io.open("/proc/loadavg").?;
+    defer io.close(file_fd);
+    const fd = io.openTerminal().?;
+    defer io.close(fd);
+    try testing.expectEqual(file_fd + 1, fd);
+}
+
+test "IO.openTerminal when the process has no terminal" {
+    var io = IO.init(&.{}, .{ .seed = 1 });
+    defer io.deinit();
+
+    try testing.expectEqual(null, io.openTerminal());
+}
+
+test "IO.openTerminal when the terminal hangs up" {
+    var io = IO.init(&.{}, .{ .seed = 1 });
+    defer io.deinit();
+    io.terminal = .{ .is_hung_up = true };
+
+    try testing.expectEqual(null, io.openTerminal());
+}
+
+test "IO.readDimensions" {
+    var opened = testOpenTerminal(.{}, .{ .seed = 1 });
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    const dimensions_default: Dimensions = .{ .row_count = 24, .column_count = 80 };
+    try testing.expectEqual(dimensions_default, io.readDimensions(fd));
+    const dimensions: Dimensions = .{ .row_count = 50, .column_count = 132 };
+    io.terminal.?.dimensions = dimensions;
+    try testing.expectEqual(dimensions, io.readDimensions(fd));
+}
+
+test "IO.readDimensions when the terminal hangs up" {
+    var opened = testOpenTerminal(.{}, .{ .seed = 1 });
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    io.terminal.?.is_hung_up = true;
+    try testing.expectEqual(null, io.readDimensions(fd));
+}
+
+test "IO.readForeground" {
+    var opened = testOpenTerminal(.{}, .{ .seed = 1 });
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    try testing.expectEqual(true, io.readForeground(fd));
+}
+
+test "IO.readForeground when another group is in the foreground" {
+    var opened = testOpenTerminal(.{}, .{ .seed = 1 });
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    io.terminal.?.is_foreground = false;
+    try testing.expectEqual(false, io.readForeground(fd));
+}
+
+test "IO.readForeground when the terminal hangs up" {
+    var opened = testOpenTerminal(.{}, .{ .seed = 1 });
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    io.terminal.?.is_hung_up = true;
+    try testing.expectEqual(null, io.readForeground(fd));
+}
+
+test "IO.readTermios" {
+    var termios = std.mem.zeroes(linux.termios);
+    termios.lflag.ICANON = true;
+    var opened = testOpenTerminal(.{ .termios = termios }, .{ .seed = 1 });
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    try testing.expectEqual(termios, io.readTermios(fd));
+}
+
+test "IO.readTermios when the terminal hangs up" {
+    var opened = testOpenTerminal(.{}, .{ .seed = 1 });
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    io.terminal.?.is_hung_up = true;
+    try testing.expectEqual(null, io.readTermios(fd));
+}
+
+test "IO.writeTermios" {
+    var opened = testOpenTerminal(.{}, .{ .seed = 1 });
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    var termios = std.mem.zeroes(linux.termios);
+    termios.lflag.ECHO = true;
+    io.writeTermios(fd, termios);
+    try testing.expectEqual(termios, io.readTermios(fd));
+}
+
+test "IO.writeTermios when the terminal hangs up" {
+    var opened = testOpenTerminal(.{}, .{ .seed = 1 });
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    io.terminal.?.is_hung_up = true;
+    var termios = std.mem.zeroes(linux.termios);
+    termios.lflag.ECHO = true;
+    io.writeTermios(fd, termios);
+    try testing.expectEqual(std.mem.zeroes(linux.termios), io.terminal.?.termios);
+}
+
+test "IO.discardTerminalOutput" {
+    var buffer: [8]u8 = undefined;
+    var output: std.Io.Writer = .fixed(&buffer);
+    var opened = testOpenTerminal(.{ .output = &output }, .{ .seed = 1 });
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    // A discard cannot undo a write.
+    try testing.expectEqual(2, io.writeTerminal(fd, "ab"));
+    io.discardTerminalOutput(fd);
+    try testing.expectEqualStrings("ab", output.buffered());
+}
+
+test "IO.writeTerminal" {
+    var buffer: [8]u8 = undefined;
+    var output: std.Io.Writer = .fixed(&buffer);
+    var opened = testOpenTerminal(.{ .output = &output }, .{ .seed = 1 });
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    try testing.expectEqual(3, io.writeTerminal(fd, "abc"));
+    try testing.expectEqualStrings("abc", output.buffered());
+}
+
+test "IO.writeTerminal when the write is short" {
+    var buffer: [8]u8 = undefined;
+    var output: std.Io.Writer = .fixed(&buffer);
+    const options: Options = .{ .seed = 1, .write_short = .always };
+    var opened = testOpenTerminal(.{ .output = &output }, options);
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    // A short write takes the first bytes, at least one.
+    const size = io.writeTerminal(fd, "abc").?;
+    try testing.expect(size >= 1);
+    try testing.expect(size < 3);
+    try testing.expectEqualStrings("abc"[0..size], output.buffered());
+}
+
+test "IO.writeTerminal when the write is short and has one byte" {
+    var buffer: [8]u8 = undefined;
+    var output: std.Io.Writer = .fixed(&buffer);
+    const options: Options = .{ .seed = 1, .write_short = .always };
+    var opened = testOpenTerminal(.{ .output = &output }, options);
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    // A single byte is always whole.
+    try testing.expectEqual(1, io.writeTerminal(fd, "a"));
+    try testing.expectEqualStrings("a", output.buffered());
+}
+
+test "IO.writeTerminal when the write fails" {
+    var buffer: [8]u8 = undefined;
+    var output: std.Io.Writer = .fixed(&buffer);
+    const options: Options = .{ .seed = 1, .write_fail = .always };
+    var opened = testOpenTerminal(.{ .output = &output }, options);
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    try testing.expectEqual(null, io.writeTerminal(fd, "abc"));
+    try testing.expectEqualStrings("", output.buffered());
+}
+
+test "IO.writeTerminal when the terminal hangs up" {
+    var buffer: [8]u8 = undefined;
+    var output: std.Io.Writer = .fixed(&buffer);
+    var opened = testOpenTerminal(.{ .output = &output }, .{ .seed = 1 });
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    io.terminal.?.is_hung_up = true;
+    try testing.expectEqual(null, io.writeTerminal(fd, "abc"));
+    try testing.expectEqualStrings("", output.buffered());
 }
