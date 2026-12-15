@@ -1,4 +1,4 @@
-//! This keeps the samples of the last 3 s, so the report can compute rates.
+//! The report computes rates from the samples kept here.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -77,7 +77,7 @@ pub const History = struct {
     link_stats_baseline: ?network.LinkStats,
 
     comptime {
-        assert(@sizeOf(History) == 15608);
+        assert(@sizeOf(History) == 14072);
     }
 
     pub const empty: History = .{
@@ -420,7 +420,7 @@ test "History.push" {
 }
 
 test "History.push when the history is full" {
-    comptime assert(sample_count_max == 13);
+    comptime assert(sample_count_max == 11);
     var history: History = .empty;
     for (0..30) |tick| {
         var sample = buildSample(tick * 250);
@@ -430,9 +430,9 @@ test "History.push when the history is full" {
         // The last tick has no response, so its slot must not keep the copy that the shift left.
         history.push(&sample, .{ .response = if (tick == 29) null else &response });
     }
-    try std.testing.expectEqual(13, history.sample_count);
-    try std.testing.expectEqual(null, history.metrics[12]);
-    for (history.cpuSamples(), history.networkSamples(), history.diskStatSamples(), 17..) |
+    try std.testing.expectEqual(11, history.sample_count);
+    try std.testing.expectEqual(null, history.metrics[10]);
+    for (history.cpuSamples(), history.networkSamples(), history.diskStatSamples(), 19..) |
         cpu_sample,
         network_sample,
         disk_stat_sample,
@@ -443,9 +443,9 @@ test "History.push when the history is full" {
         try std.testing.expectEqual(buildLinkStats(tick), network_sample.link_stats);
         try std.testing.expectEqual(tick * 250, disk_stat_sample.time_ms);
     }
-    try std.testing.expectEqual(17 * 250, history.serviceSamples(.monad_txgen)[0].time_ms);
+    try std.testing.expectEqual(19 * 250, history.serviceSamples(.monad_txgen)[0].time_ms);
     const uptime_us = history.findMetricsWindowStart().?.get(.monad_total_uptime_us);
-    try std.testing.expectEqual((10_000 + 17 * 250) * 1000, uptime_us);
+    try std.testing.expectEqual((10_000 + 19 * 250) * 1000, uptime_us);
 }
 
 test "History.push when the samples are random" {

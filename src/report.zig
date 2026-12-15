@@ -191,12 +191,13 @@ fn buildSampleKnown(tick: u64) Sample {
 }
 
 fn buildResponseKnown(tick: u64) metrics.Response {
+    comptime assert(constants.sample_count_max == 11);
     // The jump after tick 0 shows if the block time starts at the baseline.
     const commit_count: u64 = if (tick == 0) 0 else 100 + tick;
     return metrics.buildResponse(&.{
         .{ .metric = .monad_total_uptime_us, .value = 10_000_000 + 250_000 * tick },
-        // The block number stops at tick 12, so the block age is one tick.
-        .{ .metric = .monad_execution_ledger_block_num, .value = 100 + @as(u64, @min(tick, 12)) },
+        // The last block arrives one step before the end, so it is 250 ms old.
+        .{ .metric = .monad_execution_ledger_block_num, .value = 100 + @as(u64, @min(tick, 10)) },
         .{ .metric = .monad_execution_ledger_num_commits, .value = commit_count },
         .{ .metric = .monad_state_consensus_events_local_timeout, .value = 3 + 2 * tick },
         // The sizes grow, so an older response gives other values.
@@ -240,14 +241,14 @@ test "Report.fromHistory" {
     try std.testing.expectEqual(Network{
         .receive_bytes_per_second = 4000,
         .send_bytes_per_second = 8000,
-        .error_count = 18,
-        .error_count_increase = 13,
-        .drop_count = 33,
-        .drop_count_increase = 26,
+        .error_count = 16,
+        .error_count_increase = 11,
+        .drop_count = 29,
+        .drop_count_increase = 22,
     }, report.network);
     try std.testing.expectEqual(Triedb{
-        .disk_size_total = 1013,
-        .disk_size_used = 413,
+        .disk_size_total = 1011,
+        .disk_size_used = 411,
         .reads_per_second = 400,
         .read_latency_us = 500,
         .read_latency_us_max = 500,
@@ -283,11 +284,11 @@ test "Report.fromHistory when the node answers" {
 
     const node_report = report.node.?;
     try std.testing.expectEqual(.mainnet, node_report.chain);
-    try std.testing.expectEqual(112, node_report.block_number);
+    try std.testing.expectEqual(110, node_report.block_number);
     try std.testing.expectEqual(250, node_report.block_age_ms);
     try std.testing.expectEqual(2500, node_report.block_time_ms);
-    try std.testing.expectEqual(29, node_report.local_timeout_count);
-    try std.testing.expectEqual(26, node_report.local_timeout_count_increase);
+    try std.testing.expectEqual(25, node_report.local_timeout_count);
+    try std.testing.expectEqual(22, node_report.local_timeout_count_increase);
 }
 
 test "Report.fromHistory when nothing is known" {

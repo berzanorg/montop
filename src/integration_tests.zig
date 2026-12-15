@@ -9,7 +9,7 @@ const Term = std.process.Child.Term;
 const output_size_max = 16 * 1024;
 
 /// This is `window_ms` in `src/constants.zig`, the time from the first sample to the line.
-const window_ms = 3_000;
+const window_ms = 1_000;
 
 test "montop --json" {
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;

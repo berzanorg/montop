@@ -176,13 +176,9 @@ const cgroup_paths: std.EnumArray(Unit, [CgroupFileKind.count][:0]const u8) = pa
     break :paths paths;
 };
 
-/// This is the number of deadlines that try to open a unit's files after an event or a scan.
+/// A unit gets one try per tick for 1 s to open its files.
 /// A controller turned on after the folder is made adds its files later (`kernel/cgroup/cgroup.c`).
-pub const cgroup_open_try_count_max = 4;
-
-comptime {
-    assert(cgroup_open_try_count_max * constants.tick_ms == std.time.ms_per_s);
-}
+pub const cgroup_open_try_count_max = @divExact(std.time.ms_per_s, constants.tick_ms);
 
 /// This is the most bytes of a unit's `cpu.stat` that one read copies.
 const cgroup_cpu_stat_size_max = 512;

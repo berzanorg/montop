@@ -18,14 +18,11 @@ comptime {
     assert(receive_count_max * stdx.KiB == constants.response_size_max);
 }
 
-/// This is the oldest response a tick uses, counted from its request.
-/// An old response holds an old uptime, which looks like an uptime lag.
-/// The response before is at least a tick old, so the lag is at most this age less a tick.
-/// That stays under `uptime_lag_ms_max`, so History sees no false restart.
-const response_age_ms_max = 3 * constants.tick_ms;
+/// An older response has an uptime so stale it would look like a restart.
+const response_age_ms_max = 500;
 
 comptime {
-    assert(response_age_ms_max - constants.tick_ms < constants.uptime_lag_ms_max);
+    assert(response_age_ms_max < constants.uptime_lag_ms_max);
 }
 
 /// This has a `Host` with the port, as HTTP/1.1 requires the header.

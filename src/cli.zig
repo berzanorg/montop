@@ -27,7 +27,7 @@ pub const help = std.fmt.comptimePrint(
     \\        Print this help and exit.
     \\
     \\  --json
-    \\        Print the values as one JSON line after 3 seconds, then exit.
+    \\        Print the values as one JSON line after 1 second, then exit.
     \\
     \\  --port=<port>
     \\        The metrics port of monad-bft. Defaults to {d}.

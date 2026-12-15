@@ -528,15 +528,18 @@ test "Service.fromSamples" {
 }
 
 test "Service.fromSamples when the window is full" {
+    // The count must use the oldest and newest sample.
+    comptime assert(constants.sample_count_max == 11);
     var samples: [constants.sample_count_max]ServiceSample = undefined;
     for (&samples, 0..) |*sample, index| {
-        sample.* = .{ .time_ms = index * 250, .usage_usec = index * 250_000 };
+        const usage_usec: u64 = if (index == 0) 0 else 100_000;
+        sample.* = .{ .time_ms = index * 100, .usage_usec = usage_usec };
     }
     const service = Service.fromSamples(.monad_bft, &samples, .{
         .memory_stat = null,
         .thread_count = 1,
     }) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(100, service.cpu_busy_count);
+    try std.testing.expectEqual(10, service.cpu_busy_count);
 }
 
 test "Service.fromSamples when the unit is not running" {

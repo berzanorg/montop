@@ -306,14 +306,14 @@ test "Triedb.fromSamples" {
 
 test "Triedb.fromSamples when the window is full" {
     // Writes only in the first gap and the slowest reads in the last catch a cut window.
-    comptime assert(constants.sample_count_max == 13);
+    comptime assert(constants.sample_count_max == 11);
     var samples: [constants.sample_count_max]DiskStatSample = undefined;
     var read_ticks: u32 = 0;
     for (&samples, 0..) |*sample, index| {
         if (index > 0) read_ticks += if (index == samples.len - 1) 500 else 100;
         const is_written = index > 0;
         sample.* = buildDiskStatSample(.{
-            .time_ms = index * 250,
+            .time_ms = index * 100,
             .read_ios = index * 1000,
             .read_ticks = read_ticks,
             .write_ios = if (is_written) 30 else 0,
@@ -324,10 +324,10 @@ test "Triedb.fromSamples when the window is full" {
     try std.testing.expectEqual(Triedb{
         .disk_size_total = null,
         .disk_size_used = null,
-        .reads_per_second = 4000,
-        .read_latency_us = 133,
+        .reads_per_second = 10_000,
+        .read_latency_us = 140,
         .read_latency_us_max = 500,
-        .write_bytes_per_second = 51_200_000,
+        .write_bytes_per_second = 153_600_000,
         .write_latency_us = 2000,
     }, buildTriedbUnsized(&samples));
 }

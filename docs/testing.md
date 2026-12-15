@@ -4,7 +4,7 @@ Enter `nix develop` to get the development tools.
 
 ## Running Tests
 
-Run unit tests, simulations (800 simulated seconds), and tidy:
+Run unit tests, simulations (8 seeds, 400 ticks each), and tidy:
 
 ```console
 zig build test

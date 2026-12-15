@@ -4,12 +4,12 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 /// This is the time between two samples.
-/// Four samples a second keep the screen live and the node's load light.
-pub const tick_ms = 250;
+/// This is fast enough to see every new block as it lands.
+pub const tick_ms = 100;
 
 /// This is the time the rates look back over.
-/// Three seconds smooths one slow sample and still shows a change quickly.
-const window_ms = 3_000;
+/// One second is long enough to smooth the rates.
+const window_ms = 1_000;
 
 /// This is one sample per tick over the window, both ends included.
 pub const sample_count_max = window_ms / tick_ms + 1;
@@ -41,7 +41,7 @@ pub const completion_entry_count = 2 * submission_entry_count;
 
 /// This is how far the node's uptime may fall behind the clock between two good responses.
 /// More means the node restarted in between.
-/// A response's uptime lags at most 500 ms (see `response_age_ms_max`), so 1 s leaves room.
+/// An old response can only put the uptime `response_age_ms_max` behind, so 1 s is safe.
 pub const uptime_lag_ms_max = 1_000;
 
 /// This is the largest metrics response, three times the 85 KB of monad-bft 0.16.5.

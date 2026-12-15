@@ -531,12 +531,12 @@ test "Network.fromSamples" {
 
 test "Network.fromSamples when the window is full" {
     // All bytes arrive in the first gap, so a rate that does not span the whole window shows.
-    comptime assert(constants.sample_count_max == 13);
+    comptime assert(constants.sample_count_max == 11);
     var samples: [constants.sample_count_max]NetworkSample = undefined;
     for (&samples, 0..) |*sample, index| {
-        const bytes: u64 = if (index == 0) 0 else 300_000_000;
+        const bytes: u64 = if (index == 0) 0 else 100_000_000;
         sample.* = buildBytesSample(.{
-            .time_ms = index * 250,
+            .time_ms = index * 100,
             .rx_bytes = bytes,
             .tx_bytes = bytes,
         });

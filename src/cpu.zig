@@ -164,9 +164,9 @@ fn isModelEnd(word: []const u8) bool {
 /// The sources are `arch/x86/kernel/cpu/aperfmperf.c` and `drivers/cpufreq/amd-pstate.c`.
 pub const FrequencyPlaceholders = struct { scaling_min_freq: u32, cpuinfo_min_freq: u32 };
 
-/// This is the most that one CPU may add to a sum in one 250 ms tick.
+/// This is the most that one CPU may add to a sum in one tick.
 /// It keeps a whole window below 2^64, so newest minus oldest is exact even after a wrap.
-/// A real CPU adds about 25 `USER_HZ` ticks times 5,000,000 kHz in one tick.
+/// A real CPU adds about 10 `USER_HZ` ticks times 5,000,000 kHz in one tick.
 const khz_time_ticks_max = std.math.maxInt(u64) / (cpu_count_max * constants.sample_count_max);
 
 comptime {
@@ -885,13 +885,12 @@ test "Cpu.fromSamples when the temperature is at a limit" {
 }
 
 test "Cpu.fromSamples when the window is full" {
-    // The CPUs work in the first 6 of 12 gaps only, at 3 GHz in the first gap and 4.5 GHz after.
-    // So a rate that does not span the whole window fails the test.
-    comptime assert(constants.sample_count_max == 13);
-    const time_ticks_gap = cpu_count_max * 25;
+    // The rate must use the oldest and newest sample.
+    comptime assert(constants.sample_count_max == 11);
+    const time_ticks_gap = cpu_count_max * 10;
     var samples: [constants.sample_count_max]?CpuSample = undefined;
     for (&samples, 0..) |*sample, index| {
-        const gap_count_busy: u64 = @min(index, 6);
+        const gap_count_busy: u64 = @min(index, 5);
         const time_ticks_busy = gap_count_busy * time_ticks_gap;
         sample.* = .{
             .time_ticks_busy = time_ticks_busy,
@@ -909,5 +908,5 @@ test "Cpu.fromSamples when the window is full" {
         .temperature_millicelsius = null,
     });
     try std.testing.expectEqual(6400, cpu.busy_count);
-    try std.testing.expectEqual(425, cpu.frequency_ghz);
+    try std.testing.expectEqual(420, cpu.frequency_ghz);
 }

@@ -100,7 +100,7 @@ test "MonitorHarness.deinit when requests are queued" {
 
 test "Command.fromArguments" {
     // This is the number of ticks in one simulated day.
-    const tick_count_default = 345_600;
+    const tick_count_default = 864_000;
     const cases = [_]struct { arguments: []const [*:0]const u8, tick_count: u32, seed: ?u64 }{
         .{ .arguments = &.{}, .tick_count = tick_count_default, .seed = null },
         .{ .arguments = &.{"--ticks=1"}, .tick_count = 1, .seed = null },
@@ -1042,12 +1042,12 @@ test "Sampler.queue when a unit restarts without an event" {
 }
 
 test "Sampler.queue when a file is missing" {
-    // The 4th try is the last, so a file that comes after it stays unread.
+    // A file that appears after the last try stays unread.
     const cases = [_]struct { try_count_failed: u32, reading: ?UnitReading }{
-        .{ .try_count_failed = 3, .reading = unit_reading },
-        .{ .try_count_failed = 4, .reading = null },
+        .{ .try_count_failed = 9, .reading = unit_reading },
+        .{ .try_count_failed = 10, .reading = null },
     };
-    comptime assert(cgroup_open_try_count_max == 4);
+    comptime assert(cgroup_open_try_count_max == 10);
     for (cases) |case| {
         var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft);
         const rows = files[1..5];
@@ -1573,10 +1573,10 @@ test "Connection.take" {
 }
 
 test "Connection.take when the response is old" {
-    // A response is taken up to 3 ticks after its request.
+    // A response older than 500 ms is dropped.
     const cases = [_]struct { age_ms: u64, is_taken: bool }{
-        .{ .age_ms = 3 * constants.tick_ms, .is_taken = true },
-        .{ .age_ms = 3 * constants.tick_ms + 1, .is_taken = false },
+        .{ .age_ms = 500, .is_taken = true },
+        .{ .age_ms = 501, .is_taken = false },
     };
     for (cases) |case| {
         var harness: ConnectionHarness = undefined;
