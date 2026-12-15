@@ -5,6 +5,7 @@
 //! Its one socket talks to a fake server that the test sets.
 //! Its standard output goes to a writer that the test sets.
 //! Its terminal is a struct that the test sets.
+//! Its signalfd reads the signals that the test sends.
 //! Its faults and clock come from one seed, so a run repeats exactly.
 
 const std = @import("std");
@@ -41,8 +42,8 @@ const open_file_count_max = 256;
 
 comptime {
     assert(row_count_max >= constants.file_count_max);
-    // The program opens each file, the inotify instance and the socket.
-    assert(open_file_count_max >= constants.file_count_max + 2);
+    // The program opens each file, the inotify instance, the socket, the terminal and the signalfd.
+    assert(open_file_count_max >= constants.file_count_max + 4);
 }
 
 /// This is the lowest file number.
@@ -60,6 +61,7 @@ const result_gone = -@as(i32, @backingInt(linux.E.NODEV));
 
 /// This is the result of an inotify read whose buffer cannot hold the oldest event
 /// (`get_one_event` in `fs/notify/inotify/inotify_user.c`).
+/// A signalfd read gives it for a buffer under one record (`signalfd_read` in `fs/signalfd.c`).
 const result_too_small = -@as(i32, @backingInt(linux.E.INVAL));
 
 /// This is the result of a connect that the server refuses.
@@ -77,6 +79,14 @@ const result_no_space = -@as(i32, @backingInt(linux.E.NOSPC));
 /// This is like `fs.inotify.max_queued_events` (`fs/notify/inotify/inotify_user.c`).
 /// A small limit lets a short test fill the queue.
 pub const inotify_event_count_max = 4;
+
+/// This is the size of one signalfd record.
+const signal_record_size = @sizeOf(linux.signalfd_siginfo);
+
+comptime {
+    // Linux checks the same size (`signalfd_copyinfo` in `fs/signalfd.c`).
+    assert(signal_record_size == 128);
+}
 
 /// This fills a buffer from its queueing until its read is done.
 /// A value made from bytes the read did not write shows this byte.
@@ -161,10 +171,12 @@ pub const Options = struct {
     /// This makes `openInotify` fail.
     /// An `open` still works.
     inotify_open_fail: bool = false,
+    /// This makes `openSignalfd` fail.
+    signalfd_open_fail: bool = false,
     /// This makes `openSocket` fail, like a process with no file number left.
     socket_fail: Chance = .never,
     /// This makes a read done 1 ms to 2 ticks after the kernel takes it, like a read that waits.
-    /// It does not delay an inotify read.
+    /// It does not delay an inotify read or a signalfd read.
     read_slow: Chance = .never,
     /// This makes a connect done 1 ms to 2 ticks after the kernel takes it, like a busy machine.
     /// It does not delay a connect to a server that hangs.
@@ -203,6 +215,8 @@ const OpenFile = union(enum) {
     stdout,
     /// This is the terminal, whose state is in `IO.terminal`.
     terminal,
+    /// This marks the one signalfd, whose set is in `IO.signalfd_mask`.
+    signalfd,
 };
 
 /// This is the one inotify instance.
@@ -445,6 +459,11 @@ pub const IO = struct {
     /// This is `null` while the process has no terminal.
     /// A test may set it.
     terminal: ?FakeTerminal,
+    /// These are the signals sent and not read yet.
+    /// A test may add a signal that is in the set of the open signalfd.
+    signals_pending: linux.sigset_t,
+    /// This is `null` while no signalfd is open.
+    signalfd_mask: ?linux.sigset_t,
 
     /// This makes a fake kernel over a file table that the test owns.
     pub fn init(files: []const FakeFile, options: Options) IO {
@@ -473,19 +492,31 @@ pub const IO = struct {
             .inotify = null,
             .stdout = null,
             .terminal = null,
+            .signals_pending = linux.sigemptyset(),
+            .signalfd_mask = null,
         };
     }
 
     /// This checks that every file and the socket are closed.
-    /// An inotify instance may stay open while its read runs.
-    /// Linux cancels that read when it tears down the ring (`io_uring/io_uring.c`).
+    /// An inotify instance and a signalfd may each stay open while one read of it runs.
+    /// Linux cancels such a read when it tears down the ring (`io_uring/io_uring.c`).
     pub fn deinit(io: *IO) void {
-        for (io.open_files) |open_file| assert(open_file == null or open_file.? == .inotify);
-        if (io.inotify == null) return;
+        for (io.open_files) |open_file| {
+            assert(open_file == null or open_file.? == .inotify or open_file.? == .signalfd);
+        }
+        if (io.inotify == null and io.signalfd_mask == null) return;
         assert(io.completed_count == 0);
         assert(io.queued_count == 0);
-        assert(io.running_count == 1);
-        assert(io.requests[0].open_file == .inotify);
+        var inotify_read_count: u32 = 0;
+        var signalfd_read_count: u32 = 0;
+        for (io.requests[0..io.running_count]) |running| switch (running.open_file) {
+            .inotify => inotify_read_count += 1,
+            .signalfd => signalfd_read_count += 1,
+            // Every file, the socket and the terminal are closed, and a write is done at once.
+            .file, .socket, .stdout, .terminal => unreachable,
+        };
+        assert(inotify_read_count == @intFromBool(io.inotify != null));
+        assert(signalfd_read_count == @intFromBool(io.signalfd_mask != null));
     }
 
     /// This queues a read and fills its buffer with `junk`.
@@ -493,7 +524,7 @@ pub const IO = struct {
         assert(buffer.len > 0);
         assert(buffer.len <= std.math.maxInt(u32));
         const open_file = io.getOpenFile(fd).*;
-        assert(open_file == .file or open_file == .inotify);
+        assert(open_file == .file or open_file == .inotify or open_file == .signalfd);
         @memset(buffer, junk);
         io.queue(user_data, fd, .{ .read = buffer });
     }
@@ -557,7 +588,7 @@ pub const IO = struct {
         assert(io.getOpenFile(fd).* == .socket);
         const running_requests = io.requests[io.completed_count..][0..io.running_count];
         for (running_requests, 0..) |*running, index| switch (running.open_file) {
-            .file, .inotify, .stdout, .terminal => {},
+            .file, .inotify, .stdout, .terminal, .signalfd => {},
             .socket => {
                 running.result = result_canceled;
                 // The index is below `submission_entry_count`, so it fits in `u32`.
@@ -598,9 +629,13 @@ pub const IO = struct {
     /// This passes the queued requests to the kernel without waiting.
     /// A file read that is not slow is done at once, as a `/proc` read is (`io_uring/rw.c`).
     /// An inotify read is done once its instance has an event.
+    /// A signalfd read is done once a signal waits.
     /// A connect that is not slow is done at once, unless the server hangs.
     /// The kernel may take none, as `io_linux.zig` allows.
     pub fn submit(io: *IO) void {
+        if (io.signalfd_mask) |mask| {
+            for (io.signals_pending, mask) |pending, masked| assert(pending & ~masked == 0);
+        }
         const random = io.generator.random();
         var taken_count = io.queued_count;
         if (taken_count > 0 and io.drawFault(io.options.submit_partial)) {
@@ -612,7 +647,7 @@ pub const IO = struct {
             taken.open_file = if (taken.kind == .write) .stdout else io.getOpenFile(taken.fd).*;
             switch (taken.open_file) {
                 .file => taken.ready_ms = io.drawReadyMs(io.options.read_slow),
-                .inotify => taken.ready_ms = std.math.maxInt(u64),
+                .inotify, .signalfd => taken.ready_ms = std.math.maxInt(u64),
                 .stdout => taken.ready_ms = io.clock_ms,
                 // The `openTerminal` call asserts that no queued request has the terminal's number.
                 .terminal => unreachable,
@@ -724,6 +759,7 @@ pub const IO = struct {
                 if (inotify.event_count == 0) return false;
                 running.result = inotify.read(running.kind.read);
             },
+            .signalfd => running.result = io.readSignalfd(running.kind.read) orelse return false,
             .stdout => running.result = io.writeStdout(running.kind.write),
             // The `submit` call asserts that no request lands on the terminal.
             .terminal => unreachable,
@@ -837,6 +873,13 @@ pub const IO = struct {
                 assert(io.inotify != null);
                 io.inotify = null;
             },
+            .signalfd => {
+                // Linux keeps a signalfd open while a read holds it, so no read may run here.
+                for (taken[io.completed_count..]) |running| assert(running.open_file != .signalfd);
+                for (queued) |request| assert(request.fd != fd);
+                assert(io.signalfd_mask != null);
+                io.signalfd_mask = null;
+            },
             // Standard output has no number in `open_files`.
             .stdout => unreachable,
             .socket => {
@@ -882,6 +925,21 @@ pub const IO = struct {
         for (io.files, io.inotify.?.replace_counts_seen[0..io.files.len]) |file, *seen| {
             seen.* = if (file.contents == null) null else file.replace_count;
         }
+        return fd;
+    }
+
+    /// This opens the one signalfd, or returns `null` when `signalfd_open_fail` is set.
+    /// A test sends a signal of the set by adding it to `signals_pending`.
+    /// It gives the lowest free number, as `open` does.
+    pub fn openSignalfd(io: *IO, signals: linux.sigset_t) ?i32 {
+        assert(!std.meta.eql(signals, linux.sigemptyset()));
+        // Linux drops these two from the set without an error (`do_signalfd4` in `fs/signalfd.c`).
+        assert(!linux.sigismember(&signals, .KILL));
+        assert(!linux.sigismember(&signals, .STOP));
+        assert(io.signalfd_mask == null);
+        if (io.options.signalfd_open_fail) return null;
+        const fd = io.insertOpenFile(.signalfd);
+        io.signalfd_mask = signals;
         return fd;
     }
 
@@ -990,6 +1048,30 @@ pub const IO = struct {
             if (seen_before == replace_count) continue;
             inotify.insert(std.fs.path.basename(file.path));
         }
+    }
+
+    /// This moves the pending signals into the buffer as whole records, lowest signal first.
+    /// It returns the size, `result_too_small` under one record, or `null` while no signal waits.
+    /// Linux checks the size before it looks for a signal (`signalfd_read` in `fs/signalfd.c`).
+    fn readSignalfd(io: *IO, buffer: []u8) ?i32 {
+        assert(io.signalfd_mask != null);
+        if (buffer.len < signal_record_size) return result_too_small;
+        if (std.meta.eql(io.signals_pending, linux.sigemptyset())) return null;
+        var size: usize = 0;
+        for (1..linux.NSIG) |number| {
+            if (size + signal_record_size > buffer.len) break;
+            // The number is below `NSIG`, so it fits in `u32`.
+            const signal: linux.SIG = @fromBackingInt(@as(u32, @intCast(number)));
+            if (!linux.sigismember(&io.signals_pending, signal)) continue;
+            linux.sigdelset(&io.signals_pending, signal);
+            var record = std.mem.zeroes(linux.signalfd_siginfo);
+            record.signo = @backingInt(signal);
+            @memcpy(buffer[size..][0..signal_record_size], std.mem.asBytes(&record));
+            size += signal_record_size;
+        }
+        assert(size > 0);
+        comptime assert((linux.NSIG - 1) * signal_record_size <= std.math.maxInt(i32));
+        return @intCast(size);
     }
 
     /// This writes the bytes to `stdout`, or only the first ones when the write is short.
@@ -2386,6 +2468,165 @@ test "IO.deinit when an inotify read runs" {
     io.queueRead(.{ .operation = .inotify_read }, fd, &buffer);
     io.submit();
     try testing.expectEqual(1, io.running_count);
+    io.deinit();
+}
+
+/// This returns the set of the signals.
+fn buildSignals(signals: []const linux.SIG) linux.sigset_t {
+    var set = linux.sigemptyset();
+    for (signals) |signal| linux.sigaddset(&set, signal);
+    return set;
+}
+
+/// This returns the record that a signalfd read gives for the signal.
+fn buildSignalRecord(signal: linux.SIG) [signal_record_size]u8 {
+    var record = std.mem.zeroes(linux.signalfd_siginfo);
+    record.signo = @backingInt(signal);
+    return std.mem.toBytes(record);
+}
+
+/// This queues a signalfd read, submits it and takes its completion, if it is done.
+fn testReadSignalfd(io: *IO, fd: i32, buffer: []u8) ?Completion {
+    io.queueRead(.{ .operation = .file_read }, fd, buffer);
+    io.submit();
+    return io.take();
+}
+
+test "IO.openSignalfd" {
+    var io = IO.init(&.{}, .{ .seed = 1 });
+    defer io.deinit();
+    const fd = io.openSignalfd(buildSignals(&.{.WINCH})).?;
+    defer io.close(fd);
+
+    var buffer: [signal_record_size]u8 = undefined;
+    io.queueRead(.{ .operation = .file_read }, fd, &buffer);
+    const start_ms = io.readClockMs();
+    io.submitAndWait(constants.tick_ms);
+    try testing.expectEqual(start_ms + constants.tick_ms, io.readClockMs());
+    try testing.expectEqual(null, io.take());
+    linux.sigaddset(&io.signals_pending, .WINCH);
+    io.submit();
+    try testing.expectEqual(signal_record_size, io.take().?.result);
+    try testing.expectEqualSlices(u8, &buildSignalRecord(.WINCH), &buffer);
+    try testing.expectEqual(linux.sigemptyset(), io.signals_pending);
+}
+
+test "IO.openSignalfd when the signal is sent before the read" {
+    var io = IO.init(&.{}, .{ .seed = 1 });
+    defer io.deinit();
+    const fd = io.openSignalfd(buildSignals(&.{.WINCH})).?;
+    defer io.close(fd);
+
+    linux.sigaddset(&io.signals_pending, .WINCH);
+    var buffer: [signal_record_size]u8 = undefined;
+    try testing.expectEqual(signal_record_size, testReadSignalfd(&io, fd, &buffer).?.result);
+    try testing.expectEqualSlices(u8, &buildSignalRecord(.WINCH), &buffer);
+}
+
+test "IO.openSignalfd when several signals wait" {
+    var io = IO.init(&.{}, .{ .seed = 1 });
+    defer io.deinit();
+    const fd = io.openSignalfd(buildSignals(&.{ .URG, .WINCH })).?;
+    defer io.close(fd);
+
+    io.signals_pending = buildSignals(&.{ .URG, .WINCH });
+    var buffer: [2 * signal_record_size]u8 = undefined;
+    try testing.expectEqual(2 * signal_record_size, testReadSignalfd(&io, fd, &buffer).?.result);
+    const records = buildSignalRecord(.URG) ++ buildSignalRecord(.WINCH);
+    try testing.expectEqualSlices(u8, &records, &buffer);
+}
+
+test "IO.openSignalfd when more signals wait than fit" {
+    var io = IO.init(&.{}, .{ .seed = 1 });
+    defer io.deinit();
+    const fd = io.openSignalfd(buildSignals(&.{ .URG, .WINCH })).?;
+    defer io.close(fd);
+
+    io.signals_pending = buildSignals(&.{ .URG, .WINCH });
+    // A buffer 1 byte short of two records gets only the first.
+    var buffer: [2 * signal_record_size - 1]u8 = undefined;
+    try testing.expectEqual(signal_record_size, testReadSignalfd(&io, fd, &buffer).?.result);
+    try testing.expectEqualSlices(u8, &buildSignalRecord(.URG), buffer[0..signal_record_size]);
+    try testing.expectEqual(signal_record_size, testReadSignalfd(&io, fd, &buffer).?.result);
+    try testing.expectEqualSlices(u8, &buildSignalRecord(.WINCH), buffer[0..signal_record_size]);
+}
+
+test "IO.openSignalfd when the buffer is too small" {
+    var io = IO.init(&.{}, .{ .seed = 1 });
+    defer io.deinit();
+    const fd = io.openSignalfd(buildSignals(&.{.WINCH})).?;
+    defer io.close(fd);
+
+    linux.sigaddset(&io.signals_pending, .WINCH);
+    var buffer: [signal_record_size]u8 = undefined;
+    const too_small = testReadSignalfd(&io, fd, buffer[0 .. signal_record_size - 1]).?;
+    try testing.expectEqual(result_too_small, too_small.result);
+    // The signal stays for the next read.
+    try testing.expectEqual(signal_record_size, testReadSignalfd(&io, fd, &buffer).?.result);
+    try testing.expectEqualSlices(u8, &buildSignalRecord(.WINCH), &buffer);
+}
+
+test "IO.openSignalfd when the open fails" {
+    var io = IO.init(&.{}, .{ .seed = 1, .signalfd_open_fail = true });
+    defer io.deinit();
+
+    try testing.expectEqual(null, io.openSignalfd(buildSignals(&.{.WINCH})));
+    try testing.expectEqual(null, io.signalfd_mask);
+}
+
+test "IO.openSignalfd when the signalfd is closed" {
+    var io = IO.init(&test_files, .{ .seed = 1 });
+    defer io.deinit();
+    const fd = io.openSignalfd(buildSignals(&.{.WINCH})).?;
+
+    // The number is free again, and another signalfd may open.
+    io.close(fd);
+    try testing.expectEqual(null, io.signalfd_mask);
+    const loadavg_fd = io.open("/proc/loadavg").?;
+    defer io.close(loadavg_fd);
+    try testing.expectEqual(fd, loadavg_fd);
+    const fd_next = io.openSignalfd(buildSignals(&.{.URG})).?;
+    defer io.close(fd_next);
+    try testing.expectEqual(buildSignals(&.{.URG}), io.signalfd_mask);
+}
+
+test "IO.openSignalfd when a signal waits from before a close" {
+    var io = IO.init(&.{}, .{ .seed = 1 });
+    defer io.deinit();
+    const fd_closed = io.openSignalfd(buildSignals(&.{.URG})).?;
+    linux.sigaddset(&io.signals_pending, .URG);
+    io.close(fd_closed);
+    // Like Linux, the close leaves the signal blocked and pending.
+    io.submit();
+
+    const fd = io.openSignalfd(buildSignals(&.{.URG})).?;
+    defer io.close(fd);
+    var buffer: [signal_record_size]u8 = undefined;
+    try testing.expectEqual(signal_record_size, testReadSignalfd(&io, fd, &buffer).?.result);
+    try testing.expectEqualSlices(u8, &buildSignalRecord(.URG), &buffer);
+}
+
+test "IO.deinit when a signalfd read runs" {
+    var io = IO.init(&.{}, .{ .seed = 1 });
+    var buffer: [signal_record_size]u8 = undefined;
+    const fd = io.openSignalfd(buildSignals(&.{.WINCH})).?;
+    io.queueRead(.{ .operation = .file_read }, fd, &buffer);
+    io.submit();
+    try testing.expectEqual(1, io.running_count);
+    io.deinit();
+}
+
+test "IO.deinit when an inotify read and a signalfd read run" {
+    var files = [_]FakeFile{.{ .path = "/slice", .contents = "" }};
+    var io = IO.init(&files, .{ .seed = 1 });
+    var inotify_buffer: [32]u8 = undefined;
+    const inotify_fd = io.openInotify("/slice").?;
+    io.queueRead(.{ .operation = .inotify_read }, inotify_fd, &inotify_buffer);
+    var signal_buffer: [signal_record_size]u8 = undefined;
+    const signalfd = io.openSignalfd(buildSignals(&.{.WINCH})).?;
+    io.queueRead(.{ .operation = .file_read }, signalfd, &signal_buffer);
+    io.submit();
+    try testing.expectEqual(2, io.running_count);
     io.deinit();
 }
 

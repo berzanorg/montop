@@ -360,6 +360,31 @@ pub const IO = struct {
         }
     }
 
+    /// This opens a signalfd for the signals and then blocks them, or returns `null` on failure.
+    /// A blocked signal waits for a read instead of running its action (`man 2 signalfd`).
+    /// With `SFD_NONBLOCK`, a ring read waits by `poll`, not on a kernel worker (`io_uring/rw.c`).
+    /// A read gives whole records (`signalfd_read` in `fs/signalfd.c`).
+    pub fn openSignalfd(io: *IO, signals: linux.sigset_t) ?i32 {
+        _ = io;
+        assert(!std.meta.eql(signals, linux.sigemptyset()));
+        // Linux drops these two from the set without an error (`do_signalfd4` in `fs/signalfd.c`).
+        assert(!linux.sigismember(&signals, .KILL));
+        assert(!linux.sigismember(&signals, .STOP));
+        const result = linux.signalfd(-1, &signals, linux.SFD.NONBLOCK | linux.SFD.CLOEXEC);
+        switch (linux.errno(result)) {
+            .SUCCESS => {},
+            // The size, the flags and the pointer are valid (`fs/signalfd.c`).
+            .INVAL, .FAULT => unreachable,
+            // Any other error is a limit, like `EMFILE` or `ENOMEM`.
+            else => return null,
+        }
+        assert(result <= std.math.maxInt(i32));
+        // The size, the operation and the pointer are valid (`kernel/signal.c`).
+        const block_result = linux.sigprocmask(linux.SIG.BLOCK, &signals, null);
+        assert(linux.errno(block_result) == .SUCCESS);
+        return @intCast(result);
+    }
+
     /// This returns the number of a block device, or `null` when the path is not one.
     /// It follows a symbolic link (`vfs_statx` in `fs/stat.c`).
     /// It needs no access to the device itself (`vfs_getattr` in `fs/stat.c`).
@@ -1211,6 +1236,188 @@ test "IO.openInotify when the folder is missing" {
     const fd = io.open("/proc/loadavg").?;
     defer io.close(fd);
     try testing.expectEqual(fd_probe, fd);
+}
+
+/// This is the size of one signalfd record.
+const signal_record_size = @sizeOf(linux.signalfd_siginfo);
+
+comptime {
+    // Linux checks the same size (`signalfd_copyinfo` in `fs/signalfd.c`).
+    assert(signal_record_size == 128);
+    // The tests read these two together and expect the lower number first.
+    assert(@backingInt(linux.SIG.URG) < @backingInt(linux.SIG.WINCH));
+}
+
+/// This returns the set of the signals.
+fn buildSignals(signals: []const linux.SIG) linux.sigset_t {
+    var set = linux.sigemptyset();
+    for (signals) |signal| linux.sigaddset(&set, signal);
+    return set;
+}
+
+/// This returns the signal mask of the calling thread.
+fn readSignalMask() linux.sigset_t {
+    var mask: linux.sigset_t = undefined;
+    assert(linux.errno(linux.sigprocmask(linux.SIG.BLOCK, null, &mask)) == .SUCCESS);
+    return mask;
+}
+
+/// This sets the signal mask of the calling thread.
+fn writeSignalMask(mask: *const linux.sigset_t) void {
+    assert(linux.errno(linux.sigprocmask(linux.SIG.SETMASK, mask, null)) == .SUCCESS);
+}
+
+/// This sends a signal to the calling thread.
+/// The tests send only signals that Linux ignores by default, so a leak is harmless.
+fn sendSignal(signal: linux.SIG) !void {
+    assert(signal == .URG or signal == .WINCH);
+    const result = linux.tgkill(linux.getpid(), linux.gettid(), signal);
+    try testing.expectEqual(.SUCCESS, linux.errno(result));
+}
+
+/// This returns the signal of the record at `index` in the buffer.
+fn getSignal(buffer: []const u8, index: usize) linux.SIG {
+    const record = buffer[index * signal_record_size ..][0..signal_record_size];
+    return @fromBackingInt(std.mem.bytesToValue(linux.signalfd_siginfo, record).signo);
+}
+
+test "IO.openSignalfd" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const mask = readSignalMask();
+    defer writeSignalMask(&mask);
+    const fd = io.openSignalfd(buildSignals(&.{.URG})).?;
+    defer io.close(fd);
+
+    var buffer: [signal_record_size]u8 = undefined;
+    io.queueRead(.{ .operation = .file_read }, fd, &buffer);
+    io.submit();
+    try testing.expectEqual(1, io.in_flight_count);
+    try testing.expectEqual(null, io.take());
+    try expectNoWorker(&io);
+    try sendSignal(.URG);
+    const completion = try testTake(&io);
+    try expectNoWorker(&io);
+    try testing.expectEqual(signal_record_size, completion.result);
+    try testing.expectEqual(.URG, getSignal(&buffer, 0));
+}
+
+test "IO.openSignalfd when the signal is sent before the read" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const mask = readSignalMask();
+    defer writeSignalMask(&mask);
+    const fd = io.openSignalfd(buildSignals(&.{.URG})).?;
+    defer io.close(fd);
+
+    try sendSignal(.URG);
+    var buffer: [signal_record_size]u8 = undefined;
+    io.queueRead(.{ .operation = .file_read }, fd, &buffer);
+    io.submit();
+    // The signal waits, so the read is done at the submit.
+    try testing.expectEqual(signal_record_size, io.take().?.result);
+    try expectNoWorker(&io);
+    try testing.expectEqual(.URG, getSignal(&buffer, 0));
+}
+
+test "IO.openSignalfd when several signals wait" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const mask = readSignalMask();
+    defer writeSignalMask(&mask);
+    const fd = io.openSignalfd(buildSignals(&.{ .URG, .WINCH })).?;
+    defer io.close(fd);
+
+    // The lowest signal comes first, whatever the order sent (`next_signal` in `kernel/signal.c`).
+    try sendSignal(.WINCH);
+    try sendSignal(.URG);
+    var buffer: [2 * signal_record_size]u8 = undefined;
+    io.queueRead(.{ .operation = .file_read }, fd, &buffer);
+    io.submit();
+    try testing.expectEqual(2 * signal_record_size, io.take().?.result);
+    try testing.expectEqual(.URG, getSignal(&buffer, 0));
+    try testing.expectEqual(.WINCH, getSignal(&buffer, 1));
+}
+
+test "IO.openSignalfd when more signals wait than fit" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const mask = readSignalMask();
+    defer writeSignalMask(&mask);
+    const fd = io.openSignalfd(buildSignals(&.{ .URG, .WINCH })).?;
+    defer io.close(fd);
+
+    try sendSignal(.URG);
+    try sendSignal(.WINCH);
+    // A buffer 1 byte short of two records gets only the first.
+    var buffer: [2 * signal_record_size - 1]u8 = undefined;
+    io.queueRead(.{ .operation = .file_read }, fd, &buffer);
+    io.submit();
+    try testing.expectEqual(signal_record_size, io.take().?.result);
+    try testing.expectEqual(.URG, getSignal(&buffer, 0));
+    io.queueRead(.{ .operation = .file_read }, fd, &buffer);
+    io.submit();
+    try testing.expectEqual(signal_record_size, io.take().?.result);
+    try testing.expectEqual(.WINCH, getSignal(&buffer, 0));
+}
+
+test "IO.openSignalfd when the buffer is too small" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const mask = readSignalMask();
+    defer writeSignalMask(&mask);
+    const fd = io.openSignalfd(buildSignals(&.{.URG})).?;
+    defer io.close(fd);
+
+    try sendSignal(.URG);
+    var buffer: [signal_record_size]u8 = undefined;
+    io.queueRead(.{ .operation = .file_read }, fd, buffer[0 .. signal_record_size - 1]);
+    io.submit();
+    try testing.expectEqual(buildResultFailed(.INVAL), io.take().?.result);
+    // The signal stays for the next read.
+    io.queueRead(.{ .operation = .file_read }, fd, &buffer);
+    io.submit();
+    try testing.expectEqual(signal_record_size, io.take().?.result);
+    try testing.expectEqual(.URG, getSignal(&buffer, 0));
+}
+
+test "IO.openSignalfd when a signal repeats" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const mask = readSignalMask();
+    defer writeSignalMask(&mask);
+    const fd = io.openSignalfd(buildSignals(&.{.URG})).?;
+    defer io.close(fd);
+
+    // A standard signal that waits takes no second copy (`legacy_queue` in `kernel/signal.c`).
+    try sendSignal(.URG);
+    try sendSignal(.URG);
+    var buffer: [2 * signal_record_size]u8 = undefined;
+    io.queueRead(.{ .operation = .file_read }, fd, &buffer);
+    io.submit();
+    try testing.expectEqual(signal_record_size, io.take().?.result);
+}
+
+test "IO.openSignalfd when the signals are not blocked" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const mask = readSignalMask();
+    defer writeSignalMask(&mask);
+    if (linux.sigismember(&mask, .URG)) return error.SkipZigTest;
+
+    const fd = io.openSignalfd(buildSignals(&.{.URG})).?;
+    defer io.close(fd);
+    // The call blocks the set and leaves every other signal as it was.
+    var mask_expected = mask;
+    linux.sigaddset(&mask_expected, .URG);
+    try testing.expectEqual(mask_expected, readSignalMask());
 }
 
 test "IO.readDeviceNumber" {
