@@ -50,3 +50,6 @@ pub const response_size_max = 256 * 1024;
 
 /// This makes every percent keep 2 decimals, so 9963 means 99.63 %.
 pub const percent_scale = 2;
+
+/// This is 100 % with `percent_scale` decimals.
+pub const hundred_percent = 100 * std.math.pow(u64, 10, percent_scale);

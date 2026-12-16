@@ -314,9 +314,8 @@ fn calculatePressurePercent(samples: []const ?PressureSample) ?u32 {
     }) orelse return null;
     // A stall in all of each second is 100 %, so 1 % is 10,000 µs per second.
     const pressure_percent = stall_us_per_second / (std.time.us_per_s / 100);
-    const hundred_percent = 100 * comptime std.math.pow(u64, 10, constants.percent_scale);
     // A slow read can inflate the stall time, so the percent is capped.
-    return @min(pressure_percent, hundred_percent);
+    return @min(pressure_percent, constants.hundred_percent);
 }
 
 /// This is the average reading in the window, each weighted by its CPU's busy time, rounded.

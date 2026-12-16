@@ -270,9 +270,8 @@ fn calculateRoundPercent(now: *const Metrics, metric: Metric) ?u64 {
     // Monad does not count the node's first round (`monad-consensus/src/pacemaker.rs`).
     const round_count = @as(u128, qc_count) + tc_count + 1;
     if (part > round_count) return null;
-    const hundred_percent = comptime 100 * std.math.pow(u128, 10, constants.percent_scale);
-    const percent = part * hundred_percent / round_count;
-    assert(percent <= hundred_percent);
+    const percent = @as(u128, part) * constants.hundred_percent / round_count;
+    assert(percent <= constants.hundred_percent);
     return @intCast(percent);
 }
 
