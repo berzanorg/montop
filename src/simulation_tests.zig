@@ -777,10 +777,18 @@ test "Sampler.init when the Triedb disk is missing" {
 }
 
 test "Sampler.init when the default route or the net dev file is missing" {
-    const cases = [_]struct { route_contents: ?[]const u8, net_dev_contents: ?[]const u8 }{
-        .{ .route_contents = null, .net_dev_contents = net_dev_text },
-        .{ .route_contents = route_text_no_default, .net_dev_contents = net_dev_text },
-        .{ .route_contents = route_text, .net_dev_contents = null },
+    const cases = [_]struct {
+        route_contents: ?[]const u8,
+        net_dev_contents: ?[]const u8,
+        interface_name: ?[]const u8,
+    }{
+        .{ .route_contents = null, .net_dev_contents = net_dev_text, .interface_name = null },
+        .{
+            .route_contents = route_text_no_default,
+            .net_dev_contents = net_dev_text,
+            .interface_name = null,
+        },
+        .{ .route_contents = route_text, .net_dev_contents = null, .interface_name = "enp4s0" },
     };
     for (cases) |case| {
         var files = [_]FakeFile{
@@ -791,11 +799,15 @@ test "Sampler.init when the default route or the net dev file is missing" {
         harness.init(&files, .{});
         defer harness.deinit();
 
-        try testing.expectEqual(null, harness.sample().link_stats);
+        const first = harness.sample();
+        try testing.expectEqualDeep(case.interface_name, first.interface_name);
+        try testing.expectEqual(null, first.link_stats);
         // The sampler finds the interface only at startup.
         files[0].contents = net_dev_text;
         files[1].contents = route_text;
-        try testing.expectEqual(null, harness.sample().link_stats);
+        const second = harness.sample();
+        try testing.expectEqualDeep(case.interface_name, second.interface_name);
+        try testing.expectEqual(null, second.link_stats);
     }
 }
 
@@ -1287,6 +1299,7 @@ test "Sampler.sample" {
     try testing.expectEqual(1894, first.hugepage_count_free_2mib);
     try testing.expectEqual(4, first.hugepage_count_free_1gib);
     try testing.expectEqual(disk_stat, first.disk_stat);
+    try testing.expectEqualStrings("enp4s0", first.interface_name.?);
     try testing.expectEqual(link_stats, first.link_stats);
     const placeholders: cpu.FrequencyPlaceholders =
         .{ .scaling_min_freq = 1400000, .cpuinfo_min_freq = 600000 };
@@ -1378,7 +1391,31 @@ test "Sampler.sample when the interface name is the longest" {
     harness.init(&files, .{});
     defer harness.deinit();
 
-    try testing.expectEqual(9, harness.sample().link_stats.?.tx_bytes);
+    const sample = harness.sample();
+    try testing.expectEqualStrings(name, sample.interface_name.?);
+    try testing.expectEqual(9, sample.link_stats.?.tx_bytes);
+}
+
+test "Sampler.sample when the interface name is not printable" {
+    // The counters are found by the whole name, so the sampler keeps it as read.
+    const name = "eth\x1B";
+    const files = [_]FakeFile{
+        .{
+            .path = "/proc/net/dev",
+            .contents = net_dev_header ++ name ++ ": 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n",
+        },
+        .{
+            .path = "/proc/net/route",
+            .contents = comptime network.buildRouteText(&.{buildRouteLineDefault(name)}),
+        },
+    };
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
+
+    const sample = harness.sample();
+    try testing.expectEqualStrings(name, sample.interface_name.?);
+    try testing.expectEqual(9, sample.link_stats.?.tx_bytes);
 }
 
 test "Sampler.sample when the file is gone" {

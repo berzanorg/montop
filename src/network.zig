@@ -80,6 +80,13 @@ fn isInterfaceName(text: []const u8) bool {
     return true;
 }
 
+fn isPrintable(text: []const u8) bool {
+    for (text) |character| {
+        if (!std.ascii.isPrint(character)) return false;
+    }
+    return true;
+}
+
 fn parseHex(text: []const u8, digit_count: u32) ?u32 {
     assert(digit_count <= 8);
     if (text.len != digit_count) return null;
@@ -167,6 +174,9 @@ pub const NetworkSample = struct { time_ms: u64, link_stats: ?LinkStats };
 
 /// This holds what the network panel shows, with `null` for an unknown value.
 pub const Network = struct {
+    /// This is the default route's interface at startup.
+    /// It is `null` when there is no default route or a byte is not printable.
+    interface_name: ?[]const u8,
     receive_bytes_per_second: ?u64,
     send_bytes_per_second: ?u64,
     /// This is `rx_errors` plus `tx_errors`.
@@ -179,10 +189,11 @@ pub const Network = struct {
     drop_count_increase: ?u64,
 
     comptime {
-        assert(@sizeOf(Network) == 96);
+        assert(@sizeOf(Network) == 112);
     }
 
     const unknown: Network = .{
+        .interface_name = null,
         .receive_bytes_per_second = null,
         .send_bytes_per_second = null,
         .error_count = null,
@@ -192,27 +203,35 @@ pub const Network = struct {
     };
 
     pub fn fromSamples(samples: []const NetworkSample, options: struct {
+        /// A name may hold bytes that are not printable (`dev_valid_name` in `net/core/dev.c`).
+        interface_name: ?[]const u8,
         /// This holds each counter's growth, summed across resets.
         increase: ?LinkStats,
     }) Network {
         assert(samples.len <= constants.sample_count_max);
-        if (samples.len == 0) return unknown;
+        var network = unknown;
+        if (options.interface_name) |name| {
+            assert(isInterfaceName(name));
+            if (isPrintable(name)) network.interface_name = name;
+        }
+        if (samples.len == 0) return network;
         for (samples[0 .. samples.len - 1], samples[1..]) |earlier, later| {
             assert(earlier.time_ms <= later.time_ms);
         }
-        const link_stats = samples[samples.len - 1].link_stats orelse return unknown;
+        const link_stats = samples[samples.len - 1].link_stats orelse return network;
 
-        const error_count = countErrors(link_stats);
-        const drop_count = countDrops(link_stats);
-        return .{
-            .receive_bytes_per_second = calculateBytesPerSecond(samples, .rx_bytes),
-            .send_bytes_per_second = calculateBytesPerSecond(samples, .tx_bytes),
-            .error_count = error_count,
-            // An increase shows only beside its count.
-            .error_count_increase = if (error_count) |_| countErrors(options.increase) else null,
-            .drop_count = drop_count,
-            .drop_count_increase = if (drop_count) |_| countDrops(options.increase) else null,
-        };
+        network.receive_bytes_per_second = calculateBytesPerSecond(samples, .rx_bytes);
+        network.send_bytes_per_second = calculateBytesPerSecond(samples, .tx_bytes);
+        network.error_count = countErrors(link_stats);
+        network.drop_count = countDrops(link_stats);
+        // An increase shows only beside its count.
+        if (network.error_count != null) {
+            network.error_count_increase = countErrors(options.increase);
+        }
+        if (network.drop_count != null) {
+            network.drop_count_increase = countDrops(options.increase);
+        }
+        return network;
     }
 };
 
@@ -506,9 +525,11 @@ test "Network.fromSamples" {
         }) },
     };
     const network = Network.fromSamples(&samples, .{
+        .interface_name = "enp4s0",
         .increase = buildLinkStats(.{ .rx_errors = 8, .tx_errors = 1, .rx_dropped = 6 }),
     });
-    try std.testing.expectEqual(Network{
+    try std.testing.expectEqualDeep(Network{
+        .interface_name = "enp4s0",
         .receive_bytes_per_second = 100_000_000,
         .send_bytes_per_second = 10_000,
         .error_count = 7,
@@ -530,7 +551,7 @@ test "Network.fromSamples when the window is full" {
             .tx_bytes = bytes,
         });
     }
-    const network = Network.fromSamples(&samples, .{ .increase = null });
+    const network = Network.fromSamples(&samples, .{ .interface_name = null, .increase = null });
     try std.testing.expectEqual(100_000_000, network.receive_bytes_per_second);
     try std.testing.expectEqual(100_000_000, network.send_bytes_per_second);
 }
@@ -552,7 +573,7 @@ test "Network.fromSamples when a rate is unknown" {
             buildBytesSample(.{ .time_ms = std.math.maxInt(u64), .rx_bytes = 1, .tx_bytes = 1 }),
         },
     }) |samples| {
-        const network = Network.fromSamples(samples, .{ .increase = null });
+        const network = Network.fromSamples(samples, .{ .interface_name = null, .increase = null });
         try std.testing.expectEqual(null, network.receive_bytes_per_second);
         try std.testing.expectEqual(null, network.send_bytes_per_second);
     }
@@ -599,6 +620,7 @@ test "Network.fromSamples when a count or increase is unknown" {
     for (cases) |case| {
         const samples = [_]NetworkSample{.{ .time_ms = 0, .link_stats = case.link_stats }};
         const expected: Network = .{
+            .interface_name = "enp4s0",
             .receive_bytes_per_second = null,
             .send_bytes_per_second = null,
             .error_count = case.error_count,
@@ -606,9 +628,33 @@ test "Network.fromSamples when a count or increase is unknown" {
             .drop_count = case.drop_count,
             .drop_count_increase = case.drop_count_increase,
         };
-        try std.testing.expectEqual(expected, Network.fromSamples(&samples, .{
+        try std.testing.expectEqualDeep(expected, Network.fromSamples(&samples, .{
+            .interface_name = "enp4s0",
             .increase = case.increase,
         }));
+    }
+}
+
+test "Network.fromSamples when the interface name is not printable" {
+    const samples = [_]NetworkSample{
+        .{ .time_ms = 0, .link_stats = buildLinkStats(.{ .rx_errors = 3 }) },
+    };
+    // A name has no space (`dev_valid_name`), so `!` (0x21) is its lowest printable byte.
+    for ([_][]const u8{ "eth!", "eth~" }) |interface_name| {
+        const network = Network.fromSamples(&samples, .{
+            .interface_name = interface_name,
+            .increase = null,
+        });
+        try std.testing.expectEqualStrings(interface_name, network.interface_name.?);
+    }
+    for ([_][]const u8{ "eth\x1F", "\x1Beth", "eth\x7F", "eth\x80" }) |interface_name| {
+        const network = Network.fromSamples(&samples, .{
+            .interface_name = interface_name,
+            .increase = null,
+        });
+        try std.testing.expectEqual(null, network.interface_name);
+        // The name is only a label, so the counters stay known.
+        try std.testing.expectEqual(3, network.error_count);
     }
 }
 
@@ -622,12 +668,15 @@ test "Network.fromSamples when an increase sum overflows" {
         .{ .increase_rx = count_max, .count_increase = null },
     };
     for (cases) |case| {
-        const network = Network.fromSamples(&samples, .{ .increase = buildLinkStats(.{
-            .rx_errors = case.increase_rx,
-            .tx_errors = 1,
-            .rx_dropped = case.increase_rx,
-            .tx_dropped = 1,
-        }) });
+        const network = Network.fromSamples(&samples, .{
+            .interface_name = null,
+            .increase = buildLinkStats(.{
+                .rx_errors = case.increase_rx,
+                .tx_errors = 1,
+                .rx_dropped = case.increase_rx,
+                .tx_dropped = 1,
+            }),
+        });
         try std.testing.expectEqual(case.count_increase, network.error_count_increase);
         try std.testing.expectEqual(case.count_increase, network.drop_count_increase);
     }
@@ -679,7 +728,10 @@ test "Network.fromSamples when a counter goes down" {
         },
     };
     for (cases) |case| {
-        const network = Network.fromSamples(case.samples, .{ .increase = null });
+        const network = Network.fromSamples(case.samples, .{
+            .interface_name = null,
+            .increase = null,
+        });
         try std.testing.expectEqual(
             case.receive_bytes_per_second,
             network.receive_bytes_per_second,

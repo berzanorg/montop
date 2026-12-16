@@ -42,7 +42,7 @@ pub const Report = struct {
     node: ?Node,
 
     comptime {
-        assert(@sizeOf(Report) == 1696);
+        assert(@sizeOf(Report) == 1712);
     }
 
     pub fn fromHistory(history: *const History) Report {
@@ -63,6 +63,7 @@ pub const Report = struct {
                 .hugepage_count_free_1gib = sample.hugepage_count_free_1gib,
             }) else null,
             .network = .fromSamples(history.networkSamples(), .{
+                .interface_name = sample.interface_name,
                 .increase = history.link_stats_increase,
             }),
             .triedb = .fromSamples(history.diskStatSamples(), .{
@@ -162,6 +163,7 @@ fn buildSampleKnown(tick: u64) Sample {
     };
     sample.hugepage_count_free_2mib = 1;
     sample.hugepage_count_free_1gib = 0;
+    sample.interface_name = "enp4s0";
     sample.link_stats = .{
         .rx_bytes = 1000 * tick,
         .tx_bytes = 2000 * tick,
@@ -238,7 +240,8 @@ test "Report.fromHistory" {
         .swap_size_total = 40 * stdx.KiB,
         .swap_size_used = 10 * stdx.KiB,
     }, report.memory.?);
-    try std.testing.expectEqual(Network{
+    try std.testing.expectEqualDeep(Network{
+        .interface_name = "enp4s0",
         .receive_bytes_per_second = 4000,
         .send_bytes_per_second = 8000,
         .error_count = 16,
@@ -305,6 +308,7 @@ test "Report.fromHistory when nothing is known" {
         .thread_count = null,
     }, report.cpu);
     try std.testing.expectEqual(null, report.memory);
+    try std.testing.expectEqual(null, report.network.interface_name);
     try std.testing.expectEqual(null, report.network.error_count);
     try std.testing.expectEqual(null, report.triedb.disk_size_total);
     try std.testing.expectEqual(0, report.servicesRunning().len);

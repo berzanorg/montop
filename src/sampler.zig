@@ -752,6 +752,7 @@ pub fn SamplerType(comptime IO: type) type {
                     .takeValue(stdx.parseDecimalLine),
                 .hugepage_count_free_1gib = sampler.getFile(.free_hugepages_1gib)
                     .takeValue(stdx.parseDecimalLine),
+                .interface_name = sampler.interface_name,
                 // A text needs an open file, which needs the interface (`openNetDev`).
                 .link_stats = if (net_dev_text) |text| network.parseNetDev(.{
                     .text = text,

@@ -36,6 +36,8 @@ pub const Sample = struct {
     meminfo: ?memory.Meminfo,
     hugepage_count_free_2mib: ?u64,
     hugepage_count_free_1gib: ?u64,
+    /// This points at storage filled once at startup.
+    interface_name: ?[]const u8,
     /// This holds the counters of the interface that had the default route at startup.
     link_stats: ?network.LinkStats,
     disk_stat: ?triedb.DiskStat,
@@ -43,7 +45,7 @@ pub const Sample = struct {
     services: std.enums.EnumArray(Unit, ?UnitReading),
 
     comptime {
-        assert(@sizeOf(Sample) == 4592);
+        assert(@sizeOf(Sample) == 4608);
     }
 };
 
@@ -79,7 +81,7 @@ pub const History = struct {
     link_stats_increase: ?network.LinkStats,
 
     comptime {
-        assert(@sizeOf(History) == 14072);
+        assert(@sizeOf(History) == 14088);
     }
 
     pub const empty: History = .{
@@ -331,6 +333,7 @@ pub fn buildSample(time_ms: u64) Sample {
         .meminfo = null,
         .hugepage_count_free_2mib = null,
         .hugepage_count_free_1gib = null,
+        .interface_name = null,
         .link_stats = null,
         .disk_stat = null,
         .services = .initFill(null),

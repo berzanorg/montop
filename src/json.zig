@@ -4,12 +4,13 @@ const std = @import("std");
 const assert = std.debug.assert;
 const cpu = @import("cpu.zig");
 const metrics = @import("metrics.zig");
+const network = @import("network.zig");
 const node = @import("node.zig");
 const service = @import("service.zig");
 const stdx = @import("stdx.zig");
 const Cpu = cpu.Cpu;
 const Memory = @import("memory.zig").Memory;
-const Network = @import("network.zig").Network;
+const Network = network.Network;
 const Node = node.Node;
 const Others = service.Others;
 const Report = @import("report.zig").Report;
@@ -18,7 +19,7 @@ const Triedb = @import("triedb.zig").Triedb;
 const Unit = service.Unit;
 
 /// This is the longest line in bytes, which the test "write when every value is longest" checks.
-pub const json_size_max = 5166;
+pub const json_size_max = 5216;
 
 /// This writes the report into `json_buffer` as one line, ending in a newline.
 /// An unknown value is written as `null`, not left out.
@@ -90,8 +91,13 @@ fn writeObject(writer: *std.Io.Writer, object: anytype) std.Io.Writer.Error!void
             comptime assert(std.mem.eql(u8, names[index - 1], count_name));
         }
         try writer.writeAll((if (index == 0) "{\"" else ",\"") ++ name ++ "\":");
-        const scale = if (@hasField(@TypeOf(scales), name)) @field(scales, name) else 0;
-        try writeValue(writer, @field(object, name), scale);
+        const value = @field(object, name);
+        if (@TypeOf(value) == ?[]const u8) {
+            try writeText(writer, value, @field(text_sizes_max, name));
+        } else {
+            const scale = if (@hasField(@TypeOf(scales), name)) @field(scales, name) else 0;
+            try writeValue(writer, value, scale);
+        }
     }
     try writer.writeByte('}');
 }
@@ -115,7 +121,6 @@ fn writeValue(
                 .scale = scale,
             }));
         },
-        []const u8 => try writeModel(writer, value),
         metrics.Version => try writer.print("\"{d}.{d}.{d}\"", .{
             value.major,
             value.minor,
@@ -129,12 +134,22 @@ fn writeValue(
     }
 }
 
-/// This writes the CPU model, which `cpu.parseModel` keeps printable.
+/// This is the longest value of each text field, in bytes.
+const text_sizes_max = .{
+    .model = cpu.brand_size_max,
+    .interface_name = network.interface_name_size_max,
+};
+
 /// A printable byte is written as 2 bytes at most, which `json_size_max` counts on.
-fn writeModel(writer: *std.Io.Writer, model: []const u8) std.Io.Writer.Error!void {
-    assert(model.len <= cpu.brand_size_max);
-    for (model) |character| assert(std.ascii.isPrint(character));
-    try std.json.Stringify.encodeJsonString(model, .{}, writer);
+fn writeText(
+    writer: *std.Io.Writer,
+    text_or_null: ?[]const u8,
+    size_max: usize,
+) std.Io.Writer.Error!void {
+    const text = text_or_null orelse return writer.writeAll("null");
+    assert(text.len <= size_max);
+    for (text) |character| assert(std.ascii.isPrint(character));
+    try std.json.Stringify.encodeJsonString(text, .{}, writer);
 }
 
 /// This makes an object with every field at its longest value in JSON.
@@ -146,7 +161,8 @@ fn buildLongest(comptime Object: type) Object {
         @field(object, name) = switch (@typeInfo(Value)) {
             .int => std.math.maxInt(Value),
             .@"enum" => findLongestTag(Value),
-            .pointer => &model_longest,
+            // Each `"` is written as `\"`, the longest form of a printable byte.
+            .pointer => &@as([@field(text_sizes_max, name)]u8, @splat('"')),
             .@"struct" => version_longest,
             // A report has no other kind of value.
             else => comptime unreachable,
@@ -160,9 +176,6 @@ const version_longest: metrics.Version = .{
     .minor = std.math.maxInt(u16),
     .patch = std.math.maxInt(u16),
 };
-
-/// This is the longest model in JSON, as each `"` is written as `\"`.
-const model_longest: [cpu.brand_size_max]u8 = @splat('"');
 
 fn findLongestTag(comptime Enum: type) Enum {
     var tag_longest = std.enums.values(Enum)[0];
@@ -217,6 +230,7 @@ const report_example: Report = .{
         .swap_size_used = 0,
     },
     .network = .{
+        .interface_name = "enp4s0",
         .receive_bytes_per_second = 12_500_000,
         .send_bytes_per_second = 31_250_000,
         .error_count = 0,
@@ -292,9 +306,11 @@ const line_example =
 ++
     \\"swap_size_total":0,"swap_size_used":0},
 ++
-    \\"network":{"receive_bytes_per_second":12500000,"send_bytes_per_second":31250000,
+    \\"network":{"interface_name":"enp4s0","receive_bytes_per_second":12500000,
 ++
-    \\"error_count":0,"error_count_increase":0,"drop_count":1206,"drop_count_increase":3},
+    \\"send_bytes_per_second":31250000,"error_count":0,"error_count_increase":0,
+++
+    \\"drop_count":1206,"drop_count_increase":3},
 ++
     \\"triedb":{"disk_size_total":1920383410176,"disk_size_used":412316860416,
 ++
@@ -378,11 +394,11 @@ test "write when nothing is known" {
     ++
         \\"memory":null,
     ++
-        \\"network":{"receive_bytes_per_second":null,"send_bytes_per_second":null,
+        \\"network":{"interface_name":null,"receive_bytes_per_second":null,
     ++
-        \\"error_count":null,"error_count_increase":null,"drop_count":null,
+        \\"send_bytes_per_second":null,"error_count":null,"error_count_increase":null,
     ++
-        \\"drop_count_increase":null},
+        \\"drop_count":null,"drop_count_increase":null},
     ++
         \\"triedb":{"disk_size_total":null,"disk_size_used":null,"reads_per_second":null,
     ++
