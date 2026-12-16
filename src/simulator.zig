@@ -1,6 +1,8 @@
 //! This runs the monitor against a fake machine and node from a seed, with no real time.
-//! The machine has `/proc/stat` and the Monad units, which start, stop and restart.
-//! The node's server changes at each tick.
+//! The machine has `/proc/stat`, `/proc/net/route`, `/proc/net/dev`, `/proc/net/snmp` and the
+//! Monad units, which start, stop and restart.
+//! The node's server changes now and then.
+//! The node's uptime stands still, so a gap in its responses looks like a restart.
 //! After each tick, the sample must match the machine.
 //! Run it with `zig build simulator -- --ticks=N --seed=N`.
 
@@ -11,6 +13,7 @@ const cpu = @import("cpu.zig");
 const io_simulated = @import("io_simulated.zig");
 const json = @import("json.zig");
 const metrics = @import("metrics.zig");
+const network = @import("network.zig");
 const service = @import("service.zig");
 const stdx = @import("stdx.zig");
 const cgroup_open_try_count_max = @import("sampler.zig").cgroup_open_try_count_max;
@@ -24,6 +27,7 @@ const FakeFile = io_simulated.FakeFile;
 const FakeServer = io_simulated.FakeServer;
 const IO = io_simulated.IO;
 const Monitor = @import("monitor.zig").MonitorType(IO);
+const Report = @import("report.zig").Report;
 const Sample = @import("history.zig").Sample;
 const Sampler = @import("sampler.zig").SamplerType(IO);
 const Unit = service.Unit;
@@ -44,6 +48,7 @@ const unit_restart_chance: Chance = .{ .numerator = 1, .denominator = 64 };
 const unit_burst_chance: Chance = .{ .numerator = 1, .denominator = 64 };
 const unit_missing_file_chance: Chance = .{ .numerator = 1, .denominator = 8 };
 const foreign_start_chance: Chance = .{ .numerator = 1, .denominator = 16 };
+const server_change_chance: Chance = .{ .numerator = 1, .denominator = 16 };
 
 /// This is the most ticks after a start at which a missing file appears.
 /// Twice the tries lets some files come after the last try.
@@ -59,7 +64,10 @@ const free_deadline_count_max = 3;
 
 const proc_stat_slot = 0;
 const proc_stat_row = 0;
-const cgroup_system_slice_row = proc_stat_row + 1;
+const route_row = proc_stat_row + 1;
+const net_dev_row = route_row + 1;
+const snmp_row = net_dev_row + 1;
+const cgroup_system_slice_row = snmp_row + 1;
 const unit_row_first = cgroup_system_slice_row + 1;
 const unit_row_count = 1 + CgroupFileKind.count;
 /// This is the row of a folder made in `system.slice` that is not a unit.
@@ -69,6 +77,9 @@ const row_count = foreign_row + 1;
 const row_paths: [row_count][:0]const u8 = paths: {
     var paths: [row_count][:0]const u8 = undefined;
     paths[proc_stat_row] = "/proc/stat";
+    paths[route_row] = "/proc/net/route";
+    paths[net_dev_row] = "/proc/net/dev";
+    paths[snmp_row] = "/proc/net/snmp";
     paths[cgroup_system_slice_row] = cgroup_system_slice_path;
     for (std.enums.values(Unit)) |unit| {
         const folder = std.fmt.comptimePrint(
@@ -91,14 +102,36 @@ fn calculateRowFirstForUnit(unit: Unit) usize {
 
 const unit_text_size_max = 256;
 
+const route_text = network.buildRouteText(&.{
+    "enp4s0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0",
+});
+
+const net_dev_text = "Inter-|   Receive  |  Transmit\n face |bytes    packets errs\n" ++
+    "    lo:     100       2    0    0    0     0          0         0 " ++
+    "     100       2    0    0    0     0       0          0\n" ++
+    "enp4s0: 1809333898628 2157729945    3    4    0     0          0" ++
+    "         5 1646441478023 1974264683    6    7    0     0       0          0\n";
+
+const snmp_text = network.buildSnmpText("3108930759 1 8 267 0 0 0 0 0");
+
 /// Every response needs the uptime.
 pub const metrics_body =
     \\monad_total_uptime_us 412328239137
     \\monad_execution_ledger_block_num 126006777
+    \\monad_state_consensus_events_enter_new_round_qc 1362166
+    \\monad_state_consensus_events_enter_new_round_tc 1768
+    \\monad_state_consensus_events_created_vote 1358949
+    \\monad_dataplane_udp_total_send_errors 2
+    \\monad_dataplane_udp_total_egress_messages_dropped 5
     \\
 ;
 
 pub const metrics_response_text = metrics.buildResponseText(metrics_body);
+
+const packet_count_lost_dataplane = 2 + 5;
+const packet_count_lost = 3 + 4 + 6 + 7 + 8 + packet_count_lost_dataplane;
+/// Monad does not count the node's first round (`calculateVoteCountMissed` in `node.zig`).
+const vote_count_missed_window = 1362166 + 1768 + 1 - 1358949;
 
 pub const response_text_not_found = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
 
@@ -139,6 +172,14 @@ const FakeUnit = struct {
     text_buffers: [CgroupFileKind.count][unit_text_size_max]u8,
 };
 
+const NodeExpected = struct {
+    response_time_ms_previous: ?u64,
+    response_count_consecutive: u32,
+    vote_count_missed: ?u64,
+    vote_count_missed_increase: u64,
+    packet_count_lost_increase: u64,
+};
+
 /// This counts what happened in the run, to show that each case was reached.
 pub const Coverage = struct {
     proc_stat_value_count: u64 = 0,
@@ -161,6 +202,10 @@ pub const Coverage = struct {
     deadline_missed_count: u64 = 0,
     response_count: u64 = 0,
     response_missing_count: u64 = 0,
+    response_window_full_count: u64 = 0,
+    node_restart_count: u64 = 0,
+    vote_count_missed_rise_count: u64 = 0,
+    packet_count_lost_value_count: u64 = 0,
     line_written_count: u64 = 0,
 };
 
@@ -187,6 +232,7 @@ pub const Simulator = struct {
     text_size_uncut: usize,
     files: [row_count]FakeFile,
     units: std.EnumArray(Unit, FakeUnit),
+    node_expected: NodeExpected,
     coverage: Coverage,
     harness: MonitorHarness,
     /// This is the version of the file that the sampler opened.
@@ -208,9 +254,19 @@ pub const Simulator = struct {
             file.* = .{ .path = path, .contents = null };
         }
         simulator.files[proc_stat_row].contents = simulator.writeProcStat();
+        simulator.files[route_row].contents = route_text;
+        simulator.files[net_dev_row].contents = net_dev_text;
+        simulator.files[snmp_row].contents = snmp_text;
         simulator.files[cgroup_system_slice_row].contents = "";
         simulator.files[foreign_row].contents = "";
         simulator.units = .initUndefined();
+        simulator.node_expected = .{
+            .response_time_ms_previous = null,
+            .response_count_consecutive = 0,
+            .vote_count_missed = null,
+            .vote_count_missed_increase = 0,
+            .packet_count_lost_increase = 0,
+        };
         simulator.coverage = .{};
         for (std.enums.values(Unit)) |unit| {
             if (random.boolean()) simulator.startUnit(unit, false);
@@ -231,7 +287,10 @@ pub const Simulator = struct {
         const io = &monitor.io;
         simulator.changeProcStat();
         simulator.changeUnits();
-        io.server = servers[simulator.generator.random().uintLessThan(usize, servers.len)];
+        const random = simulator.generator.random();
+        if (draw(random, server_change_chance)) {
+            io.server = servers[random.uintLessThan(usize, servers.len)];
+        }
         // This reads the fake kernel's pending flags, as the check does not trust the sampler.
         const slots_pending_before = io.slots_pending.get(.file_read);
         const must_queue = !slots_pending_before[proc_stat_slot];
@@ -248,7 +307,7 @@ pub const Simulator = struct {
         try std.testing.expectEqual(expected, sample.proc_stat);
         if (sample.proc_stat != null) simulator.coverage.proc_stat_value_count += 1;
         try simulator.expectUnits(sample, &slots_pending_before);
-        try simulator.expectResponse();
+        try simulator.expectResponse(sample);
         if (exit) |value| try simulator.expectLine(value);
 
         try simulator.wait();
@@ -256,14 +315,62 @@ pub const Simulator = struct {
     }
 
     /// A response holds the server's uptime, even when it came in pieces.
-    fn expectResponse(simulator: *Simulator) !void {
-        if (simulator.harness.monitor.history.response_newest) |*response| {
-            const uptime_us = response.metrics.get(.monad_total_uptime_us);
-            try std.testing.expectEqual(412328239137, uptime_us);
-            simulator.coverage.response_count += 1;
-        } else {
+    fn expectResponse(simulator: *Simulator, sample: *const Sample) !void {
+        const history = &simulator.harness.monitor.history;
+        const report: Report = .fromHistory(history);
+        const response = if (history.response_newest) |*response| response else {
+            try std.testing.expectEqual(null, report.node);
+            try std.testing.expectEqual(null, report.network.packet_count_lost);
+            simulator.node_expected.response_count_consecutive = 0;
             simulator.coverage.response_missing_count += 1;
+            return;
+        };
+        try std.testing.expectEqual(412328239137, response.metrics.get(.monad_total_uptime_us));
+        simulator.coverage.response_count += 1;
+        simulator.changeNodeExpected(sample.time_ms);
+        const node_expected = &simulator.node_expected;
+        const node = report.node.?;
+        try std.testing.expectEqual(node_expected.vote_count_missed, node.vote_count_missed);
+        const vote_count_missed_increase: ?u64 = if (node_expected.vote_count_missed == null)
+            null
+        else
+            node_expected.vote_count_missed_increase;
+        try std.testing.expectEqual(vote_count_missed_increase, node.vote_count_missed_increase);
+        if (sample.link_stats == null or sample.udp_in_error_count == null) {
+            try std.testing.expectEqual(null, report.network.packet_count_lost);
+            return;
         }
+        try std.testing.expectEqual(packet_count_lost, report.network.packet_count_lost);
+        try std.testing.expectEqual(
+            node_expected.packet_count_lost_increase,
+            report.network.packet_count_lost_increase,
+        );
+        simulator.coverage.packet_count_lost_value_count += 1;
+    }
+
+    fn changeNodeExpected(simulator: *Simulator, time_ms: u64) void {
+        const node_expected = &simulator.node_expected;
+        if (node_expected.response_time_ms_previous) |time_ms_previous| {
+            if (time_ms - time_ms_previous > constants.uptime_lag_ms_max) {
+                node_expected.response_count_consecutive = 0;
+                node_expected.vote_count_missed = 0;
+                // Every counter of the new node starts at 0, so its whole value is growth.
+                node_expected.packet_count_lost_increase += packet_count_lost_dataplane;
+                simulator.coverage.node_restart_count += 1;
+            }
+        }
+        node_expected.response_time_ms_previous = time_ms;
+        node_expected.response_count_consecutive += 1;
+        if (node_expected.response_count_consecutive < constants.sample_count_max) return;
+        const vote_count_missed_previous =
+            node_expected.vote_count_missed orelse vote_count_missed_window;
+        if (vote_count_missed_previous < vote_count_missed_window) {
+            simulator.coverage.vote_count_missed_rise_count += 1;
+        }
+        node_expected.vote_count_missed_increase +=
+            vote_count_missed_window - vote_count_missed_previous;
+        node_expected.vote_count_missed = vote_count_missed_window;
+        simulator.coverage.response_window_full_count += 1;
     }
 
     /// The written bytes are the whole line, even after short writes.
