@@ -21,8 +21,8 @@ comptime {
 }
 
 /// This is the most files a tick reads.
-/// It is 128 CPU frequencies, 3 cgroup files for each of 14 units, and 8 machine files.
-pub const file_count_max = 178;
+/// It is 128 CPU frequencies, 3 cgroup files for each of 14 units, and 9 machine files.
+pub const file_count_max = 179;
 
 /// This is the most operations in use at once.
 /// It is a read of each file, the inotify read, one socket request, the signalfd read,

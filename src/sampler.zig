@@ -28,19 +28,33 @@ comptime {
     assert(proc_stat_size_max == std.math.ceilPowerOfTwoAssert(usize, size_max));
 }
 
+/// This is the longest load, which Linux writes as `%lu.%02lu`.
+/// Its whole part is 64 bits shifted right by 11 (`include/linux/sched/loadavg.h`).
+/// Its fraction is at most 99 (`LOAD_FRAC` in the same file).
+const load_longest = std.fmt.comptimePrint("{d}.99", .{std.math.maxInt(u64) >> 11});
+
 /// This is the most bytes of `/proc/loadavg` that one read copies.
 const loadavg_size_max = 128;
 
 comptime {
-    // Linux writes 3 loads as `%lu.%02lu`, then `%u/%d %d` (`fs/proc/loadavg.c`).
-    // A load's whole part is 64 bits shifted right by 11 (`include/linux/sched/loadavg.h`).
-    // Its fraction is at most 99 (`LOAD_FRAC` in the same file).
-    const load = std.fmt.comptimePrint("{d}.99", .{std.math.maxInt(u64) >> 11});
+    // Linux writes 3 loads, then `%u/%d %d` (`fs/proc/loadavg.c`).
     const unsigned = std.fmt.comptimePrint("{d}", .{std.math.maxInt(u32)});
     const signed = std.fmt.comptimePrint("{d}", .{std.math.minInt(i32)});
-    const line = load ++ " " ++ load ++ " " ++ load ++ " " ++ unsigned ++ "/" ++ signed ++ " " ++
-        signed ++ "\n";
+    const line = load_longest ++ " " ++ load_longest ++ " " ++ load_longest ++ " " ++
+        unsigned ++ "/" ++ signed ++ " " ++ signed ++ "\n";
     assert(loadavg_size_max == std.math.ceilPowerOfTwoAssert(usize, line.len));
+}
+
+/// This is the most bytes of `/proc/pressure/cpu` that one read copies.
+const cpu_pressure_size_max = 256;
+
+comptime {
+    // Linux writes a `some` line and a `full` line (`psi_show` in `kernel/sched/psi.c`).
+    // Each has 3 averages written as loads, then a 64-bit total.
+    const total = std.fmt.comptimePrint("{d}", .{std.math.maxInt(u64)});
+    const line = "some avg10=" ++ load_longest ++ " avg60=" ++ load_longest ++ " avg300=" ++
+        load_longest ++ " total=" ++ total ++ "\n";
+    assert(cpu_pressure_size_max == std.math.ceilPowerOfTwoAssert(usize, 2 * line.len));
 }
 
 /// This is the most bytes of `/proc/meminfo` that one read copies.
@@ -200,6 +214,7 @@ const FileKind = enum {
     proc_stat,
     loadavg,
     cpu_temperature,
+    cpu_pressure,
     meminfo,
     free_hugepages_2mib,
     free_hugepages_1gib,
@@ -215,6 +230,7 @@ const FileKind = enum {
             .proc_stat,
             .loadavg,
             .cpu_temperature,
+            .cpu_pressure,
             .meminfo,
             .free_hugepages_2mib,
             .free_hugepages_1gib,
@@ -344,6 +360,7 @@ pub fn SamplerType(comptime IO: type) type {
         proc_stat_buffer: [proc_stat_size_max]u8,
         loadavg_buffer: [loadavg_size_max]u8,
         cpu_temperature_buffer: [number_size_max]u8,
+        cpu_pressure_buffer: [cpu_pressure_size_max]u8,
         meminfo_buffer: [meminfo_size_max]u8,
         free_hugepages_2mib_buffer: [number_size_max]u8,
         free_hugepages_1gib_buffer: [number_size_max]u8,
@@ -370,7 +387,7 @@ pub fn SamplerType(comptime IO: type) type {
         tick: u32,
 
         comptime {
-            assert(@sizeOf(Sampler) == 120224);
+            assert(@sizeOf(Sampler) == 120512);
         }
 
         /// This fills the sampler in place, as file buffers, names and samples point into it.
@@ -380,6 +397,7 @@ pub fn SamplerType(comptime IO: type) type {
                 .proc_stat_buffer = undefined,
                 .loadavg_buffer = undefined,
                 .cpu_temperature_buffer = undefined,
+                .cpu_pressure_buffer = undefined,
                 .meminfo_buffer = undefined,
                 .free_hugepages_2mib_buffer = undefined,
                 .free_hugepages_1gib_buffer = undefined,
@@ -411,6 +429,7 @@ pub fn SamplerType(comptime IO: type) type {
                         .proc_stat => &sampler.proc_stat_buffer,
                         .loadavg => &sampler.loadavg_buffer,
                         .cpu_temperature => &sampler.cpu_temperature_buffer,
+                        .cpu_pressure => &sampler.cpu_pressure_buffer,
                         .meminfo => &sampler.meminfo_buffer,
                         .free_hugepages_2mib => &sampler.free_hugepages_2mib_buffer,
                         .free_hugepages_1gib => &sampler.free_hugepages_1gib_buffer,
@@ -438,6 +457,9 @@ pub fn SamplerType(comptime IO: type) type {
             sampler.getFile(.proc_stat).open(io, "/proc/stat");
             sampler.getFile(.loadavg).open(io, "/proc/loadavg");
             openCpuTemperature(io, sampler.getFile(.cpu_temperature));
+            // Linux makes the file only when PSI is on (`psi_proc_init` in `kernel/sched/psi.c`).
+            // Its mode 0666 lets any user read it.
+            sampler.getFile(.cpu_pressure).open(io, "/proc/pressure/cpu");
             sampler.getFile(.meminfo).open(io, "/proc/meminfo");
             // Linux creates these system-wide folders at boot (`mm/hugetlb.c`).
             sampler.getFile(.free_hugepages_2mib).open(
@@ -747,6 +769,8 @@ pub fn SamplerType(comptime IO: type) type {
                 .cpu_frequencies_khz = cpu_frequencies_khz,
                 .cpu_temperature_millicelsius = sampler.getFile(.cpu_temperature)
                     .takeValue(cpu.parseTemperature),
+                .cpu_pressure_stall_us = sampler.getFile(.cpu_pressure)
+                    .takeValue(cpu.parsePressure),
                 .meminfo = sampler.getFile(.meminfo).takeValue(memory.parseMeminfo),
                 .hugepage_count_free_2mib = sampler.getFile(.free_hugepages_2mib)
                     .takeValue(stdx.parseDecimalLine),

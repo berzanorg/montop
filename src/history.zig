@@ -33,6 +33,7 @@ pub const Sample = struct {
     thread_count: ?u32,
     cpu_frequencies_khz: [cpu.cpu_count_max]?u32,
     cpu_temperature_millicelsius: ?u32,
+    cpu_pressure_stall_us: ?u64,
     meminfo: ?memory.Meminfo,
     hugepage_count_free_2mib: ?u64,
     hugepage_count_free_1gib: ?u64,
@@ -45,7 +46,7 @@ pub const Sample = struct {
     services: std.enums.EnumArray(Unit, ?UnitReading),
 
     comptime {
-        assert(@sizeOf(Sample) == 4608);
+        assert(@sizeOf(Sample) == 4624);
     }
 };
 
@@ -55,6 +56,7 @@ pub const Sample = struct {
 pub const History = struct {
     sample_count: u32,
     cpu: [sample_count_max]?cpu.CpuSample,
+    cpu_pressure: [sample_count_max]?cpu.PressureSample,
     network: [sample_count_max]network.NetworkSample,
     disk_stat: [sample_count_max]triedb.DiskStatSample,
     services: std.enums.EnumArray(Unit, [sample_count_max]service.ServiceSample),
@@ -81,12 +83,13 @@ pub const History = struct {
     link_stats_increase: ?network.LinkStats,
 
     comptime {
-        assert(@sizeOf(History) == 14088);
+        assert(@sizeOf(History) == 14368);
     }
 
     pub const empty: History = .{
         .sample_count = 0,
         .cpu = undefined,
+        .cpu_pressure = undefined,
         .network = undefined,
         .disk_stat = undefined,
         .services = .initUndefined(),
@@ -105,6 +108,10 @@ pub const History = struct {
 
     pub fn cpuSamples(history: *const History) []const ?cpu.CpuSample {
         return history.cpu[0..history.sample_count];
+    }
+
+    pub fn cpuPressureSamples(history: *const History) []const ?cpu.PressureSample {
+        return history.cpu_pressure[0..history.sample_count];
     }
 
     pub fn networkSamples(history: *const History) []const network.NetworkSample {
@@ -144,6 +151,10 @@ pub const History = struct {
         }
         const index = history.sample_count - 1;
         history.pushCpu(sample, index);
+        history.cpu_pressure[index] = if (sample.cpu_pressure_stall_us) |stall_us|
+            .{ .time_ms = sample.time_ms, .stall_us = stall_us }
+        else
+            null;
         history.pushNetwork(sample, index);
         history.disk_stat[index] = .{ .time_ms = sample.time_ms, .disk_stat = sample.disk_stat };
         for (&history.services.values, &sample.services.values) |*column, *unit_reading| {
@@ -164,6 +175,7 @@ pub const History = struct {
     fn shift(history: *History) void {
         assert(history.sample_count == sample_count_max);
         shiftColumn(?cpu.CpuSample, &history.cpu);
+        shiftColumn(?cpu.PressureSample, &history.cpu_pressure);
         shiftColumn(network.NetworkSample, &history.network);
         shiftColumn(triedb.DiskStatSample, &history.disk_stat);
         for (&history.services.values) |*column| shiftColumn(service.ServiceSample, column);
@@ -330,6 +342,7 @@ pub fn buildSample(time_ms: u64) Sample {
         .thread_count = null,
         .cpu_frequencies_khz = @splat(null),
         .cpu_temperature_millicelsius = null,
+        .cpu_pressure_stall_us = null,
         .meminfo = null,
         .hugepage_count_free_2mib = null,
         .hugepage_count_free_1gib = null,
@@ -425,6 +438,7 @@ test "History.push" {
 
     sample.time_ms = 250;
     sample.proc_stat = buildProcStat(110);
+    sample.cpu_pressure_stall_us = 310;
     sample.cpu_frequencies_khz[0] = 4_000_000;
     sample.link_stats = buildLinkStats(2000);
     const response = metrics.buildResponse(&.{
@@ -443,6 +457,10 @@ test "History.push" {
         } },
         .{ .time_ticks_busy = 110, .time_ticks_total = 220, .frequency_sums = frequency_sums },
     }, history.cpuSamples());
+    try std.testing.expectEqualSlices(?cpu.PressureSample, &.{
+        null,
+        .{ .time_ms = 250, .stall_us = 310 },
+    }, history.cpuPressureSamples());
     try std.testing.expectEqualSlices(network.NetworkSample, &.{
         .{ .time_ms = 0, .link_stats = buildLinkStats(1000) },
         .{ .time_ms = 250, .link_stats = buildLinkStats(2000) },
@@ -470,6 +488,7 @@ test "History.push when the history is full" {
     for (0..30) |tick| {
         var sample = buildSample(tick * 250);
         sample.proc_stat = buildProcStat(tick);
+        sample.cpu_pressure_stall_us = tick;
         sample.link_stats = buildLinkStats(tick);
         const response = buildResponseAt(10_000 + tick * 250);
         // The last tick has no response, so its slot must not keep the copy that the shift left.
@@ -477,13 +496,19 @@ test "History.push when the history is full" {
     }
     try std.testing.expectEqual(11, history.sample_count);
     try std.testing.expectEqual(null, history.metrics[10]);
-    for (history.cpuSamples(), history.networkSamples(), history.diskStatSamples(), 19..) |
-        cpu_sample,
-        network_sample,
-        disk_stat_sample,
-        tick,
-    | {
+    for (
+        history.cpuSamples(),
+        history.cpuPressureSamples(),
+        history.networkSamples(),
+        history.diskStatSamples(),
+        19..,
+    ) |cpu_sample, pressure_sample, network_sample, disk_stat_sample, tick| {
         try std.testing.expectEqual(tick, cpu_sample.?.time_ticks_busy);
+        const pressure_sample_expected: cpu.PressureSample = .{
+            .time_ms = tick * 250,
+            .stall_us = tick,
+        };
+        try std.testing.expectEqual(pressure_sample_expected, pressure_sample);
         try std.testing.expectEqual(tick * 250, network_sample.time_ms);
         try std.testing.expectEqual(buildLinkStats(tick), network_sample.link_stats);
         try std.testing.expectEqual(tick * 250, disk_stat_sample.time_ms);

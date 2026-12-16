@@ -276,6 +276,17 @@ const proc_stat_text_later =
 const proc_stat = cpu.parseProcStat(proc_stat_text).?;
 const proc_stat_later = cpu.parseProcStat(proc_stat_text_later).?;
 
+const cpu_pressure_text =
+    \\some avg10=0.00 avg60=0.00 avg300=0.00 total=1000
+    \\full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+    \\
+;
+const cpu_pressure_text_later =
+    \\some avg10=0.00 avg60=0.00 avg300=0.00 total=1500
+    \\full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+    \\
+;
+
 /// This makes a `/proc/meminfo` text with only the lines that the parser needs.
 fn buildMeminfoText(comptime mem_free_kib: u64) []const u8 {
     return std.fmt.comptimePrint(
@@ -690,6 +701,23 @@ test "Sampler.init when the temperature file is missing" {
     // The sampler opens files only at startup.
     files[0].contents = "45125\n";
     try testing.expectEqual(null, harness.sample().cpu_temperature_millicelsius);
+}
+
+test "Sampler.init when the pressure file is missing" {
+    var files = [_]FakeFile{
+        .{ .path = "/proc/stat", .contents = proc_stat_text },
+        .{ .path = "/proc/pressure/cpu", .contents = null },
+    };
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
+
+    const first = harness.sample();
+    try testing.expectEqual(proc_stat, first.proc_stat);
+    try testing.expectEqual(null, first.cpu_pressure_stall_us);
+    // The sampler opens files only at startup.
+    files[1].contents = cpu_pressure_text;
+    try testing.expectEqual(null, harness.sample().cpu_pressure_stall_us);
 }
 
 test "Sampler.init when the meminfo file is missing" {
@@ -1275,6 +1303,7 @@ test "Sampler.sample" {
         .{ .path = free_hugepages_1gib_path, .contents = "4\n" },
         .{ .path = disk_stat_path, .contents = disk_stat_text },
         .{ .path = "/proc/net/dev", .contents = net_dev_text },
+        .{ .path = "/proc/pressure/cpu", .contents = cpu_pressure_text },
         .{ .path = "/proc/net/route", .contents = route_text },
         triedb_device_file,
         cpufreq_driver_file,
@@ -1295,6 +1324,7 @@ test "Sampler.sample" {
     try testing.expectEqual(proc_stat, first.proc_stat);
     try testing.expectEqual(453, first.thread_count);
     try testing.expectEqual(45125, first.cpu_temperature_millicelsius);
+    try testing.expectEqual(1000, first.cpu_pressure_stall_us);
     try testing.expectEqual(261896, first.meminfo.?.MemFree);
     try testing.expectEqual(1894, first.hugepage_count_free_2mib);
     try testing.expectEqual(4, first.hugepage_count_free_1gib);
@@ -1315,13 +1345,15 @@ test "Sampler.sample" {
     files[5].contents = "3\n";
     files[6].contents = disk_stat_text_later;
     files[7].contents = net_dev_text_later;
+    files[8].contents = cpu_pressure_text_later;
     // The sampler reads the minimums only at startup.
-    files[11].contents = "1500000\n";
-    files[13].contents = "4500000\n";
+    files[12].contents = "1500000\n";
+    files[14].contents = "4500000\n";
     const second = harness.sample();
     try testing.expectEqual(proc_stat_later, second.proc_stat);
     try testing.expectEqual(455, second.thread_count);
     try testing.expectEqual(46250, second.cpu_temperature_millicelsius);
+    try testing.expectEqual(1500, second.cpu_pressure_stall_us);
     try testing.expectEqual(259104, second.meminfo.?.MemFree);
     try testing.expectEqual(1893, second.hugepage_count_free_2mib);
     try testing.expectEqual(3, second.hugepage_count_free_1gib);

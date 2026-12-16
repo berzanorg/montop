@@ -1,4 +1,5 @@
-//! This makes `Cpu` from `/proc/stat`, `/proc/loadavg`, CPUID, and the k10temp and cpufreq files.
+//! This makes `Cpu` from `/proc/stat`, `/proc/loadavg`, `/proc/pressure/cpu`, CPUID,
+//! and the k10temp and cpufreq files.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -115,6 +116,15 @@ pub fn parseTemperature(text: []const u8) ?u32 {
     return std.math.cast(u32, temperature_millicelsius);
 }
 
+/// This returns the `some` line's total, the µs that some task waited for a CPU since boot.
+/// Linux writes it with `%llu` (`psi_show` in `kernel/sched/psi.c`).
+pub fn parsePressure(text: []const u8) ?u64 {
+    const line, _ = std.mem.cutScalar(u8, text, '\n') orelse return null;
+    const fields_text = std.mem.cutPrefix(u8, line, "some ") orelse return null;
+    _, const total_text = std.mem.cut(u8, fields_text, " total=") orelse return null;
+    return stdx.parseDecimal(total_text);
+}
+
 /// This returns a cpufreq frequency in kHz, like 2191312 in `2191312\n`.
 /// The kernel writes it with `%u` (`drivers/cpufreq/cpufreq.c`).
 pub fn parseFrequency(text: []const u8) ?u32 {
@@ -221,12 +231,17 @@ pub const CpuSample = struct {
     frequency_sums: FrequencySums,
 };
 
+/// This is one tick's stall time from `/proc/pressure/cpu`.
+pub const PressureSample = struct { time_ms: u64, stall_us: u64 };
+
 /// This holds what the CPU panel shows, with `null` for an unknown value.
 pub const Cpu = struct {
     model: ?[]const u8,
     count: ?u32,
     /// This is the number of busy CPUs, with `busy_count_scale` decimals.
     busy_count: ?u32,
+    /// This is the share of time a task waited for a CPU, with `constants.percent_scale` decimals.
+    pressure_percent: ?u32,
     /// This is the average frequency of the CPUs while busy, with `frequency_ghz_scale` decimals.
     frequency_ghz: ?u32,
     /// This is the Tctl temperature, with `temperature_celsius_scale` decimals.
@@ -234,7 +249,7 @@ pub const Cpu = struct {
     thread_count: ?u32,
 
     comptime {
-        assert(@sizeOf(Cpu) == 56);
+        assert(@sizeOf(Cpu) == 64);
     }
 
     pub fn fromSamples(samples: []const ?CpuSample, options: struct {
@@ -243,11 +258,13 @@ pub const Cpu = struct {
         thread_count: ?u32,
         /// This is Tctl, the k10temp temperature of AMD node 0, as the sampler reads it.
         temperature_millicelsius: ?u32,
+        pressure_samples: []const ?PressureSample,
     }) Cpu {
         return .{
             .model = options.model,
             .count = options.count,
             .busy_count = calculateBusyCount(samples, options.count),
+            .pressure_percent = calculatePressurePercent(options.pressure_samples),
             .frequency_ghz = calculateFrequencyGhz(samples),
             .temperature_celsius = calculateTemperatureCelsius(options.temperature_millicelsius),
             .thread_count = options.thread_count,
@@ -257,7 +274,7 @@ pub const Cpu = struct {
 
 /// This returns the oldest known sample and the newest, which the rates are measured between.
 /// It is `null` when the newest is unknown or no older sample is known.
-fn findWindow(samples: []const ?CpuSample) ?struct { oldest: CpuSample, newest: CpuSample } {
+fn findWindow(comptime T: type, samples: []const ?T) ?struct { oldest: T, newest: T } {
     assert(samples.len <= constants.sample_count_max);
     if (samples.len == 0) return null;
     const newest = samples[samples.len - 1] orelse return null;
@@ -271,7 +288,7 @@ fn findWindow(samples: []const ?CpuSample) ?struct { oldest: CpuSample, newest: 
 fn calculateBusyCount(samples: []const ?CpuSample, cpu_count: ?u32) ?u32 {
     const count = cpu_count orelse return null;
     assert(count <= cpu_count_max);
-    const window = findWindow(samples) orelse return null;
+    const window = findWindow(CpuSample, samples) orelse return null;
     if (window.newest.time_ticks_busy < window.oldest.time_ticks_busy) return null;
     if (window.newest.time_ticks_total <= window.oldest.time_ticks_total) return null;
     const busy: u128 = window.newest.time_ticks_busy - window.oldest.time_ticks_busy;
@@ -283,10 +300,29 @@ fn calculateBusyCount(samples: []const ?CpuSample, cpu_count: ?u32) ?u32 {
     return @intCast(busy_count);
 }
 
+/// This is the share of the window in which some task waited for a CPU.
+/// A stall time that went down is bad, so it gives `null`.
+fn calculatePressurePercent(samples: []const ?PressureSample) ?u32 {
+    const window = findWindow(PressureSample, samples) orelse return null;
+    assert(window.oldest.time_ms <= window.newest.time_ms);
+    const elapsed_ms = window.newest.time_ms - window.oldest.time_ms;
+    const stall_us_per_second = stdx.calculatePerSecond(.{
+        .earlier = window.oldest.stall_us,
+        .later = window.newest.stall_us,
+        .elapsed_us = std.math.mul(u64, elapsed_ms, std.time.us_per_ms) catch return null,
+        .scale = constants.percent_scale,
+    }) orelse return null;
+    // A stall in all of each second is 100 %, so 1 % is 10,000 µs per second.
+    const pressure_percent = stall_us_per_second / (std.time.us_per_s / 100);
+    const hundred_percent = 100 * comptime std.math.pow(u64, 10, constants.percent_scale);
+    // A slow read can inflate the stall time, so the percent is capped.
+    return @min(pressure_percent, hundred_percent);
+}
+
 /// This is the average reading in the window, each weighted by its CPU's busy time, rounded.
 /// It is turbostat's `Bzy_MHz`, estimated without root.
 fn calculateFrequencyGhz(samples: []const ?CpuSample) ?u32 {
-    const window = findWindow(samples) orelse return null;
+    const window = findWindow(CpuSample, samples) orelse return null;
     const sums_oldest = window.oldest.frequency_sums;
     const sums_newest = window.newest.frequency_sums;
     const time_ticks: u128 = sums_newest.time_ticks -% sums_oldest.time_ticks;
@@ -523,6 +559,72 @@ test "parseTemperature" {
     }
 }
 
+/// These are a node's `/proc/pressure/cpu` lines, written by Linux 6.12.
+const pressure_text =
+    \\some avg10=0.00 avg60=0.00 avg300=0.00 total=4738535881
+    \\full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+    \\
+;
+
+test "parsePressure" {
+    const line_start = "some avg10=0.00 avg60=0.00 avg300=0.00 total=";
+    const cases = [_]struct { text: []const u8, stall_us: u64 }{
+        .{ .text = pressure_text, .stall_us = 4738535881 },
+        .{ .text = line_start ++ "0\n", .stall_us = 0 },
+        .{ .text = line_start ++ "18446744073709551615\n", .stall_us = std.math.maxInt(u64) },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.stall_us, parsePressure(case.text));
+    }
+
+    try std.testing.expectEqual(null, parsePressure(line_start ++ "18446744073709551616\n"));
+}
+
+test "parsePressure when a line is bad" {
+    const averages = "avg10=0.00 avg60=0.00 avg300=0.00";
+    for ([_][]const u8{
+        "",
+        averages ++ " total=5\n",
+        "full " ++ averages ++ " total=0\nsome " ++ averages ++ " total=5\n",
+        "some " ++ averages ++ "\n",
+        "some " ++ averages ++ " total=+5\n",
+        "some " ++ averages ++ " total= 5\n",
+        "some " ++ averages ++ " total=5 total=6\n",
+    }) |text| try std.testing.expectEqual(null, parsePressure(text));
+}
+
+test "parsePressure when the text is cut" {
+    const some_line_size = comptime std.mem.findScalar(u8, pressure_text, '\n').? + 1;
+    for (0..pressure_text.len) |size| {
+        const expected: ?u64 = if (size < some_line_size) null else 4738535881;
+        try std.testing.expectEqual(expected, parsePressure(pressure_text[0..size]));
+    }
+}
+
+test "parsePressure when the text is damaged" {
+    var generator = std.Random.DefaultPrng.init(42);
+    const random = generator.random();
+    var text_buffer: [pressure_text.len]u8 = undefined;
+    for (0..10_000) |_| {
+        @memcpy(&text_buffer, pressure_text);
+        for (0..random.intRangeAtMost(u32, 1, 8)) |_| {
+            text_buffer[random.uintLessThan(usize, text_buffer.len)] = random.int(u8);
+        }
+        const stall_us = parsePressure(&text_buffer) orelse continue;
+        const cpu = Cpu.fromSamples(&.{}, .{
+            .model = null,
+            .count = null,
+            .thread_count = null,
+            .temperature_millicelsius = null,
+            .pressure_samples = &.{
+                .{ .time_ms = 0, .stall_us = 0 },
+                .{ .time_ms = 100, .stall_us = stall_us },
+            },
+        });
+        try std.testing.expect((cpu.pressure_percent orelse 0) <= 10_000);
+    }
+}
+
 test "parseFrequency" {
     const cases = [_]struct { text: []const u8, frequency_khz: u32 }{
         .{ .text = "2191312\n", .frequency_khz = 2191312 },
@@ -741,16 +843,26 @@ test "Cpu.fromSamples" {
             .frequency_sums = .{ .time_ticks = 300, .khz_time_ticks = 1_300_000_000 },
         },
     };
+    // The window starts at the oldest known sample, so the middle one changes nothing.
+    const pressure_samples = [_]?PressureSample{
+        null,
+        .{ .time_ms = 100, .stall_us = 5_000_000 },
+        .{ .time_ms = 600, .stall_us = 5_012_300 },
+        .{ .time_ms = 1100, .stall_us = 5_012_300 },
+    };
     const cpu = Cpu.fromSamples(&samples, .{
         .model = "Ryzen 9 9955HX",
         .count = 16,
         .thread_count = 453,
         .temperature_millicelsius = 51000,
+        .pressure_samples = &pressure_samples,
     });
     const model = cpu.model orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("Ryzen 9 9955HX", model);
     try std.testing.expectEqual(16, cpu.count);
     try std.testing.expectEqual(8400, cpu.busy_count);
+    // This is 12,300 µs of stall in 1,000 ms.
+    try std.testing.expectEqual(123, cpu.pressure_percent);
     try std.testing.expectEqual(450, cpu.frequency_ghz);
     try std.testing.expectEqual(5100, cpu.temperature_celsius);
     try std.testing.expectEqual(453, cpu.thread_count);
@@ -776,6 +888,7 @@ test "Cpu.fromSamples when a value is unknown" {
             .count = 2,
             .thread_count = null,
             .temperature_millicelsius = null,
+            .pressure_samples = &.{},
         });
         try std.testing.expectEqual(null, cpu.busy_count);
         try std.testing.expectEqual(null, cpu.frequency_ghz);
@@ -790,6 +903,7 @@ test "Cpu.fromSamples when a value is unknown" {
         .count = null,
         .thread_count = null,
         .temperature_millicelsius = null,
+        .pressure_samples = &.{},
     });
     try std.testing.expectEqual(null, cpu.busy_count);
 }
@@ -816,8 +930,82 @@ test "Cpu.fromSamples when the busy share is at a limit" {
             .count = 2,
             .thread_count = null,
             .temperature_millicelsius = null,
+            .pressure_samples = &.{},
         });
         try std.testing.expectEqual(case.busy_count, cpu.busy_count);
+    }
+}
+
+/// This returns the pressure of two samples 1 s apart.
+fn calculatePressurePercentOverSecond(options: struct {
+    stall_us_oldest: u64,
+    stall_us: u64,
+}) ?u32 {
+    const cpu = Cpu.fromSamples(&.{}, .{
+        .model = null,
+        .count = null,
+        .thread_count = null,
+        .temperature_millicelsius = null,
+        .pressure_samples = &.{
+            .{ .time_ms = 0, .stall_us = options.stall_us_oldest },
+            .{ .time_ms = 1000, .stall_us = options.stall_us },
+        },
+    });
+    return cpu.pressure_percent;
+}
+
+test "Cpu.fromSamples when the pressure is at a limit" {
+    // One step of 0.01 % is 100 µs of stall in 1 s.
+    // A part of a step is dropped.
+    const cases = [_]struct { stall_us: u64, pressure_percent: u32 }{
+        .{ .stall_us = 0, .pressure_percent = 0 },
+        .{ .stall_us = 1, .pressure_percent = 0 },
+        .{ .stall_us = 99, .pressure_percent = 0 },
+        .{ .stall_us = 100, .pressure_percent = 1 },
+        .{ .stall_us = 500_000, .pressure_percent = 5000 },
+        .{ .stall_us = 999_999, .pressure_percent = 9999 },
+        .{ .stall_us = 1_000_000, .pressure_percent = 10_000 },
+        .{ .stall_us = 1_000_100, .pressure_percent = 10_000 },
+    };
+    for (cases) |case| {
+        const pressure_percent = calculatePressurePercentOverSecond(.{
+            .stall_us_oldest = 0,
+            .stall_us = case.stall_us,
+        });
+        try std.testing.expectEqual(case.pressure_percent, pressure_percent);
+    }
+}
+
+test "Cpu.fromSamples when the pressure is unknown" {
+    const known: PressureSample = .{ .time_ms = 0, .stall_us = 0 };
+    for ([_][]const ?PressureSample{
+        &.{},
+        &.{known},
+        &.{ known, null },
+        &.{ null, .{ .time_ms = 100, .stall_us = 0 } },
+    }) |pressure_samples| {
+        const cpu = Cpu.fromSamples(&.{}, .{
+            .model = null,
+            .count = null,
+            .thread_count = null,
+            .temperature_millicelsius = null,
+            .pressure_samples = pressure_samples,
+        });
+        try std.testing.expectEqual(null, cpu.pressure_percent);
+    }
+}
+
+test "Cpu.fromSamples when the stall time goes down" {
+    const cases = [_]struct { stall_us: u64, pressure_percent: ?u32 }{
+        .{ .stall_us = 1_000_000, .pressure_percent = 0 },
+        .{ .stall_us = 999_999, .pressure_percent = null },
+    };
+    for (cases) |case| {
+        const pressure_percent = calculatePressurePercentOverSecond(.{
+            .stall_us_oldest = 1_000_000,
+            .stall_us = case.stall_us,
+        });
+        try std.testing.expectEqual(case.pressure_percent, pressure_percent);
     }
 }
 
@@ -862,6 +1050,7 @@ test "Cpu.fromSamples when the frequency is at a limit" {
             .count = null,
             .thread_count = null,
             .temperature_millicelsius = null,
+            .pressure_samples = &.{},
         });
         try std.testing.expectEqual(case.frequency_ghz, cpu.frequency_ghz);
     }
@@ -879,6 +1068,7 @@ test "Cpu.fromSamples when the temperature is at a limit" {
             .count = null,
             .thread_count = null,
             .temperature_millicelsius = case.temperature_millicelsius,
+            .pressure_samples = &.{},
         });
         try std.testing.expectEqual(case.temperature_celsius, cpu.temperature_celsius);
     }
@@ -906,6 +1096,7 @@ test "Cpu.fromSamples when the window is full" {
         .count = cpu_count_max,
         .thread_count = null,
         .temperature_millicelsius = null,
+        .pressure_samples = &.{},
     });
     try std.testing.expectEqual(64_000, cpu.busy_count);
     try std.testing.expectEqual(420, cpu.frequency_ghz);

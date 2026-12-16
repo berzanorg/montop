@@ -20,7 +20,7 @@ const Triedb = @import("triedb.zig").Triedb;
 const Unit = service.Unit;
 
 /// This is the longest line in bytes, which the test "write when every value is longest" checks.
-pub const json_size_max = 5216;
+pub const json_size_max = 5247;
 
 /// This writes the report into `json_buffer` as one line, ending in a newline.
 /// An unknown value is written as `null`, not left out.
@@ -68,6 +68,7 @@ fn writeObject(writer: *std.Io.Writer, object: anytype) std.Io.Writer.Error!void
     const scales = comptime switch (Object) {
         Cpu => .{
             .busy_count = cpu.busy_count_scale,
+            .pressure_percent = constants.percent_scale,
             .frequency_ghz = cpu.frequency_ghz_scale,
             .temperature_celsius = cpu.temperature_celsius_scale,
         },
@@ -216,6 +217,7 @@ const report_example: Report = .{
         .model = "Ryzen 9 9955HX",
         .count = 32,
         .busy_count = 5240,
+        .pressure_percent = 123,
         .frequency_ghz = 450,
         .temperature_celsius = 4512,
         .thread_count = 1503,
@@ -297,9 +299,9 @@ const report_example: Report = .{
 const line_example =
     \\{"montop_version":"0.1.2",
 ++
-    \\"cpu":{"model":"Ryzen 9 9955HX","count":32,"busy_count":5.240,"frequency_ghz":4.50,
+    \\"cpu":{"model":"Ryzen 9 9955HX","count":32,"busy_count":5.240,"pressure_percent":1.23,
 ++
-    \\"temperature_celsius":45.12,"thread_count":1503},
+    \\"frequency_ghz":4.50,"temperature_celsius":45.12,"thread_count":1503},
 ++
     \\"memory":{"size_total":66571993088,"size_used":22011707392,"size_cache":12348030976,
 ++
@@ -389,9 +391,9 @@ test "write when nothing is known" {
     const line_expected =
         \\{"montop_version":"0.0.0",
     ++
-        \\"cpu":{"model":null,"count":null,"busy_count":null,"frequency_ghz":null,
+        \\"cpu":{"model":null,"count":null,"busy_count":null,"pressure_percent":null,
     ++
-        \\"temperature_celsius":null,"thread_count":null},
+        \\"frequency_ghz":null,"temperature_celsius":null,"thread_count":null},
     ++
         \\"memory":null,
     ++

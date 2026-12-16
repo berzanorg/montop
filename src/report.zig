@@ -42,7 +42,7 @@ pub const Report = struct {
     node: ?Node,
 
     comptime {
-        assert(@sizeOf(Report) == 1712);
+        assert(@sizeOf(Report) == 1720);
     }
 
     pub fn fromHistory(history: *const History) Report {
@@ -57,6 +57,7 @@ pub const Report = struct {
                 .count = if (sample.proc_stat) |*proc_stat| proc_stat.cpu_count else null,
                 .thread_count = sample.thread_count,
                 .temperature_millicelsius = sample.cpu_temperature_millicelsius,
+                .pressure_samples = history.cpuPressureSamples(),
             }),
             .memory = if (sample.meminfo) |*meminfo| .fromMeminfo(meminfo, .{
                 .hugepage_count_free_2mib = sample.hugepage_count_free_2mib,
@@ -150,6 +151,7 @@ fn buildSampleKnown(tick: u64) Sample {
     sample.thread_count = 500;
     sample.cpu_frequencies_khz[0] = 4_000_000;
     sample.cpu_temperature_millicelsius = 45_000;
+    sample.cpu_pressure_stall_us = 50_000 * tick;
     sample.meminfo = .{
         .MemTotal = 20_000,
         .MemFree = 100,
@@ -226,6 +228,8 @@ test "Report.fromHistory" {
         .model = "Ryzen 9 9955HX",
         .count = 2,
         .busy_count = 1600,
+        // This is 500,000 µs of stall in the window of 2,500 ms.
+        .pressure_percent = 2000,
         .frequency_ghz = 400,
         .temperature_celsius = 4500,
         .thread_count = 500,
@@ -303,6 +307,7 @@ test "Report.fromHistory when nothing is known" {
         .model = null,
         .count = null,
         .busy_count = null,
+        .pressure_percent = null,
         .frequency_ghz = null,
         .temperature_celsius = null,
         .thread_count = null,
