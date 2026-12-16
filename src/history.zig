@@ -21,6 +21,7 @@ pub const UnitReading = struct {
     usage_usec: ?u64,
     memory_stat: ?service.MemoryStat,
     thread_count: ?u32,
+    pin_count: ?u32,
 };
 
 /// This is everything the Sampler read in one tick, with `null` for an unknown value.
@@ -44,11 +45,11 @@ pub const Sample = struct {
     link_stats: ?network.LinkStats,
     udp_in_error_count: ?u64,
     disk_stat: ?triedb.DiskStat,
-    /// This is `null` for a unit with a closed file, as when it is not running.
+    /// This is `null` for a unit with a closed required file, as when it is not running.
     services: std.enums.EnumArray(Unit, ?UnitReading),
 
     comptime {
-        assert(@sizeOf(Sample) == 4640);
+        assert(@sizeOf(Sample) == 4752);
     }
 };
 
@@ -94,7 +95,7 @@ pub const History = struct {
     vote_count_missed_increase: ?u64,
 
     comptime {
-        assert(@sizeOf(History) == 14448);
+        assert(@sizeOf(History) == 14560);
     }
 
     pub const empty: History = .{
@@ -484,6 +485,7 @@ test "History.push" {
         .usage_usec = 7000,
         .memory_stat = null,
         .thread_count = 29,
+        .pin_count = null,
     });
     const response_first = metrics.buildResponse(&.{
         .{ .metric = .monad_total_uptime_us, .value = 10_000_000 },

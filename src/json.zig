@@ -20,7 +20,7 @@ const Triedb = @import("triedb.zig").Triedb;
 const Unit = service.Unit;
 
 /// This is the longest line in bytes, which the test "write when every value is longest" checks.
-pub const json_size_max = 5429;
+pub const json_size_max = 5751;
 
 /// This writes the report into `json_buffer` as one line, ending in a newline.
 /// An unknown value is written as `null`, not left out.
@@ -197,6 +197,7 @@ const services_example: [service.service_count]Service = services: {
     services[0] = .{
         .unit = .monad_execution,
         .cpu_busy_count = 4120,
+        .pin_count = 7,
         .memory_size_used = 17_179_869_184,
         .memory_size_cache = 268_435_456,
         .thread_count = 40,
@@ -204,6 +205,7 @@ const services_example: [service.service_count]Service = services: {
     services[1] = .{
         .unit = .monad_bft,
         .cpu_busy_count = 1050,
+        .pin_count = null,
         .memory_size_used = 2_147_483_648,
         .memory_size_cache = 1_048_576,
         .thread_count = 29,
@@ -327,13 +329,13 @@ const line_example =
 ++
     \\"write_bytes_per_second":52428800,"write_latency_us":23},
 ++
-    \\"services":[{"unit":"monad-execution","cpu_busy_count":4.120,
+    \\"services":[{"unit":"monad-execution","cpu_busy_count":4.120,"pin_count":7,
 ++
     \\"memory_size_used":17179869184,"memory_size_cache":268435456,"thread_count":40},
 ++
-    \\{"unit":"monad-bft","cpu_busy_count":1.050,"memory_size_used":2147483648,
+    \\{"unit":"monad-bft","cpu_busy_count":1.050,"pin_count":null,
 ++
-    \\"memory_size_cache":1048576,"thread_count":29}],
+    \\"memory_size_used":2147483648,"memory_size_cache":1048576,"thread_count":29}],
 ++
     \\"others":{"cpu_busy_count":0.070,"memory_size_used":2684354560,"thread_count":1434},
 ++

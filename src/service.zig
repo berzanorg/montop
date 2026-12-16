@@ -100,6 +100,25 @@ pub fn parsePidsCurrent(text: []const u8) ?u32 {
     return std.math.cast(u32, stdx.parseDecimalLine(text) orelse return null);
 }
 
+/// Linux writes the ranges in order (`cpuset_common_seq_show` in `kernel/cgroup/cpuset.c`).
+pub fn parseCpusetCpus(text: []const u8) ?u32 {
+    const list = std.mem.cutSuffix(u8, text, "\n") orelse return null;
+    var count: u64 = 0;
+    var cpu_next: u64 = 0;
+    var ranges = std.mem.splitScalar(u8, list, ',');
+    while (ranges.next()) |range| {
+        const first_text, const last_text =
+            std.mem.cutScalar(u8, range, '-') orelse .{ range, range };
+        const first = stdx.parseDecimal(first_text) orelse return null;
+        const last = stdx.parseDecimal(last_text) orelse return null;
+        if (first < cpu_next or last < first or last >= cpu.cpu_count_max) return null;
+        count += last - first + 1;
+        cpu_next = last + 1;
+    }
+    assert(count <= cpu.cpu_count_max);
+    return @intCast(count);
+}
+
 pub const ServiceSample = struct { time_ms: u64, usage_usec: ?u64 };
 
 /// This holds one row of the services panel, with `null` for an unknown value.
@@ -107,17 +126,20 @@ pub const Service = struct {
     unit: Unit,
     /// This is the number of busy CPUs, with `cpu.busy_count_scale` decimals.
     cpu_busy_count: ?u32,
+    /// This counts the CPUs requested in the unit's own `cpuset.cpus`.
+    pin_count: ?u32,
     memory_size_used: ?u64,
     memory_size_cache: ?u64,
     thread_count: ?u32,
 
     comptime {
-        assert(@sizeOf(Service) == 56);
+        assert(@sizeOf(Service) == 64);
     }
 
     /// This returns `null` when the unit has no tasks.
     /// An unknown `thread_count` keeps the row, because its files are open.
     pub fn fromSamples(unit: Unit, samples: []const ServiceSample, options: struct {
+        pin_count: ?u32,
         memory_stat: ?MemoryStat,
         thread_count: ?u32,
     }) ?Service {
@@ -125,6 +147,7 @@ pub const Service = struct {
         return .{
             .unit = unit,
             .cpu_busy_count = calculateCpuBusyCount(samples),
+            .pin_count = options.pin_count,
             .memory_size_used = calculateMemorySizeUsed(options.memory_stat),
             .memory_size_cache = calculateMemorySizeCache(options.memory_stat),
             .thread_count = options.thread_count,
@@ -489,6 +512,7 @@ test "parseMemoryStat when the text is damaged" {
         }
         const memory_stat = parseMemoryStat(&text_buffer) orelse continue;
         _ = Service.fromSamples(.monad_bft, &.{}, .{
+            .pin_count = null,
             .memory_stat = memory_stat,
             .thread_count = 1,
         });
@@ -510,6 +534,69 @@ test "parsePidsCurrent" {
     }
 }
 
+test "parseCpusetCpus" {
+    const cases = [_]struct { text: []const u8, pin_count: u32 }{
+        .{ .text = "15\n", .pin_count = 1 },
+        .{ .text = "127\n", .pin_count = 1 },
+        .{ .text = "8-11\n", .pin_count = 4 },
+        .{ .text = "0-127\n", .pin_count = 128 },
+        .{ .text = "1-3,8-11\n", .pin_count = 7 },
+        .{ .text = "1-3,4\n", .pin_count = 4 },
+    };
+
+    for (cases) |case| {
+        try std.testing.expectEqual(case.pin_count, parseCpusetCpus(case.text));
+    }
+}
+
+test "parseCpusetCpus when the list is empty" {
+    for ([_][]const u8{ "\n", "" }) |text| {
+        try std.testing.expectEqual(null, parseCpusetCpus(text));
+    }
+}
+
+test "parseCpusetCpus when the list is bad" {
+    for ([_][]const u8{
+        "3-1\n",
+        "1,,2\n",
+        ",1\n",
+        "1,\n",
+        "1-\n",
+        "-3\n",
+        "1-2-3\n",
+        "01\n",
+        "1 \n",
+        "1-3,3\n",
+        "8,1-3\n",
+        "128\n",
+        "0-128\n",
+        "1-3\n\n",
+    }) |text| try std.testing.expectEqual(null, parseCpusetCpus(text));
+}
+
+test "parseCpusetCpus when the text is cut" {
+    const text = "1-3,8-11\n";
+
+    for (0..text.len) |size| {
+        try std.testing.expectEqual(null, parseCpusetCpus(text[0..size]));
+    }
+}
+
+test "parseCpusetCpus when the text is damaged" {
+    const text = "1-3,8-11,64-127\n";
+    var generator = std.Random.DefaultPrng.init(42);
+    const random = generator.random();
+    var text_buffer: [text.len]u8 = undefined;
+
+    for (0..10_000) |_| {
+        @memcpy(&text_buffer, text);
+        for (0..random.intRangeAtMost(u32, 1, 8)) |_| {
+            text_buffer[random.uintLessThan(usize, text_buffer.len)] = random.int(u8);
+        }
+        _ = parseCpusetCpus(&text_buffer);
+    }
+}
+
 test "Service.fromSamples" {
     const samples = [_]ServiceSample{
         .{ .time_ms = 0, .usage_usec = null },
@@ -518,12 +605,14 @@ test "Service.fromSamples" {
         .{ .time_ms = 2250, .usage_usec = 76_005_000_000 },
     };
     const service = Service.fromSamples(.monad_bft, &samples, .{
+        .pin_count = 4,
         .memory_stat = memory_stat_node,
         .thread_count = 29,
     });
     try std.testing.expectEqual(Service{
         .unit = .monad_bft,
         .cpu_busy_count = 2500,
+        .pin_count = 4,
         .memory_size_used = 339920280,
         .memory_size_cache = 1293957736,
         .thread_count = 29,
@@ -539,6 +628,7 @@ test "Service.fromSamples when the window is full" {
         sample.* = .{ .time_ms = index * 100, .usage_usec = usage_usec };
     }
     const service = Service.fromSamples(.monad_bft, &samples, .{
+        .pin_count = null,
         .memory_stat = null,
         .thread_count = 1,
     }) orelse return error.TestUnexpectedResult;
@@ -547,6 +637,7 @@ test "Service.fromSamples when the window is full" {
 
 test "Service.fromSamples when the unit is not running" {
     try std.testing.expectEqual(null, Service.fromSamples(.monad_bft, &.{}, .{
+        .pin_count = null,
         .memory_stat = memory_stat_node,
         .thread_count = 0,
     }));
@@ -554,12 +645,14 @@ test "Service.fromSamples when the unit is not running" {
 
 test "Service.fromSamples when a value is unknown" {
     const service = Service.fromSamples(.monad_rpc, &.{}, .{
+        .pin_count = null,
         .memory_stat = null,
         .thread_count = null,
     });
     try std.testing.expectEqual(Service{
         .unit = .monad_rpc,
         .cpu_busy_count = null,
+        .pin_count = null,
         .memory_size_used = null,
         .memory_size_cache = null,
         .thread_count = null,
@@ -588,6 +681,7 @@ test "Service.fromSamples when the CPU time is unknown" {
         },
     }) |samples| {
         const service = Service.fromSamples(.monad_bft, samples, .{
+            .pin_count = null,
             .memory_stat = null,
             .thread_count = 1,
         }) orelse return error.TestUnexpectedResult;
@@ -617,6 +711,7 @@ test "Service.fromSamples when the CPU time goes down" {
             sample.* = .{ .time_ms = index * 250, .usage_usec = usage_usec };
         }
         const service = Service.fromSamples(.monad_bft, samples, .{
+            .pin_count = null,
             .memory_stat = null,
             .thread_count = 1,
         }) orelse return error.TestUnexpectedResult;
@@ -630,6 +725,7 @@ test "Service.fromSamples when the busy count has a third decimal" {
         .{ .time_ms = 1000, .usage_usec = 85_000 },
     };
     const service = Service.fromSamples(.monad_bft, &samples, .{
+        .pin_count = null,
         .memory_stat = null,
         .thread_count = 1,
     }) orelse return error.TestUnexpectedResult;
@@ -652,6 +748,7 @@ test "Service.fromSamples when the busy count is at a limit" {
             .{ .time_ms = 1000, .usage_usec = case.usage_usec },
         };
         const service = Service.fromSamples(.monad_bft, &samples, .{
+            .pin_count = null,
             .memory_stat = null,
             .thread_count = 1,
         }) orelse return error.TestUnexpectedResult;
@@ -673,6 +770,7 @@ test "Service.fromSamples when the memory parts disagree" {
     };
     for (cases) |case| {
         const service = Service.fromSamples(.monad_bft, &.{}, .{
+            .pin_count = null,
             .memory_stat = .{
                 .anon = 1,
                 .file = 10,
@@ -725,6 +823,7 @@ test "Service.fromSamples when the memory size is too big" {
     };
     for (cases) |case| {
         const service = Service.fromSamples(.monad_bft, &.{}, .{
+            .pin_count = null,
             .memory_stat = .{
                 .anon = case.anon,
                 .file = case.file,
@@ -744,6 +843,7 @@ fn buildServiceRow(options: struct { unit: Unit, cpu_busy_count: ?u32 }) Service
     return .{
         .unit = options.unit,
         .cpu_busy_count = options.cpu_busy_count,
+        .pin_count = null,
         .memory_size_used = 1000,
         .memory_size_cache = 0,
         .thread_count = 10,

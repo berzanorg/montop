@@ -16,6 +16,7 @@ const metrics = @import("metrics.zig");
 const network = @import("network.zig");
 const service = @import("service.zig");
 const stdx = @import("stdx.zig");
+const cgroup_cpuset_cpus_size_max = @import("sampler.zig").cgroup_cpuset_cpus_size_max;
 const cgroup_open_try_count_max = @import("sampler.zig").cgroup_open_try_count_max;
 const cgroup_system_slice_path = @import("sampler.zig").cgroup_system_slice_path;
 const proc_stat_line_size_max = @import("sampler.zig").proc_stat_line_size_max;
@@ -47,6 +48,7 @@ const unit_stop_chance: Chance = .{ .numerator = 1, .denominator = 32 };
 const unit_restart_chance: Chance = .{ .numerator = 1, .denominator = 64 };
 const unit_burst_chance: Chance = .{ .numerator = 1, .denominator = 64 };
 const unit_missing_file_chance: Chance = .{ .numerator = 1, .denominator = 8 };
+const unit_cpuset_missing_chance: Chance = .{ .numerator = 1, .denominator = 4 };
 const foreign_start_chance: Chance = .{ .numerator = 1, .denominator = 16 };
 const server_change_chance: Chance = .{ .numerator = 1, .denominator = 16 };
 
@@ -100,7 +102,7 @@ fn calculateRowFirstForUnit(unit: Unit) usize {
     return unit_row_first + @as(usize, @backingInt(unit)) * unit_row_count;
 }
 
-const unit_text_size_max = 256;
+const unit_text_size_max = cgroup_cpuset_cpus_size_max;
 
 const route_text = network.buildRouteText(&.{
     "enp4s0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0",
@@ -146,8 +148,6 @@ const servers = [_]FakeServer{
 };
 
 comptime {
-    // The longest text is `memory.stat`.
-    // Each line has a key, a space, up to 20 digits and a newline.
     var size: usize = 0;
     for (std.meta.fieldNames(service.MemoryStat)) |key| {
         size += key.len + " ".len + 20 + "\n".len;
@@ -157,7 +157,7 @@ comptime {
     assert(std.mem.eql(
         CgroupFileKind,
         std.enums.values(CgroupFileKind),
-        &.{ .cpu_stat, .memory_stat, .pids_current },
+        &.{ .cpu_stat, .memory_stat, .pids_current, .cpuset_cpus },
     ));
 }
 
@@ -165,6 +165,8 @@ const FakeUnit = struct {
     usage_usec: u64,
     memory_stat: service.MemoryStat,
     thread_count: u32,
+    /// A missing file has a `null` mask and an empty list has a zero mask.
+    cpu_mask: ?u128,
     /// This is 0 when no file is missing.
     missing_tick_count_remaining: u32,
     /// This is `null` when the sampler may never open the unit.
@@ -190,6 +192,7 @@ pub const Coverage = struct {
     proc_stat_back_count: u64 = 0,
     /// This counts the unit readings with CPU time.
     unit_value_count: u64 = 0,
+    unit_pin_value_count: u64 = 0,
     /// This counts the readings that must exist, as the unit has no free deadlines left.
     unit_liveness_check_count: u64 = 0,
     unit_start_count: u64 = 0,
@@ -197,6 +200,8 @@ pub const Coverage = struct {
     unit_restart_count: u64 = 0,
     unit_missing_file_start_count: u64 = 0,
     unit_missing_file_appear_count: u64 = 0,
+    unit_unpinned_start_count: u64 = 0,
+    unit_cpuset_missing_start_count: u64 = 0,
     foreign_start_count: u64 = 0,
     inotify_closed_tick_count: u64 = 0,
     deadline_missed_count: u64 = 0,
@@ -417,6 +422,7 @@ pub const Simulator = struct {
                     try std.testing.expectEqual(null, unit_reading.usage_usec);
                     try std.testing.expectEqual(null, unit_reading.memory_stat);
                     try std.testing.expectEqual(null, unit_reading.thread_count);
+                    try std.testing.expectEqual(null, unit_reading.pin_count);
                 }
                 continue;
             }
@@ -437,7 +443,36 @@ pub const Simulator = struct {
                 try std.testing.expectEqual(expected, @field(unit_reading, field));
             }
             if (unit_reading.usage_usec != null) simulator.coverage.unit_value_count += 1;
+            const cpuset_index = @backingInt(CgroupFileKind.cpuset_cpus);
+            const cpuset_slot = slot_first + cpuset_index;
+            const is_cpuset_current =
+                !slots_pending_before[cpuset_slot] and !slots_pending[cpuset_slot];
+            const cpuset_row = calculateRowFirstForUnit(unit) + 1 + cpuset_index;
+            const is_cpuset_open = simulator.isRowOpen(cpuset_row);
+            if (unit_reading.usage_usec != null and fake_unit.cpu_mask != null) {
+                try std.testing.expect(is_cpuset_open);
+            }
+            const cpu_mask = fake_unit.cpu_mask orelse 0;
+            const pin_count: ?u32 = if (is_cpuset_current and is_cpuset_open and cpu_mask != 0)
+                @popCount(cpu_mask)
+            else
+                null;
+            try std.testing.expectEqual(pin_count, unit_reading.pin_count);
+            if (pin_count != null) simulator.coverage.unit_pin_value_count += 1;
         }
+    }
+
+    fn isRowOpen(simulator: *const Simulator, row: usize) bool {
+        const file = simulator.files[row];
+        for (simulator.harness.monitor.io.open_files) |open_file_or_null| {
+            const open_file = open_file_or_null orelse continue;
+            if (open_file != .file) continue;
+            // A descriptor from an earlier start refers to the old file.
+            if (open_file.file.row == row and open_file.file.replace_count == file.replace_count) {
+                return true;
+            }
+        }
+        return false;
     }
 
     fn isUnitReadPending(simulator: *const Simulator, unit: Unit) bool {
@@ -502,6 +537,15 @@ pub const Simulator = struct {
         inline for (comptime std.meta.fieldNames(service.MemoryStat)) |key| {
             @field(fake_unit.memory_stat, key) = random.uintLessThan(u64, 1 << 40);
         }
+        if (draw(random, unit_cpuset_missing_chance)) {
+            fake_unit.cpu_mask = null;
+            simulator.coverage.unit_cpuset_missing_start_count += 1;
+        } else if (random.boolean()) {
+            fake_unit.cpu_mask = 0;
+            simulator.coverage.unit_unpinned_start_count += 1;
+        } else {
+            fake_unit.cpu_mask = random.intRangeAtMost(u128, 1, std.math.maxInt(u128));
+        }
         const rows = simulator.files[calculateRowFirstForUnit(unit)..][0..unit_row_count];
         for (rows) |*row| {
             row.contents = "";
@@ -509,7 +553,7 @@ pub const Simulator = struct {
         }
         simulator.writeUnit(unit);
         if (!draw(random, unit_missing_file_chance)) return;
-        rows[1 + random.uintLessThan(usize, CgroupFileKind.count)].contents = null;
+        rows[1 + random.uintLessThan(usize, CgroupFileKind.required_count)].contents = null;
         const missing_tick_count = random.intRangeAtMost(u32, 1, missing_tick_count_max);
         fake_unit.missing_tick_count_remaining = missing_tick_count;
         // A watched start gets its tries at the deadlines after the event.
@@ -546,10 +590,14 @@ pub const Simulator = struct {
             "{d}\n",
             .{fake_unit.thread_count},
         ) catch unreachable;
-        const texts = [_][]const u8{ cpu_stat, writer.buffered(), pids_current };
+        const cpuset_cpus = if (fake_unit.cpu_mask) |mask|
+            writeCpuList(&buffers[3], mask)
+        else
+            null;
+        const texts = [_]?[]const u8{ cpu_stat, writer.buffered(), pids_current, cpuset_cpus };
         for (files, texts) |*file, text| {
             if (file.contents == null) {
-                if (fake_unit.missing_tick_count_remaining > 0) continue;
+                if (text == null or fake_unit.missing_tick_count_remaining > 0) continue;
                 file.replace_count += 1;
                 simulator.coverage.unit_missing_file_appear_count += 1;
             }
@@ -637,6 +685,27 @@ fn writeProcStatLines(
         try writer.writeAll("\n");
     }
     try writer.writeAll(intr_line);
+}
+
+/// This writes the CPUs of a mask as `%*pbl` does, like `0-2,5\n` (`lib/vsprintf.c`).
+fn writeCpuList(buffer: *[unit_text_size_max]u8, cpu_mask: u128) []const u8 {
+    var writer: std.Io.Writer = .fixed(buffer);
+    var mask_rest = cpu_mask;
+    var cpu_first: u32 = 0;
+    // The buffer holds the longest list, as the check of `cgroup_cpuset_cpus_size_max` shows.
+    while (mask_rest != 0) {
+        const gap = @ctz(mask_rest);
+        mask_rest = std.math.shr(u128, mask_rest, gap);
+        cpu_first += gap;
+        const width = @ctz(~mask_rest);
+        mask_rest = std.math.shr(u128, mask_rest, width);
+        if (writer.buffered().len > 0) writer.writeAll(",") catch unreachable;
+        writer.print("{d}", .{cpu_first}) catch unreachable;
+        if (width > 1) writer.print("-{d}", .{cpu_first + width - 1}) catch unreachable;
+        cpu_first += width;
+    }
+    writer.writeAll("\n") catch unreachable;
+    return writer.buffered();
 }
 
 fn draw(random: std.Random, chance: Chance) bool {

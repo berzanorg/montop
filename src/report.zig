@@ -42,7 +42,7 @@ pub const Report = struct {
     node: ?Node,
 
     comptime {
-        assert(@sizeOf(Report) == 1784);
+        assert(@sizeOf(Report) == 1896);
     }
 
     pub fn fromHistory(history: *const History) Report {
@@ -112,6 +112,7 @@ pub const Report = struct {
         for (std.enums.values(Unit), sample.services.values) |unit, unit_reading| {
             const reading = unit_reading orelse continue;
             const row = Service.fromSamples(unit, history.serviceSamples(unit), .{
+                .pin_count = reading.pin_count,
                 .memory_stat = reading.memory_stat,
                 .thread_count = reading.thread_count,
             }) orelse continue;
@@ -128,7 +129,12 @@ const placeholders_one = placeholders: {
     break :placeholders placeholders;
 };
 
-fn buildUnitReading(options: struct { usage_usec: u64, anon: u64, thread_count: u32 }) UnitReading {
+fn buildUnitReading(options: struct {
+    usage_usec: u64,
+    anon: u64,
+    thread_count: u32,
+    pin_count: ?u32,
+}) UnitReading {
     return .{
         .usage_usec = options.usage_usec,
         .memory_stat = .{
@@ -140,6 +146,7 @@ fn buildUnitReading(options: struct { usage_usec: u64, anon: u64, thread_count: 
             .slab_reclaimable = 0,
         },
         .thread_count = options.thread_count,
+        .pin_count = options.pin_count,
     };
 }
 
@@ -196,11 +203,13 @@ fn buildSampleKnown(tick: u64) Sample {
         .usage_usec = 125_000 * tick,
         .anon = 1 * stdx.MiB,
         .thread_count = 29,
+        .pin_count = 4,
     }));
     sample.services.set(.monad_execution, buildUnitReading(.{
         .usage_usec = 250_000 * tick,
         .anon = 2 * stdx.MiB,
         .thread_count = 40,
+        .pin_count = null,
     }));
     return sample;
 }
@@ -289,6 +298,7 @@ test "Report.fromHistory" {
         .{
             .unit = .monad_execution,
             .cpu_busy_count = 1000,
+            .pin_count = null,
             .memory_size_used = 2 * stdx.MiB,
             .memory_size_cache = 4096,
             .thread_count = 40,
@@ -296,6 +306,7 @@ test "Report.fromHistory" {
         .{
             .unit = .monad_bft,
             .cpu_busy_count = 500,
+            .pin_count = 4,
             .memory_size_used = 1 * stdx.MiB,
             .memory_size_cache = 4096,
             .thread_count = 29,
@@ -376,12 +387,14 @@ test "Report.fromHistory when a unit is not running" {
         .usage_usec = 0,
         .anon = 0,
         .thread_count = 0,
+        .pin_count = null,
     }));
     // A later unit still gets the first row.
     sample.services.set(.monad_rpc, buildUnitReading(.{
         .usage_usec = 0,
         .anon = 0,
         .thread_count = 8,
+        .pin_count = null,
     }));
     history.push(&sample, .{ .response = null });
     const report: Report = .fromHistory(&history);

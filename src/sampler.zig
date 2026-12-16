@@ -176,14 +176,23 @@ pub const CgroupFileKind = enum {
     cpu_stat,
     memory_stat,
     pids_current,
+    cpuset_cpus,
 
     pub const count = std.enums.values(CgroupFileKind).len;
+
+    /// The last kind is optional, as the cpuset controller may be off (`kernel/cgroup/cgroup.c`).
+    pub const required_count = count - 1;
+
+    comptime {
+        assert(@backingInt(CgroupFileKind.cpuset_cpus) == required_count);
+    }
 
     pub fn name(file: CgroupFileKind) [:0]const u8 {
         return switch (file) {
             .cpu_stat => "cpu.stat",
             .memory_stat => "memory.stat",
             .pids_current => "pids.current",
+            .cpuset_cpus => "cpuset.cpus",
         };
     }
 };
@@ -222,6 +231,15 @@ comptime {
 
 /// This is the size of the one buffer Linux writes a unit's `memory.stat` into (`mm/memcontrol.c`).
 pub const cgroup_memory_stat_size_max = 4 * stdx.KiB;
+
+pub const cgroup_cpuset_cpus_size_max = 512;
+
+comptime {
+    // Linux writes each CPU at most once, with a comma, a dash or the newline after it.
+    const cpu_number_size_max = std.fmt.count("{d}", .{cpu.cpu_count_max - 1});
+    const size_max = cpu.cpu_count_max * (cpu_number_size_max + 1);
+    assert(cgroup_cpuset_cpus_size_max == std.math.ceilPowerOfTwoAssert(usize, size_max));
+}
 
 /// This names each kind of file in `Sampler.files`, whose slots follow this order.
 const FileKind = enum {
@@ -387,6 +405,7 @@ pub fn SamplerType(comptime IO: type) type {
         cgroup_cpu_stat_buffers: [service.service_count][cgroup_cpu_stat_size_max]u8,
         cgroup_memory_stat_buffers: [service.service_count][cgroup_memory_stat_size_max]u8,
         cgroup_pids_current_buffers: [service.service_count][number_size_max]u8,
+        cgroup_cpuset_cpus_buffers: [service.service_count][cgroup_cpuset_cpus_size_max]u8,
         /// This is the inotify instance on `system.slice`, with its read.
         /// A failure closes it until the next deadline.
         cgroup_inotify: File,
@@ -404,7 +423,7 @@ pub fn SamplerType(comptime IO: type) type {
         tick: u32,
 
         comptime {
-            assert(@sizeOf(Sampler) == 153312);
+            assert(@sizeOf(Sampler) == 160928);
         }
 
         /// This fills the sampler in place, as file buffers, names and samples point into it.
@@ -425,6 +444,7 @@ pub fn SamplerType(comptime IO: type) type {
                 .cgroup_cpu_stat_buffers = undefined,
                 .cgroup_memory_stat_buffers = undefined,
                 .cgroup_pids_current_buffers = undefined,
+                .cgroup_cpuset_cpus_buffers = undefined,
                 .cgroup_inotify = .{ .state = .closed, .buffer = &sampler.cgroup_inotify_buffer },
                 .cgroup_inotify_buffer = undefined,
                 .cgroup_open_try_counts_remaining = .initFill(0),
@@ -462,6 +482,7 @@ pub fn SamplerType(comptime IO: type) type {
                                 .cpu_stat => &sampler.cgroup_cpu_stat_buffers[unit_index],
                                 .memory_stat => &sampler.cgroup_memory_stat_buffers[unit_index],
                                 .pids_current => &sampler.cgroup_pids_current_buffers[unit_index],
+                                .cpuset_cpus => &sampler.cgroup_cpuset_cpus_buffers[unit_index],
                             };
                         },
                     };
@@ -701,18 +722,20 @@ pub fn SamplerType(comptime IO: type) type {
                 for (files, cgroup_paths.get(unit), 0..) |*file, path, opened_count| {
                     file.open(io, path);
                     if (file.state != .closed) continue;
+                    if (opened_count == CgroupFileKind.required_count) continue;
                     for (files[0..opened_count]) |*opened| opened.close(io);
                     break;
                 } else {
                     // Open files need no more tries.
                     try_count_remaining.* = 0;
                 }
-                const closed_count = countFilesClosed(files);
-                assert(closed_count == 0 or closed_count == files.len);
+                const closed_count_required =
+                    countFilesClosed(files[0..CgroupFileKind.required_count]);
+                assert(closed_count_required == 0 or countFilesClosed(files) == files.len);
             }
         }
 
-        fn countFilesClosed(files: *const [CgroupFileKind.count]File) u32 {
+        fn countFilesClosed(files: []const File) u32 {
             var count: u32 = 0;
             for (files) |file| count += @intFromBool(file.state == .closed);
             return count;
@@ -729,7 +752,7 @@ pub fn SamplerType(comptime IO: type) type {
         }
 
         /// This takes the completion of a file read.
-        /// A failed unit read closes the unit's idle files to reopen them with at least one try.
+        /// A failed required read closes the unit's idle files to reopen with at least one try.
         /// A file still reading closes when its read completes.
         fn completeFile(sampler: *Sampler, io: *IO, completion: Completion) void {
             const slot = completion.user_data.slot;
@@ -741,8 +764,16 @@ pub fn SamplerType(comptime IO: type) type {
             const slot_first = comptime FileKind.cgroup.calculateSlotFirst();
             if (slot < slot_first) return;
             const unit = std.enums.values(Unit)[(slot - slot_first) / CgroupFileKind.count];
+            const kind_index = (slot - slot_first) % CgroupFileKind.count;
+            const kind = std.enums.values(CgroupFileKind)[kind_index];
+            if (completion.result <= 0 and kind == .cpuset_cpus) {
+                sampler.files[slot].close(io);
+                return;
+            }
             const files = sampler.getFilesForUnit(unit);
-            if (completion.result > 0 and countFilesClosed(files) == 0) return;
+            const closed_count_required =
+                countFilesClosed(files[0..CgroupFileKind.required_count]);
+            if (completion.result > 0 and closed_count_required == 0) return;
             for (files) |*file| {
                 if (file.state == .idle) file.close(io);
             }
@@ -809,7 +840,7 @@ pub fn SamplerType(comptime IO: type) type {
         }
 
         /// This returns a unit's reading from the last read of each of its files.
-        /// It is `null` when a file is closed, as when the unit is not running.
+        /// It is `null` when a required file is closed, as when the unit is not running.
         /// A field is `null` when its read is late.
         fn takeUnitReading(files: *[CgroupFileKind.count]File) ?UnitReading {
             // Each text is taken, even with no reading, so no text is left for the next tick.
@@ -820,8 +851,10 @@ pub fn SamplerType(comptime IO: type) type {
                     .takeValue(service.parseMemoryStat),
                 .thread_count = files[@backingInt(CgroupFileKind.pids_current)]
                     .takeValue(service.parsePidsCurrent),
+                .pin_count = files[@backingInt(CgroupFileKind.cpuset_cpus)]
+                    .takeValue(service.parseCpusetCpus),
             };
-            if (countFilesClosed(files) > 0) return null;
+            if (countFilesClosed(files[0..CgroupFileKind.required_count]) > 0) return null;
             return reading;
         }
     };

@@ -18,6 +18,7 @@ const DeviceNumber = @import("io.zig").DeviceNumber;
 const Dimensions = @import("io.zig").Dimensions;
 const Operation = @import("io.zig").Operation;
 const hwmon_count_max = @import("sampler.zig").hwmon_count_max;
+const cgroup_cpuset_cpus_size_max = @import("sampler.zig").cgroup_cpuset_cpus_size_max;
 const cgroup_memory_stat_size_max = @import("sampler.zig").cgroup_memory_stat_size_max;
 const cgroup_open_try_count_max = @import("sampler.zig").cgroup_open_try_count_max;
 const cgroup_system_slice_path = @import("sampler.zig").cgroup_system_slice_path;
@@ -899,6 +900,8 @@ const unit_memory_stat_text =
 
 const unit_pids_current_text = "29\n";
 
+const unit_cpuset_cpus_text = "1-3,8-11\n";
+
 const unit_reading: UnitReading = .{
     .usage_usec = 100,
     .memory_stat = .{
@@ -910,6 +913,13 @@ const unit_reading: UnitReading = .{
         .slab_reclaimable = 6,
     },
     .thread_count = 29,
+    .pin_count = null,
+};
+
+const unit_reading_pinned: UnitReading = reading: {
+    var reading = unit_reading;
+    reading.pin_count = 7;
+    break :reading reading;
 };
 
 /// This is a unit whose files are open and have no value yet.
@@ -917,6 +927,7 @@ const unit_reading_late: UnitReading = .{
     .usage_usec = null,
     .memory_stat = null,
     .thread_count = null,
+    .pin_count = null,
 };
 
 /// The tables of the tests hold `system.slice`, then these 4 rows for each unit.
@@ -939,6 +950,16 @@ fn buildFakeFilesForUnit(comptime unit: Unit) [4]FakeFile {
             .path = folder ++ "/" ++ comptime CgroupFileKind.pids_current.name(),
             .contents = unit_pids_current_text,
         },
+    };
+}
+
+fn buildFakeCpusetFileForUnit(comptime unit: Unit) FakeFile {
+    return .{
+        .path = comptime std.fmt.comptimePrint(
+            cgroup_system_slice_path ++ "/{s}.service/{s}",
+            .{ unit.name(), CgroupFileKind.cpuset_cpus.name() },
+        ),
+        .contents = unit_cpuset_cpus_text,
     };
 }
 
@@ -1128,6 +1149,43 @@ test "Sampler.queue when a file is missing" {
     }
 }
 
+test "Sampler.queue when a file is missing beside the cpuset file" {
+    var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft) ++
+        [_]FakeFile{buildFakeCpusetFileForUnit(.monad_bft)};
+    files[4].contents = null;
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
+
+    try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
+    for (getFilesForUnit(&harness.sampler, .monad_bft)) |file| {
+        try testing.expect(file.state == .closed);
+    }
+    files[4].contents = unit_pids_current_text;
+    try testing.expectEqual(unit_reading_pinned, harness.sample().services.get(.monad_bft));
+}
+
+test "Sampler.queue when the cpuset file is missing" {
+    var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft) ++
+        [_]FakeFile{buildFakeCpusetFileForUnit(.monad_bft)};
+    files[5].contents = null;
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
+
+    const try_counts_remaining = &harness.sampler.cgroup_open_try_counts_remaining;
+    try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
+    try testing.expectEqual(0, try_counts_remaining.get(.monad_bft));
+    files[5].contents = unit_cpuset_cpus_text;
+    const unit_files = getFilesForUnit(&harness.sampler, .monad_bft);
+    const cpuset_file = &unit_files[@backingInt(CgroupFileKind.cpuset_cpus)];
+    for (0..2) |_| {
+        try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
+        try testing.expect(cpuset_file.state == .closed);
+        try testing.expectEqual(0, try_counts_remaining.get(.monad_bft));
+    }
+}
+
 test "Sampler.queue when the event queue overflows" {
     // The fake queues 4 folders, so the 5th makes the overflow event.
     comptime assert(io_simulated.inotify_event_count_max == 4);
@@ -1271,6 +1329,56 @@ test "Sampler.complete when a read fails while a sibling read runs" {
     harness.finish();
     for (unit_files) |file| try testing.expect(file.state == .closed);
     try testing.expectEqual(1, harness.sampler.cgroup_open_try_counts_remaining.get(.monad_bft));
+}
+
+test "Sampler.complete when the cpuset read fails" {
+    var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft) ++
+        [_]FakeFile{buildFakeCpusetFileForUnit(.monad_bft)};
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
+
+    try testing.expectEqual(unit_reading_pinned, harness.sample().services.get(.monad_bft));
+    files[5].contents = null;
+    const unit_files = getFilesForUnit(&harness.sampler, .monad_bft);
+    for (0..2) |_| {
+        try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
+        for (unit_files[0..CgroupFileKind.required_count]) |file| {
+            try testing.expect(file.state == .idle);
+        }
+        try testing.expect(unit_files[@backingInt(CgroupFileKind.cpuset_cpus)].state == .closed);
+    }
+}
+
+test "Sampler.complete when the cpuset read fails before the required reads complete" {
+    var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft) ++
+        [_]FakeFile{buildFakeCpusetFileForUnit(.monad_bft)};
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{ .io = .{ .seed = 1, .read_slow = .always } });
+    defer harness.deinit();
+    const unit_files = getFilesForUnit(&harness.sampler, .monad_bft);
+    const cpuset_file = &unit_files[@backingInt(CgroupFileKind.cpuset_cpus)];
+
+    _ = harness.sample();
+    files[5].contents = null;
+    // The first slow read completes within two ticks.
+    for (0..2) |_| {
+        if (cpuset_file.state != .reading) break;
+        harness.io.submitAndWait(constants.tick_ms);
+        harness.drain();
+    }
+    try testing.expect(cpuset_file.state == .closed);
+    for (unit_files[0..CgroupFileKind.required_count]) |file| {
+        try testing.expect(file.state == .reading);
+    }
+    harness.finish();
+    for (unit_files[0..CgroupFileKind.required_count]) |file| {
+        try testing.expect(file.state == .idle);
+    }
+    try testing.expect(cpuset_file.state == .closed);
+    files[5].contents = unit_cpuset_cpus_text;
+    try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
+    try testing.expect(cpuset_file.state == .closed);
 }
 
 test "Sampler.complete when the inotify read fails" {
@@ -1511,6 +1619,26 @@ test "Sampler.sample when unit reads are late" {
     const late = harness.sampler.sample(harness.io.readClockMs());
     try testing.expectEqual(unit_reading_late, late.services.get(.monad_bft));
     try testing.expectEqual(unit_reading, harness.sample().services.get(.monad_bft));
+}
+
+test "Sampler.sample when a unit is pinned" {
+    var text_buffer: [cgroup_cpuset_cpus_size_max]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&text_buffer);
+    for (0..43) |pair| {
+        const separator = if (pair == 0) "" else ",";
+        try writer.print("{s}{d}-{d}", .{ separator, 3 * pair, 3 * pair + 1 });
+    }
+    try writer.writeAll("\n");
+    const text = writer.buffered();
+    try testing.expect(text.len > 256);
+    var files = [_]FakeFile{system_slice_file} ++ buildFakeFilesForUnit(.monad_bft) ++
+        [_]FakeFile{buildFakeCpusetFileForUnit(.monad_bft)};
+    files[5].contents = text;
+    var harness: SamplerHarness = undefined;
+    harness.init(&files, .{});
+    defer harness.deinit();
+
+    try testing.expectEqual(86, harness.sample().services.get(.monad_bft).?.pin_count);
 }
 
 /// This ends `size` bytes of text with `tail`, after a line of `x`.
