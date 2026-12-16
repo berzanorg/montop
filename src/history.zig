@@ -42,12 +42,13 @@ pub const Sample = struct {
     interface_name: ?[]const u8,
     /// This holds the counters of the interface that had the default route at startup.
     link_stats: ?network.LinkStats,
+    udp_in_error_count: ?u64,
     disk_stat: ?triedb.DiskStat,
     /// This is `null` for a unit with a closed file, as when it is not running.
     services: std.enums.EnumArray(Unit, ?UnitReading),
 
     comptime {
-        assert(@sizeOf(Sample) == 4624);
+        assert(@sizeOf(Sample) == 4640);
     }
 };
 
@@ -82,6 +83,8 @@ pub const History = struct {
     /// This holds the interface's growth in this session, summed across resets.
     /// It is `null` for the rest of the session once a sum overflows.
     link_stats_increase: ?network.LinkStats,
+    udp_in_error_count_previous: ?u64,
+    udp_in_error_count_increase: ?u64,
     /// This never falls while the node runs.
     /// It is `null` before the first full window.
     /// It is 0 from a restart to the next full window.
@@ -91,7 +94,7 @@ pub const History = struct {
     vote_count_missed_increase: ?u64,
 
     comptime {
-        assert(@sizeOf(History) == 14400);
+        assert(@sizeOf(History) == 14448);
     }
 
     pub const empty: History = .{
@@ -112,6 +115,8 @@ pub const History = struct {
         .block_change_uptime_us = null,
         .link_stats_previous = null,
         .link_stats_increase = std.mem.zeroes(network.LinkStats),
+        .udp_in_error_count_previous = null,
+        .udp_in_error_count_increase = 0,
         .vote_count_missed = null,
         .vote_count_missed_increase = 0,
     };
@@ -166,6 +171,7 @@ pub const History = struct {
         else
             null;
         history.pushNetwork(sample, index);
+        history.pushUdpInErrorCount(sample);
         history.disk_stat[index] = .{ .time_ms = sample.time_ms, .disk_stat = sample.disk_stat };
         for (&history.services.values, &sample.services.values) |*column, *unit_reading| {
             column[index] = .{
@@ -228,6 +234,22 @@ pub const History = struct {
             .earlier = link_stats_previous,
             .later = link_stats,
         });
+    }
+
+    fn pushUdpInErrorCount(history: *History, sample: *const Sample) void {
+        if (history.udp_in_error_count_increase == null) {
+            assert(history.udp_in_error_count_previous != null);
+        }
+        const udp_in_error_count = sample.udp_in_error_count orelse return;
+        const udp_in_error_count_previous =
+            history.udp_in_error_count_previous orelse udp_in_error_count;
+        history.udp_in_error_count_previous = udp_in_error_count;
+        const increase = history.udp_in_error_count_increase orelse return;
+        assert(increase <= udp_in_error_count_previous);
+        history.udp_in_error_count_increase = if (udp_in_error_count < udp_in_error_count_previous)
+            null
+        else
+            increase + (udp_in_error_count - udp_in_error_count_previous);
     }
 
     fn pushMetrics(history: *History, options: struct {
@@ -380,6 +402,7 @@ pub fn buildSample(time_ms: u64) Sample {
         .hugepage_count_free_1gib = null,
         .interface_name = null,
         .link_stats = null,
+        .udp_in_error_count = null,
         .disk_stat = null,
         .services = .initFill(null),
     };
@@ -449,6 +472,7 @@ test "History.push" {
     sample.frequency_placeholders = &placeholders;
     sample.proc_stat = buildProcStat(100);
     sample.link_stats = buildLinkStats(1000);
+    sample.udp_in_error_count = 40;
     sample.disk_stat = .{
         .read_ios = 1,
         .read_ticks = 2,
@@ -473,6 +497,7 @@ test "History.push" {
     sample.cpu_pressure_stall_us = 310;
     sample.cpu_frequencies_khz[0] = 4_000_000;
     sample.link_stats = buildLinkStats(2000);
+    sample.udp_in_error_count = 43;
     const response = metrics.buildResponse(&.{
         .{ .metric = .monad_total_uptime_us, .value = 10_250_000 },
         .{ .metric = .monad_execution_ledger_block_num, .value = 6 },
@@ -498,6 +523,8 @@ test "History.push" {
         .{ .time_ms = 250, .link_stats = buildLinkStats(2000) },
     }, history.networkSamples());
     try std.testing.expectEqual(buildLinkStats(1000), history.link_stats_increase);
+    try std.testing.expectEqual(43, history.udp_in_error_count_previous);
+    try std.testing.expectEqual(43 - 40, history.udp_in_error_count_increase);
     try std.testing.expectEqual(2, history.diskStatSamples().len);
     try std.testing.expectEqual(sample.disk_stat, history.diskStatSamples()[1].disk_stat);
     try std.testing.expectEqualSlices(service.ServiceSample, &.{
@@ -673,6 +700,36 @@ test "History.push when a link increase overflows" {
     }
 }
 
+fn pushUdpInErrorCounts(history: *History, udp_in_error_counts: []const ?u64) void {
+    for (udp_in_error_counts, 0..) |udp_in_error_count, tick| {
+        var sample = buildSample(tick * 250);
+        sample.udp_in_error_count = udp_in_error_count;
+        history.push(&sample, .{ .response = null });
+    }
+}
+
+test "History.push when a UDP reading is missing" {
+    var history: History = .empty;
+    pushUdpInErrorCounts(&history, &.{ 100, null, 130 });
+
+    try std.testing.expectEqual(130 - 100, history.udp_in_error_count_increase);
+}
+
+test "History.push when a UDP reading first appears" {
+    var history: History = .empty;
+    pushUdpInErrorCounts(&history, &.{ null, 70 });
+
+    try std.testing.expectEqual(0, history.udp_in_error_count_increase);
+}
+
+test "History.push when a UDP increase is the largest" {
+    const count_max = std.math.maxInt(u64);
+    var history: History = .empty;
+    pushUdpInErrorCounts(&history, &.{ 0, count_max - 1, count_max });
+
+    try std.testing.expectEqual(count_max, history.udp_in_error_count_increase);
+}
+
 test "History.push when a metric count goes down" {
     const metric: Metric = .monad_state_consensus_events_local_timeout;
     const cases = [_]struct { values: []const ?u64, increase: u64 }{
@@ -729,28 +786,37 @@ test "History.push when the node restarts" {
             [_]u64{ 10_000, 10_250 },
             [_]u64{ 5, 6 },
             [_]u64{ 7, 12 },
+            [_]u64{ 100, 105 },
             0..,
-        ) |uptime_ms, block_number, timeout_count, tick| {
+        ) |uptime_ms, block_number, timeout_count, udp_in_error_count, tick| {
             const response = metrics.buildResponse(&.{
                 .{ .metric = .monad_total_uptime_us, .value = uptime_ms * 1000 },
                 .{ .metric = .monad_execution_ledger_block_num, .value = block_number },
                 .{ .metric = .monad_state_consensus_events_local_timeout, .value = timeout_count },
             });
-            history.push(&buildSample(tick * 250), .{ .response = &response });
+            var sample = buildSample(tick * 250);
+            sample.udp_in_error_count = udp_in_error_count;
+            history.push(&sample, .{ .response = &response });
         }
         const response = metrics.buildResponse(&.{
             .{ .metric = .monad_total_uptime_us, .value = case.uptime_ms * 1000 },
             .{ .metric = .monad_state_consensus_events_local_timeout, .value = 15 },
         });
-        history.push(&buildSample(250 + case.elapsed_ms), .{ .response = &response });
+        var sample = buildSample(250 + case.elapsed_ms);
+        sample.udp_in_error_count = 112;
+        history.push(&sample, .{ .response = &response });
         // The first block number after a restart is not a block change.
         const response_next = metrics.buildResponse(&.{
             .{ .metric = .monad_total_uptime_us, .value = (case.uptime_ms + 250) * 1000 },
             .{ .metric = .monad_execution_ledger_block_num, .value = 7 },
             .{ .metric = .monad_dataplane_udp_total_send_errors, .value = 4 },
         });
-        history.push(&buildSample(500 + case.elapsed_ms), .{ .response = &response_next });
+        sample = buildSample(500 + case.elapsed_ms);
+        sample.udp_in_error_count = 119;
+        history.push(&sample, .{ .response = &response_next });
 
+        try std.testing.expectEqual(119, history.udp_in_error_count_previous);
+        try std.testing.expectEqual(119 - 100, history.udp_in_error_count_increase);
         const window_start = history.findMetricsWindowStart().?;
         const increase = &history.metrics_increase;
         const timeout_increase = increase.get(.monad_state_consensus_events_local_timeout);

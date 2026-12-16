@@ -20,7 +20,7 @@ const Triedb = @import("triedb.zig").Triedb;
 const Unit = service.Unit;
 
 /// This is the longest line in bytes, which the test "write when every value is longest" checks.
-pub const json_size_max = 5338;
+pub const json_size_max = 5429;
 
 /// This writes the report into `json_buffer` as one line, ending in a newline.
 /// An unknown value is written as `null`, not left out.
@@ -240,6 +240,8 @@ const report_example: Report = .{
         .error_count_increase = 0,
         .drop_count = 1206,
         .drop_count_increase = 3,
+        .packet_count_lost = 1320,
+        .packet_count_lost_increase = 579,
     },
     .triedb = .{
         .disk_size_total = 1_920_383_410_176,
@@ -315,7 +317,9 @@ const line_example =
 ++
     \\"send_bytes_per_second":31250000,"error_count":0,"error_count_increase":0,
 ++
-    \\"drop_count":1206,"drop_count_increase":3},
+    \\"drop_count":1206,"drop_count_increase":3,
+++
+    \\"packet_count_lost":1320,"packet_count_lost_increase":579},
 ++
     \\"triedb":{"disk_size_total":1920383410176,"disk_size_used":412316860416,
 ++
@@ -405,7 +409,9 @@ test "write when nothing is known" {
     ++
         \\"send_bytes_per_second":null,"error_count":null,"error_count_increase":null,
     ++
-        \\"drop_count":null,"drop_count_increase":null},
+        \\"drop_count":null,"drop_count_increase":null,
+    ++
+        \\"packet_count_lost":null,"packet_count_lost_increase":null},
     ++
         \\"triedb":{"disk_size_total":null,"disk_size_used":null,"reads_per_second":null,
     ++

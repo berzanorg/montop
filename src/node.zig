@@ -302,6 +302,14 @@ pub fn calculateVoteCountMissed(now: *const Metrics) ?u64 {
     return std.math.cast(u64, round_count -| vote_count);
 }
 
+/// Receive errors are left out, as Monad counts a retry as one (`monad-dataplane/src/udp.rs`).
+pub fn calculatePacketCountLostDataplane(counts: *const Metrics) ?u64 {
+    return stdx.calculateSum(&.{
+        counts.get(.monad_dataplane_udp_total_send_errors),
+        counts.get(.monad_dataplane_udp_total_egress_messages_dropped),
+    });
+}
+
 fn getVoteDelayMs(now: *const Metrics, metric: Metric) ?u64 {
     // Monad reports 0 with no recent samples (`monad-consensus-state/src/vote_delay_metrics.rs`).
     const delay_ms = now.get(metric) orelse return null;
@@ -798,4 +806,43 @@ test "calculateVoteCountMissed" {
     const response = metrics.buildResponse(&full_node_values);
     const vote_count_missed = calculateVoteCountMissed(&response.metrics);
     try std.testing.expectEqual(1362166 + 1768 + 1 - 1358949, vote_count_missed);
+}
+
+test "calculatePacketCountLostDataplane" {
+    const count_max = std.math.maxInt(u64);
+    const cases = [_]struct {
+        udp_error_count_send: ?u64,
+        udp_drop_count_egress: ?u64,
+        packet_count_lost: ?u64,
+    }{
+        .{ .udp_error_count_send = 4, .udp_drop_count_egress = 8, .packet_count_lost = 12 },
+        .{ .udp_error_count_send = null, .udp_drop_count_egress = 8, .packet_count_lost = null },
+        .{ .udp_error_count_send = 4, .udp_drop_count_egress = null, .packet_count_lost = null },
+        .{
+            .udp_error_count_send = count_max - 1,
+            .udp_drop_count_egress = 1,
+            .packet_count_lost = count_max,
+        },
+        .{
+            .udp_error_count_send = count_max,
+            .udp_drop_count_egress = 1,
+            .packet_count_lost = null,
+        },
+    };
+    for (cases) |case| {
+        const response = metrics.buildResponse(&.{
+            .{ .metric = .monad_dataplane_udp_total_receive_errors, .value = 16 },
+            .{
+                .metric = .monad_dataplane_udp_total_send_errors,
+                .value = case.udp_error_count_send,
+            },
+            .{
+                .metric = .monad_dataplane_udp_total_egress_messages_dropped,
+                .value = case.udp_drop_count_egress,
+            },
+        });
+
+        const packet_count_lost = calculatePacketCountLostDataplane(&response.metrics);
+        try std.testing.expectEqual(case.packet_count_lost, packet_count_lost);
+    }
 }

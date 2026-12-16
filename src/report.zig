@@ -42,7 +42,7 @@ pub const Report = struct {
     node: ?Node,
 
     comptime {
-        assert(@sizeOf(Report) == 1752);
+        assert(@sizeOf(Report) == 1784);
     }
 
     pub fn fromHistory(history: *const History) Report {
@@ -65,7 +65,15 @@ pub const Report = struct {
             }) else null,
             .network = .fromSamples(history.networkSamples(), .{
                 .interface_name = sample.interface_name,
-                .increase = history.link_stats_increase,
+                .link_stats_increase = history.link_stats_increase,
+                .udp_in_error_count = sample.udp_in_error_count,
+                .udp_in_error_count_increase = history.udp_in_error_count_increase,
+                .packet_count_lost_dataplane = node.calculatePacketCountLostDataplane(
+                    metrics_newest,
+                ),
+                .packet_count_lost_dataplane_increase = node.calculatePacketCountLostDataplane(
+                    &history.metrics_increase,
+                ),
             }),
             .triedb = .fromSamples(history.diskStatSamples(), .{
                 .disk_size_total = metrics_newest.get(.monad_triedb_disk_capacity_bytes),
@@ -176,6 +184,7 @@ fn buildSampleKnown(tick: u64) Sample {
         .rx_dropped = 7 + 2 * tick,
         .tx_dropped = 0,
     };
+    sample.udp_in_error_count = 100 + 4 * tick;
     sample.disk_stat = .{
         .read_ios = 100 * tick,
         .read_ticks = @intCast(50 * tick),
@@ -214,6 +223,8 @@ fn buildResponseKnown(tick: u64) metrics.Response {
             .metric = .monad_state_consensus_events_created_vote,
             .value = 101 + tick - vote_count_missed,
         },
+        .{ .metric = .monad_dataplane_udp_total_send_errors, .value = 1000 + 5 * tick },
+        .{ .metric = .monad_dataplane_udp_total_egress_messages_dropped, .value = 2000 + 6 * tick },
         // The sizes grow, so an older response gives other values.
         .{ .metric = .monad_triedb_disk_capacity_bytes, .value = 1000 + tick },
         .{ .metric = .monad_triedb_disk_used_bytes, .value = 400 + tick },
@@ -262,6 +273,8 @@ test "Report.fromHistory" {
         .error_count_increase = 11,
         .drop_count = 29,
         .drop_count_increase = 22,
+        .packet_count_lost = 16 + 29 + 144 + 1055 + 2066,
+        .packet_count_lost_increase = 11 + 22 + 44 + 55 + 66,
     }, report.network);
     try std.testing.expectEqual(Triedb{
         .disk_size_total = 1011,
@@ -327,6 +340,7 @@ test "Report.fromHistory when nothing is known" {
     try std.testing.expectEqual(null, report.memory);
     try std.testing.expectEqual(null, report.network.interface_name);
     try std.testing.expectEqual(null, report.network.error_count);
+    try std.testing.expectEqual(null, report.network.packet_count_lost);
     try std.testing.expectEqual(null, report.triedb.disk_size_total);
     try std.testing.expectEqual(0, report.servicesRunning().len);
     try std.testing.expectEqual(Others{
@@ -347,6 +361,7 @@ test "Report.fromHistory when the response is missing" {
     try std.testing.expectEqual(null, report.node);
     try std.testing.expectEqual(null, report.triedb.disk_size_total);
     try std.testing.expectEqual(null, report.triedb.disk_size_used);
+    try std.testing.expectEqual(null, report.network.packet_count_lost);
     // The kernel's values do not depend on the node.
     try std.testing.expectEqual(400, report.triedb.reads_per_second);
 }

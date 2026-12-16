@@ -101,6 +101,20 @@ comptime {
 /// An interface past the first page reads as `null`.
 const net_dev_size_max = 4 * stdx.KiB;
 
+const snmp_size_max = 32 * stdx.KiB;
+
+comptime {
+    // Linux writes each pair of `IcmpMsg:` lines in `icmpmsg_put_line` (`net/ipv4/proc.c`).
+    const ICMPMSG_MIB_MAX = 512;
+    const PERLINE = 16;
+    const digit_count_max = std.fmt.count("{d}", .{std.math.maxInt(u64)});
+    const icmp_msg_size_max = ICMPMSG_MIB_MAX * (" OutType255".len + " ".len + digit_count_max) +
+        ICMPMSG_MIB_MAX / PERLINE * 2 * "\nIcmpMsg:".len;
+    // The `Ip:`, `Icmp:`, `Tcp:`, `Udp:` and `UdpLite:` pairs take less than 3 KiB.
+    const size_max = icmp_msg_size_max + 3 * stdx.KiB;
+    assert(snmp_size_max == std.math.ceilPowerOfTwoAssert(usize, size_max));
+}
+
 /// This is a block device's `stat`, linked by its numbers (`device_add` in `drivers/base/core.c`).
 const disk_stat_path_format = "/sys/dev/block/{d}:{d}/stat";
 
@@ -220,6 +234,7 @@ const FileKind = enum {
     free_hugepages_1gib,
     disk_stat,
     net_dev,
+    snmp,
     /// CPU n's `scaling_cur_freq` is file n of this kind.
     cpu_frequency,
     /// Each unit has its `CgroupFileKind` files side by side, in unit order.
@@ -236,6 +251,7 @@ const FileKind = enum {
             .free_hugepages_1gib,
             .disk_stat,
             .net_dev,
+            .snmp,
             => 1,
             .cpu_frequency => cpu.cpu_count_max,
             .cgroup => service.service_count * CgroupFileKind.count,
@@ -366,6 +382,7 @@ pub fn SamplerType(comptime IO: type) type {
         free_hugepages_1gib_buffer: [number_size_max]u8,
         disk_stat_buffer: [disk_stat_size_max]u8,
         net_dev_buffer: [net_dev_size_max]u8,
+        snmp_buffer: [snmp_size_max]u8,
         cpu_frequency_buffers: [cpu.cpu_count_max][cpu_frequency_size_max]u8,
         cgroup_cpu_stat_buffers: [service.service_count][cgroup_cpu_stat_size_max]u8,
         cgroup_memory_stat_buffers: [service.service_count][cgroup_memory_stat_size_max]u8,
@@ -387,7 +404,7 @@ pub fn SamplerType(comptime IO: type) type {
         tick: u32,
 
         comptime {
-            assert(@sizeOf(Sampler) == 120512);
+            assert(@sizeOf(Sampler) == 153312);
         }
 
         /// This fills the sampler in place, as file buffers, names and samples point into it.
@@ -403,6 +420,7 @@ pub fn SamplerType(comptime IO: type) type {
                 .free_hugepages_1gib_buffer = undefined,
                 .disk_stat_buffer = undefined,
                 .net_dev_buffer = undefined,
+                .snmp_buffer = undefined,
                 .cpu_frequency_buffers = undefined,
                 .cgroup_cpu_stat_buffers = undefined,
                 .cgroup_memory_stat_buffers = undefined,
@@ -435,6 +453,7 @@ pub fn SamplerType(comptime IO: type) type {
                         .free_hugepages_1gib => &sampler.free_hugepages_1gib_buffer,
                         .disk_stat => &sampler.disk_stat_buffer,
                         .net_dev => &sampler.net_dev_buffer,
+                        .snmp => &sampler.snmp_buffer,
                         .cpu_frequency => &sampler.cpu_frequency_buffers[index],
                         .cgroup => buffer: {
                             const cgroup_files = comptime std.enums.values(CgroupFileKind);
@@ -472,6 +491,7 @@ pub fn SamplerType(comptime IO: type) type {
             );
             openDiskStat(io, sampler.getFile(.disk_stat));
             sampler.openNetDev(io);
+            sampler.getFile(.snmp).open(io, "/proc/net/snmp");
             sampler.openCpuFrequencies(io);
         }
 
@@ -782,6 +802,7 @@ pub fn SamplerType(comptime IO: type) type {
                     .text = text,
                     .interface_name = sampler.interface_name.?,
                 }) else null,
+                .udp_in_error_count = sampler.getFile(.snmp).takeValue(network.parseSnmp),
                 .disk_stat = sampler.getFile(.disk_stat).takeValue(triedb.parseDiskStat),
                 .services = services,
             };

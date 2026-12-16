@@ -83,6 +83,14 @@ pub fn calculatePerSecond(options: struct {
     return std.math.cast(u64, growth * multiplier / options.elapsed_us);
 }
 
+pub fn calculateSum(values: []const ?u64) ?u64 {
+    var sum: u64 = 0;
+    for (values) |value| {
+        sum = std.math.add(u64, sum, value orelse return null) catch return null;
+    }
+    return sum;
+}
+
 /// This is the size of the longest `formatDecimal` result, like `0.0000000000000000001`.
 pub const format_decimal_size_max = decimal_digit_count_max + 1;
 
@@ -353,6 +361,21 @@ test "calculatePerSecond when the options are random" {
         const rate: u128 = value orelse continue;
         try std.testing.expect(rate * elapsed_us <= growth_scaled);
         try std.testing.expect(growth_scaled < (rate + 1) * elapsed_us);
+    }
+}
+
+test "calculateSum" {
+    const count_max = std.math.maxInt(u64);
+    const cases = [_]struct { values: []const ?u64, sum: ?u64 }{
+        .{ .values = &.{ 1, 2, 3 }, .sum = 6 },
+        .{ .values = &.{}, .sum = 0 },
+        .{ .values = &.{null}, .sum = null },
+        .{ .values = &.{ 1, null }, .sum = null },
+        .{ .values = &.{ count_max - 1, 1 }, .sum = count_max },
+        .{ .values = &.{ count_max, 1 }, .sum = null },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.sum, calculateSum(case.values));
     }
 }
 

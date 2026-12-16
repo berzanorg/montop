@@ -136,6 +136,22 @@ fn countDrops(link_stats: ?LinkStats) ?u64 {
     return std.math.add(u64, stats.rx_dropped, stats.tx_dropped) catch null;
 }
 
+fn countLostPackets(options: struct {
+    link_stats: ?LinkStats,
+    udp_in_error_count: ?u64,
+    packet_count_lost_dataplane: ?u64,
+}) ?u64 {
+    const link_stats = options.link_stats orelse return null;
+    return stdx.calculateSum(&.{
+        link_stats.rx_errors,
+        link_stats.tx_errors,
+        link_stats.rx_dropped,
+        link_stats.tx_dropped,
+        options.udp_in_error_count,
+        options.packet_count_lost_dataplane,
+    });
+}
+
 const net_dev_field_count = 16;
 
 /// This returns the counters of one interface from `/proc/net/dev` (`net/core/net-procfs.c`).
@@ -170,6 +186,20 @@ pub fn parseNetDev(options: struct { text: []const u8, interface_name: []const u
     return null;
 }
 
+/// This returns `InErrors` of `Udp:` from `/proc/net/snmp` (`net/ipv4/proc.c`).
+pub fn parseSnmp(text: []const u8) ?u64 {
+    _, const udp_text = std.mem.cut(u8, text, "\nUdp: ") orelse return null;
+    const names_text, const rest = std.mem.cut(u8, udp_text, "\nUdp: ") orelse return null;
+    const numbers_text, _ = std.mem.cutScalar(u8, rest, '\n') orelse return null;
+    var names = std.mem.splitScalar(u8, names_text, ' ');
+    var numbers = std.mem.splitScalar(u8, numbers_text, ' ');
+    while (names.next()) |name| {
+        const number_text = numbers.next() orelse return null;
+        if (std.mem.eql(u8, name, "InErrors")) return stdx.parseDecimal(number_text);
+    }
+    return null;
+}
+
 pub const NetworkSample = struct { time_ms: u64, link_stats: ?LinkStats };
 
 /// This holds what the network panel shows, with `null` for an unknown value.
@@ -187,9 +217,11 @@ pub const Network = struct {
     drop_count: ?u64,
     /// This is the growth of `drop_count` in this session, summed across resets.
     drop_count_increase: ?u64,
+    packet_count_lost: ?u64,
+    packet_count_lost_increase: ?u64,
 
     comptime {
-        assert(@sizeOf(Network) == 112);
+        assert(@sizeOf(Network) == 144);
     }
 
     const unknown: Network = .{
@@ -200,13 +232,19 @@ pub const Network = struct {
         .error_count_increase = null,
         .drop_count = null,
         .drop_count_increase = null,
+        .packet_count_lost = null,
+        .packet_count_lost_increase = null,
     };
 
     pub fn fromSamples(samples: []const NetworkSample, options: struct {
         /// A name may hold bytes that are not printable (`dev_valid_name` in `net/core/dev.c`).
         interface_name: ?[]const u8,
         /// This holds each counter's growth, summed across resets.
-        increase: ?LinkStats,
+        link_stats_increase: ?LinkStats,
+        udp_in_error_count: ?u64,
+        udp_in_error_count_increase: ?u64,
+        packet_count_lost_dataplane: ?u64,
+        packet_count_lost_dataplane_increase: ?u64,
     }) Network {
         assert(samples.len <= constants.sample_count_max);
         var network = unknown;
@@ -226,10 +264,22 @@ pub const Network = struct {
         network.drop_count = countDrops(link_stats);
         // An increase shows only beside its count.
         if (network.error_count != null) {
-            network.error_count_increase = countErrors(options.increase);
+            network.error_count_increase = countErrors(options.link_stats_increase);
         }
         if (network.drop_count != null) {
-            network.drop_count_increase = countDrops(options.increase);
+            network.drop_count_increase = countDrops(options.link_stats_increase);
+        }
+        network.packet_count_lost = countLostPackets(.{
+            .link_stats = link_stats,
+            .udp_in_error_count = options.udp_in_error_count,
+            .packet_count_lost_dataplane = options.packet_count_lost_dataplane,
+        });
+        if (network.packet_count_lost != null) {
+            network.packet_count_lost_increase = countLostPackets(.{
+                .link_stats = options.link_stats_increase,
+                .udp_in_error_count = options.udp_in_error_count_increase,
+                .packet_count_lost_dataplane = options.packet_count_lost_dataplane_increase,
+            });
         }
         return network;
     }
@@ -492,6 +542,69 @@ test "parseNetDev when the text is damaged" {
     }
 }
 
+const snmp_lines_ip = "Ip: Forwarding DefaultTTL InReceives\nIp: 1 64 3108932118\n";
+
+const snmp_line_udp_names = "Udp: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors " ++
+    "SndbufErrors InCsumErrors IgnoredMulti MemErrors\n";
+
+const snmp_lines_udp_lite = "UdpLite: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors " ++
+    "SndbufErrors InCsumErrors IgnoredMulti MemErrors\nUdpLite: 0 0 9 0 0 0 0 0 0\n";
+
+pub fn buildSnmpText(comptime udp_numbers: []const u8) []const u8 {
+    return snmp_lines_ip ++ snmp_line_udp_names ++ "Udp: " ++ udp_numbers ++ "\n" ++
+        snmp_lines_udp_lite;
+}
+
+const snmp_text = buildSnmpText("3108930759 1 0 267 0 0 0 0 0");
+
+test "parseSnmp" {
+    const cases = [_]struct { text: []const u8, udp_in_error_count: u64 }{
+        .{ .text = snmp_text, .udp_in_error_count = 0 },
+        .{ .text = buildSnmpText("100 2 13 200 5 6 7 8 0"), .udp_in_error_count = 13 },
+        .{
+            .text = buildSnmpText("0 0 18446744073709551615 0 0 0 0 0 0"),
+            .udp_in_error_count = std.math.maxInt(u64),
+        },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.udp_in_error_count, parseSnmp(case.text));
+    }
+}
+
+test "parseSnmp when the text is cut" {
+    const udp_end = comptime std.mem.find(u8, snmp_text, "UdpLite:").?;
+    for (0..snmp_text.len) |size| {
+        const expected: ?u64 = if (size < udp_end) null else 0;
+        try std.testing.expectEqual(expected, parseSnmp(snmp_text[0..size]));
+    }
+}
+
+test "parseSnmp when a line is bad" {
+    for ([_][]const u8{
+        buildSnmpText("1 2"),
+        buildSnmpText("1 2 -1 4 5 6 7 8 9"),
+        buildSnmpText("1 2 01 4 5 6 7 8 9"),
+        buildSnmpText("1 2 18446744073709551616 4 5 6 7 8 9"),
+        snmp_lines_ip ++ "Udp: InDatagrams NoPorts InError OutDatagrams RcvbufErrors " ++
+            "SndbufErrors InCsumErrors IgnoredMulti MemErrors\nUdp: 1 2 3 4 5 6 7 8 9\n" ++
+            snmp_lines_udp_lite,
+        snmp_lines_ip ++ snmp_line_udp_names ++ snmp_lines_udp_lite,
+        snmp_lines_ip ++ snmp_lines_udp_lite,
+    }) |text| try std.testing.expectEqual(null, parseSnmp(text));
+}
+
+test "parseSnmp when the text is damaged" {
+    var generator = std.Random.DefaultPrng.init(42);
+    const random = generator.random();
+    for (0..10_000) |_| {
+        var text_buffer: [snmp_text.len]u8 = snmp_text.*;
+        for (0..random.intRangeAtMost(u32, 1, 8)) |_| {
+            text_buffer[random.uintLessThan(usize, text_buffer.len)] = random.int(u8);
+        }
+        _ = parseSnmp(&text_buffer);
+    }
+}
+
 fn buildLinkStats(values: anytype) LinkStats {
     var link_stats = std.mem.zeroes(LinkStats);
     inline for (comptime std.meta.fieldNames(@TypeOf(values))) |name| {
@@ -522,11 +635,21 @@ test "Network.fromSamples" {
             .rx_errors = 5,
             .tx_errors = 2,
             .rx_dropped = 10,
+            .tx_dropped = 3,
         }) },
     };
     const network = Network.fromSamples(&samples, .{
         .interface_name = "enp4s0",
-        .increase = buildLinkStats(.{ .rx_errors = 8, .tx_errors = 1, .rx_dropped = 6 }),
+        .link_stats_increase = buildLinkStats(.{
+            .rx_errors = 8,
+            .tx_errors = 1,
+            .rx_dropped = 6,
+            .tx_dropped = 4,
+        }),
+        .udp_in_error_count = 300,
+        .udp_in_error_count_increase = 60,
+        .packet_count_lost_dataplane = 1000,
+        .packet_count_lost_dataplane_increase = 500,
     });
     try std.testing.expectEqualDeep(Network{
         .interface_name = "enp4s0",
@@ -534,8 +657,10 @@ test "Network.fromSamples" {
         .send_bytes_per_second = 10_000,
         .error_count = 7,
         .error_count_increase = 8 + 1,
-        .drop_count = 10,
-        .drop_count_increase = 6,
+        .drop_count = 13,
+        .drop_count_increase = 10,
+        .packet_count_lost = 5 + 2 + 10 + 3 + 300 + 1000,
+        .packet_count_lost_increase = 8 + 1 + 6 + 4 + 60 + 500,
     }, network);
 }
 
@@ -551,7 +676,14 @@ test "Network.fromSamples when the window is full" {
             .tx_bytes = bytes,
         });
     }
-    const network = Network.fromSamples(&samples, .{ .interface_name = null, .increase = null });
+    const network = Network.fromSamples(&samples, .{
+        .interface_name = null,
+        .link_stats_increase = null,
+        .udp_in_error_count = null,
+        .udp_in_error_count_increase = null,
+        .packet_count_lost_dataplane = null,
+        .packet_count_lost_dataplane_increase = null,
+    });
     try std.testing.expectEqual(100_000_000, network.receive_bytes_per_second);
     try std.testing.expectEqual(100_000_000, network.send_bytes_per_second);
 }
@@ -573,7 +705,14 @@ test "Network.fromSamples when a rate is unknown" {
             buildBytesSample(.{ .time_ms = std.math.maxInt(u64), .rx_bytes = 1, .tx_bytes = 1 }),
         },
     }) |samples| {
-        const network = Network.fromSamples(samples, .{ .interface_name = null, .increase = null });
+        const network = Network.fromSamples(samples, .{
+            .interface_name = null,
+            .link_stats_increase = null,
+            .udp_in_error_count = null,
+            .udp_in_error_count_increase = null,
+            .packet_count_lost_dataplane = null,
+            .packet_count_lost_dataplane_increase = null,
+        });
         try std.testing.expectEqual(null, network.receive_bytes_per_second);
         try std.testing.expectEqual(null, network.send_bytes_per_second);
     }
@@ -582,7 +721,7 @@ test "Network.fromSamples when a rate is unknown" {
 test "Network.fromSamples when a count or increase is unknown" {
     const cases = [_]struct {
         link_stats: ?LinkStats,
-        increase: ?LinkStats,
+        link_stats_increase: ?LinkStats,
         error_count: ?u64,
         error_count_increase: ?u64,
         drop_count: ?u64,
@@ -590,7 +729,7 @@ test "Network.fromSamples when a count or increase is unknown" {
     }{
         .{
             .link_stats = null,
-            .increase = buildLinkStats(.{}),
+            .link_stats_increase = buildLinkStats(.{}),
             .error_count = null,
             .error_count_increase = null,
             .drop_count = null,
@@ -598,7 +737,7 @@ test "Network.fromSamples when a count or increase is unknown" {
         },
         .{
             .link_stats = buildLinkStats(.{ .rx_errors = 3, .tx_dropped = 4 }),
-            .increase = null,
+            .link_stats_increase = null,
             .error_count = 3,
             .error_count_increase = null,
             .drop_count = 4,
@@ -610,7 +749,7 @@ test "Network.fromSamples when a count or increase is unknown" {
                 .tx_errors = 1,
                 .rx_dropped = 1,
             }),
-            .increase = buildLinkStats(.{ .rx_dropped = 2 }),
+            .link_stats_increase = buildLinkStats(.{ .rx_dropped = 2 }),
             .error_count = null,
             .error_count_increase = null,
             .drop_count = 1,
@@ -627,11 +766,136 @@ test "Network.fromSamples when a count or increase is unknown" {
             .error_count_increase = case.error_count_increase,
             .drop_count = case.drop_count,
             .drop_count_increase = case.drop_count_increase,
+            .packet_count_lost = null,
+            .packet_count_lost_increase = null,
         };
         try std.testing.expectEqualDeep(expected, Network.fromSamples(&samples, .{
             .interface_name = "enp4s0",
-            .increase = case.increase,
+            .link_stats_increase = case.link_stats_increase,
+            .udp_in_error_count = null,
+            .udp_in_error_count_increase = null,
+            .packet_count_lost_dataplane = null,
+            .packet_count_lost_dataplane_increase = null,
         }));
+    }
+}
+
+test "Network.fromSamples when a lost packet source is unknown" {
+    const link_stats = buildLinkStats(.{ .rx_errors = 1 });
+    const cases = [_]struct {
+        link_stats: ?LinkStats,
+        udp_in_error_count: ?u64,
+        packet_count_lost_dataplane: ?u64,
+    }{
+        .{ .link_stats = null, .udp_in_error_count = 2, .packet_count_lost_dataplane = 4 },
+        .{ .link_stats = link_stats, .udp_in_error_count = null, .packet_count_lost_dataplane = 4 },
+        .{ .link_stats = link_stats, .udp_in_error_count = 2, .packet_count_lost_dataplane = null },
+    };
+    for (cases) |case| {
+        const samples = [_]NetworkSample{.{ .time_ms = 0, .link_stats = case.link_stats }};
+        const network = Network.fromSamples(&samples, .{
+            .interface_name = null,
+            .link_stats_increase = buildLinkStats(.{ .rx_errors = 8 }),
+            .udp_in_error_count = case.udp_in_error_count,
+            .udp_in_error_count_increase = 16,
+            .packet_count_lost_dataplane = case.packet_count_lost_dataplane,
+            .packet_count_lost_dataplane_increase = 32,
+        });
+        try std.testing.expectEqual(null, network.packet_count_lost);
+        try std.testing.expectEqual(null, network.packet_count_lost_increase);
+    }
+}
+
+test "Network.fromSamples when a lost packet increase is unknown" {
+    const link_stats_increase = buildLinkStats(.{ .rx_errors = 8 });
+    const cases = [_]struct {
+        link_stats_increase: ?LinkStats,
+        udp_in_error_count_increase: ?u64,
+        packet_count_lost_dataplane_increase: ?u64,
+    }{
+        .{
+            .link_stats_increase = null,
+            .udp_in_error_count_increase = 16,
+            .packet_count_lost_dataplane_increase = 32,
+        },
+        .{
+            .link_stats_increase = link_stats_increase,
+            .udp_in_error_count_increase = null,
+            .packet_count_lost_dataplane_increase = 32,
+        },
+        .{
+            .link_stats_increase = link_stats_increase,
+            .udp_in_error_count_increase = 16,
+            .packet_count_lost_dataplane_increase = null,
+        },
+    };
+    for (cases) |case| {
+        const samples = [_]NetworkSample{
+            .{ .time_ms = 0, .link_stats = buildLinkStats(.{ .rx_errors = 1 }) },
+        };
+        const network = Network.fromSamples(&samples, .{
+            .interface_name = null,
+            .link_stats_increase = case.link_stats_increase,
+            .udp_in_error_count = 2,
+            .udp_in_error_count_increase = case.udp_in_error_count_increase,
+            .packet_count_lost_dataplane = 4,
+            .packet_count_lost_dataplane_increase = case.packet_count_lost_dataplane_increase,
+        });
+        try std.testing.expectEqual(1 + 2 + 4, network.packet_count_lost);
+        try std.testing.expectEqual(null, network.packet_count_lost_increase);
+    }
+}
+
+test "Network.fromSamples when a lost packet sum overflows" {
+    const samples = [_]NetworkSample{
+        .{ .time_ms = 0, .link_stats = buildLinkStats(.{ .rx_errors = 1 }) },
+    };
+    const count_max = std.math.maxInt(u64);
+    const cases = [_]struct {
+        packet_count_lost_dataplane: u64,
+        packet_count_lost_dataplane_increase: u64,
+        packet_count_lost: ?u64,
+        packet_count_lost_increase: ?u64,
+    }{
+        .{
+            .packet_count_lost_dataplane = count_max - 1,
+            .packet_count_lost_dataplane_increase = 0,
+            .packet_count_lost = count_max,
+            .packet_count_lost_increase = 1,
+        },
+        .{
+            .packet_count_lost_dataplane = count_max,
+            .packet_count_lost_dataplane_increase = 0,
+            .packet_count_lost = null,
+            .packet_count_lost_increase = null,
+        },
+        .{
+            .packet_count_lost_dataplane = 0,
+            .packet_count_lost_dataplane_increase = count_max - 1,
+            .packet_count_lost = 1,
+            .packet_count_lost_increase = count_max,
+        },
+        .{
+            .packet_count_lost_dataplane = 0,
+            .packet_count_lost_dataplane_increase = count_max,
+            .packet_count_lost = 1,
+            .packet_count_lost_increase = null,
+        },
+    };
+    for (cases) |case| {
+        const network = Network.fromSamples(&samples, .{
+            .interface_name = null,
+            .link_stats_increase = buildLinkStats(.{ .rx_errors = 1 }),
+            .udp_in_error_count = 0,
+            .udp_in_error_count_increase = 0,
+            .packet_count_lost_dataplane = case.packet_count_lost_dataplane,
+            .packet_count_lost_dataplane_increase = case.packet_count_lost_dataplane_increase,
+        });
+        try std.testing.expectEqual(case.packet_count_lost, network.packet_count_lost);
+        try std.testing.expectEqual(
+            case.packet_count_lost_increase,
+            network.packet_count_lost_increase,
+        );
     }
 }
 
@@ -643,14 +907,22 @@ test "Network.fromSamples when the interface name is not printable" {
     for ([_][]const u8{ "eth!", "eth~" }) |interface_name| {
         const network = Network.fromSamples(&samples, .{
             .interface_name = interface_name,
-            .increase = null,
+            .link_stats_increase = null,
+            .udp_in_error_count = null,
+            .udp_in_error_count_increase = null,
+            .packet_count_lost_dataplane = null,
+            .packet_count_lost_dataplane_increase = null,
         });
         try std.testing.expectEqualStrings(interface_name, network.interface_name.?);
     }
     for ([_][]const u8{ "eth\x1F", "\x1Beth", "eth\x7F", "eth\x80" }) |interface_name| {
         const network = Network.fromSamples(&samples, .{
             .interface_name = interface_name,
-            .increase = null,
+            .link_stats_increase = null,
+            .udp_in_error_count = null,
+            .udp_in_error_count_increase = null,
+            .packet_count_lost_dataplane = null,
+            .packet_count_lost_dataplane_increase = null,
         });
         try std.testing.expectEqual(null, network.interface_name);
         // The name is only a label, so the counters stay known.
@@ -670,12 +942,16 @@ test "Network.fromSamples when an increase sum overflows" {
     for (cases) |case| {
         const network = Network.fromSamples(&samples, .{
             .interface_name = null,
-            .increase = buildLinkStats(.{
+            .link_stats_increase = buildLinkStats(.{
                 .rx_errors = case.increase_rx,
                 .tx_errors = 1,
                 .rx_dropped = case.increase_rx,
                 .tx_dropped = 1,
             }),
+            .udp_in_error_count = null,
+            .udp_in_error_count_increase = null,
+            .packet_count_lost_dataplane = null,
+            .packet_count_lost_dataplane_increase = null,
         });
         try std.testing.expectEqual(case.count_increase, network.error_count_increase);
         try std.testing.expectEqual(case.count_increase, network.drop_count_increase);
@@ -730,7 +1006,11 @@ test "Network.fromSamples when a counter goes down" {
     for (cases) |case| {
         const network = Network.fromSamples(case.samples, .{
             .interface_name = null,
-            .increase = null,
+            .link_stats_increase = null,
+            .udp_in_error_count = null,
+            .udp_in_error_count_increase = null,
+            .packet_count_lost_dataplane = null,
+            .packet_count_lost_dataplane_increase = null,
         });
         try std.testing.expectEqual(
             case.receive_bytes_per_second,

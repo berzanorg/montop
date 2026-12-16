@@ -361,6 +361,9 @@ const link_stats_later = network.parseNetDev(.{
     .interface_name = "enp4s0",
 }).?;
 
+const snmp_text = network.buildSnmpText("3108930759 1 0 267 0 0 0 0 0");
+const snmp_text_later = network.buildSnmpText("3108980698 1 7 267 0 0 0 0 0");
+
 fn buildCpuidLeaves(leaf_max: u32, brand: []const u8) [4]FakeCpuidLeaf {
     assert(brand.len <= cpu.brand_size_max);
     var text: [cpu.brand_size_max]u8 = @splat(0);
@@ -1304,6 +1307,7 @@ test "Sampler.sample" {
         .{ .path = disk_stat_path, .contents = disk_stat_text },
         .{ .path = "/proc/net/dev", .contents = net_dev_text },
         .{ .path = "/proc/pressure/cpu", .contents = cpu_pressure_text },
+        .{ .path = "/proc/net/snmp", .contents = snmp_text },
         .{ .path = "/proc/net/route", .contents = route_text },
         triedb_device_file,
         cpufreq_driver_file,
@@ -1331,6 +1335,7 @@ test "Sampler.sample" {
     try testing.expectEqual(disk_stat, first.disk_stat);
     try testing.expectEqualStrings("enp4s0", first.interface_name.?);
     try testing.expectEqual(link_stats, first.link_stats);
+    try testing.expectEqual(0, first.udp_in_error_count);
     const placeholders: cpu.FrequencyPlaceholders =
         .{ .scaling_min_freq = 1400000, .cpuinfo_min_freq = 600000 };
     try testing.expectEqual(placeholders, first.frequency_placeholders[0]);
@@ -1346,9 +1351,10 @@ test "Sampler.sample" {
     files[6].contents = disk_stat_text_later;
     files[7].contents = net_dev_text_later;
     files[8].contents = cpu_pressure_text_later;
+    files[9].contents = snmp_text_later;
     // The sampler reads the minimums only at startup.
-    files[12].contents = "1500000\n";
-    files[14].contents = "4500000\n";
+    files[13].contents = "1500000\n";
+    files[15].contents = "4500000\n";
     const second = harness.sample();
     try testing.expectEqual(proc_stat_later, second.proc_stat);
     try testing.expectEqual(455, second.thread_count);
@@ -1359,6 +1365,7 @@ test "Sampler.sample" {
     try testing.expectEqual(3, second.hugepage_count_free_1gib);
     try testing.expectEqual(disk_stat_later, second.disk_stat);
     try testing.expectEqual(link_stats_later, second.link_stats);
+    try testing.expectEqual(7, second.udp_in_error_count);
     try testing.expectEqual(4500000, second.cpu_frequencies_khz[0]);
     try testing.expectEqual(placeholders, second.frequency_placeholders[0]);
 }
