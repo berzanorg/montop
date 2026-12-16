@@ -8,6 +8,7 @@ const TerminalType = @import("terminal.zig").TerminalType;
 comptime {
     _ = @import("cli.zig");
     _ = @import("cpu.zig");
+    _ = @import("format.zig");
     _ = @import("history.zig");
     _ = @import("io.zig");
     _ = @import("io_linux.zig");
