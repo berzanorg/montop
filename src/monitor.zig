@@ -132,6 +132,8 @@ pub fn MonitorType(comptime IO: type) type {
                         assert(exit == null);
                         exit = monitor.completeLine(completion);
                     },
+                    // The monitor queues no signalfd or terminal operation.
+                    .signalfd_read, .terminal_read, .frame_write => unreachable,
                 }
             }
             unreachable;

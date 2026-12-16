@@ -25,8 +25,9 @@ comptime {
 pub const file_count_max = 178;
 
 /// This is the most operations in use at once.
-/// It is a read of each file, the inotify read, one socket request and the line's write.
-pub const operation_count_max = file_count_max + 3;
+/// It is a read of each file, the inotify read, one socket request, the signalfd read,
+/// the terminal read and one write, as a run writes either lines or frames.
+pub const operation_count_max = file_count_max + 5;
 
 /// This is the size of the submission queue.
 pub const submission_entry_count = 256;

@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const linux = std.os.linux;
 const constants = @import("constants.zig");
 const cpu = @import("cpu.zig");
 const triedb = @import("triedb.zig");
@@ -11,7 +12,11 @@ const IO = io_simulated.IO;
 const FakeFile = io_simulated.FakeFile;
 const FakeCpuidLeaf = io_simulated.FakeCpuidLeaf;
 const FakeServer = io_simulated.FakeServer;
+const FakeTerminal = io_simulated.FakeTerminal;
+const TerminalCall = io_simulated.TerminalCall;
 const DeviceNumber = @import("io.zig").DeviceNumber;
+const Dimensions = @import("io.zig").Dimensions;
+const Operation = @import("io.zig").Operation;
 const hwmon_count_max = @import("sampler.zig").hwmon_count_max;
 const cgroup_memory_stat_size_max = @import("sampler.zig").cgroup_memory_stat_size_max;
 const cgroup_open_try_count_max = @import("sampler.zig").cgroup_open_try_count_max;
@@ -28,6 +33,8 @@ const Exit = @import("monitor.zig").Exit;
 const Sampler = @import("sampler.zig").SamplerType(IO);
 const Connection = @import("connection.zig").ConnectionType(IO);
 const receive_count_max = @import("connection.zig").receive_count_max;
+const Terminal = @import("terminal.zig").TerminalType(IO);
+const Action = @import("terminal.zig").Action;
 const Simulator = @import("simulator.zig").Simulator;
 const Coverage = @import("simulator.zig").Coverage;
 const MonitorHarness = @import("simulator.zig").MonitorHarness;
@@ -1772,6 +1779,891 @@ test "Connection.complete when the server closes an idle connection" {
         try testing.expectEqual(null, harness.request());
         try expectMetrics(harness.request());
     }
+}
+
+/// These bytes switch to the alternate screen and hide the cursor.
+const enter_bytes = "\x1b[?1049h\x1b[?25l";
+
+/// These bytes end a half frame, reset the colors, show the cursor and leave the alternate screen.
+const restore_bytes = "\x18\x1b[?2026l\x1b[0m\x1b[?25h\x1b[?1049l";
+
+/// This is a terminal as a shell leaves it, after `stty min 0 time 5`.
+const termios_cooked: linux.termios = cooked: {
+    var termios = std.mem.zeroes(linux.termios);
+    termios.iflag = .{ .ICRNL = true, .IXON = true, .IUTF8 = true };
+    termios.oflag = .{ .OPOST = true, .ONLCR = true };
+    termios.cflag = .{ .CSIZE = .CS8, .CREAD = true };
+    termios.lflag = .{
+        .ISIG = true,
+        .ICANON = true,
+        .ECHO = true,
+        .ECHOE = true,
+        .ECHOK = true,
+        .IEXTEN = true,
+        .ECHOCTL = true,
+        .ECHOKE = true,
+    };
+    termios.cc[@backingInt(linux.V.INTR)] = 0x03;
+    termios.cc[@backingInt(linux.V.MIN)] = 0;
+    termios.cc[@backingInt(linux.V.TIME)] = 5;
+    break :cooked termios;
+};
+
+/// This is `termios_cooked` in raw mode, with every other bit kept.
+const termios_raw: linux.termios = raw: {
+    var termios = termios_cooked;
+    termios.iflag.IXON = false;
+    termios.oflag.OPOST = false;
+    termios.lflag.ISIG = false;
+    termios.lflag.ICANON = false;
+    termios.lflag.ECHO = false;
+    termios.cc[@backingInt(linux.V.MIN)] = 1;
+    termios.cc[@backingInt(linux.V.TIME)] = 0;
+    break :raw termios;
+};
+
+/// These are the calls of `restore`, in order.
+const restore_calls = [_]TerminalCall{
+    .cancel_sync,
+    .discard_terminal_output,
+    .write_terminal,
+    .write_termios,
+};
+
+/// This is the result of a request that `restore` ends.
+const result_canceled = io_simulated.result_canceled;
+
+/// This keeps the terminal and its buffers at the same address throughout a test.
+const TerminalHarness = struct {
+    io: IO,
+    terminal: Terminal,
+    output: std.Io.Writer,
+    output_buffer: [256]u8,
+
+    /// This fills the harness in place, as the fake kernel points to its writer.
+    fn init(
+        harness: *TerminalHarness,
+        terminal: FakeTerminal,
+        options: io_simulated.Options,
+    ) !void {
+        harness.output = .fixed(&harness.output_buffer);
+        harness.io = IO.init(&.{}, options);
+        harness.io.terminal = terminal;
+        harness.io.terminal.?.output = &harness.output;
+        return harness.terminal.init(&harness.io);
+    }
+
+    /// This restores the terminal, as its cancel ends the terminal read and a frame write.
+    /// Then the terminal can close.
+    fn deinit(harness: *TerminalHarness) void {
+        const io = &harness.io;
+        harness.terminal.restore(io);
+        assert(harness.drain() == null);
+        harness.terminal.deinit(io);
+        io.deinit();
+    }
+
+    /// This runs one tick as the loop will.
+    fn tick(harness: *TerminalHarness) ?Action {
+        harness.terminal.queue(&harness.io);
+        harness.io.submitAndWait(constants.tick_ms);
+        return harness.drain();
+    }
+
+    /// This takes every ready completion.
+    /// It returns the action that one of them gave.
+    fn drain(harness: *TerminalHarness) ?Action {
+        var action: ?Action = null;
+        // At most the terminal read, the signalfd read and a frame write are done, then none is.
+        for (0..4) |_| {
+            const completion = harness.io.take() orelse return action;
+            const completion_action =
+                harness.terminal.complete(&harness.io, completion) orelse continue;
+            // Each step of a test gives at most one action.
+            assert(action == null);
+            action = completion_action;
+        }
+        unreachable;
+    }
+};
+
+test "Terminal.init" {
+    const dimensions: Dimensions = .{ .row_count = 50, .column_count = 132 };
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{ .termios = termios_cooked, .dimensions = dimensions }, .{ .seed = 1 });
+    defer harness.deinit();
+    const io = &harness.io;
+
+    try testing.expectEqual(termios_raw, io.terminal.?.termios);
+    try testing.expectEqual(termios_cooked, harness.terminal.state.raw.termios_saved);
+    try testing.expectEqualStrings(enter_bytes, harness.output.buffered());
+    try testing.expectEqual(dimensions, harness.terminal.dimensions);
+    var signals = linux.sigemptyset();
+    for ([_]linux.SIG{
+        .HUP,  .INT,  .QUIT, .USR1, .USR2, .PIPE,  .ALRM,
+        .TERM, .CONT, .TSTP, .TTIN, .TTOU, .WINCH,
+    }) |signal| linux.sigaddset(&signals, signal);
+    try testing.expectEqual(signals, io.signalfd_mask);
+    // The reads wait for the first `queue`.
+    try testing.expectEqual(0, io.queued_count + io.running_count + io.completed_count);
+}
+
+test "Terminal.init when the process has no terminal" {
+    var io = IO.init(&.{}, .{ .seed = 1 });
+    var terminal: Terminal = undefined;
+
+    try testing.expectError(error.NoTerminal, terminal.init(&io));
+    try testing.expect(terminal.state == .normal);
+    // The signalfd is closed, so the check passes.
+    io.deinit();
+}
+
+test "Terminal.init when the terminal is in the background" {
+    var harness: TerminalHarness = undefined;
+    const terminal: FakeTerminal = .{ .termios = termios_cooked, .is_foreground = false };
+
+    try testing.expectError(error.NotForeground, harness.init(terminal, .{ .seed = 1 }));
+    try testing.expect(harness.terminal.state == .normal);
+    try testing.expectEqual(termios_cooked, harness.io.terminal.?.termios);
+    try testing.expectEqualStrings("", harness.output.buffered());
+    // Both files are closed, so the check passes.
+    harness.io.deinit();
+}
+
+test "Terminal.init when the enter bytes are not written whole" {
+    // The write takes only some bytes, or fails.
+    for ([_]io_simulated.Options{
+        .{ .seed = 1, .write_short = .always },
+        .{ .seed = 1, .write_fail = .always },
+    }) |options| {
+        var harness: TerminalHarness = undefined;
+        const terminal: FakeTerminal = .{ .termios = termios_cooked };
+
+        try testing.expectError(error.TerminalLost, harness.init(terminal, options));
+        try testing.expect(harness.terminal.state == .normal);
+        try testing.expectEqual(termios_cooked, harness.io.terminal.?.termios);
+        // Both files are closed, so the check passes.
+        harness.io.deinit();
+    }
+}
+
+test "Terminal.init when the terminal hangs up" {
+    // The calls of `init` read the foreground and the termios, write raw mode and the enter bytes,
+    // then read the size.
+    const enter_calls = [_]TerminalCall{ .write_termios, .write_terminal };
+    const cases = [_]struct { call_count_before_hang_up: u32, calls: []const TerminalCall }{
+        // The foreground cannot be told.
+        .{ .call_count_before_hang_up = 0, .calls = &.{} },
+        // The termios cannot be read.
+        .{ .call_count_before_hang_up = 1, .calls = &.{} },
+        // The enter bytes fail after raw mode, so `restore` runs.
+        .{ .call_count_before_hang_up = 3, .calls = &(enter_calls ++ restore_calls) },
+        // The size cannot be read after raw mode, so `restore` runs.
+        .{ .call_count_before_hang_up = 4, .calls = &(enter_calls ++ restore_calls) },
+    };
+    for (cases) |case| {
+        var call_buffer: [8]TerminalCall = undefined;
+        var calls: std.ArrayList(TerminalCall) = .initBuffer(&call_buffer);
+        var harness: TerminalHarness = undefined;
+        const terminal: FakeTerminal = .{
+            .call_count_before_hang_up = case.call_count_before_hang_up,
+            .calls = &calls,
+        };
+
+        try testing.expectError(error.TerminalLost, harness.init(terminal, .{ .seed = 1 }));
+        try testing.expect(harness.terminal.state == .normal);
+        try testing.expectEqualSlices(TerminalCall, case.calls, calls.items);
+        // Both files are closed, so the check passes.
+        harness.io.deinit();
+    }
+}
+
+test "Terminal.init when the signalfd cannot open" {
+    var harness: TerminalHarness = undefined;
+    const options: io_simulated.Options = .{ .seed = 1, .signalfd_open_fail = true };
+
+    const result = harness.init(.{ .termios = termios_cooked }, options);
+    try testing.expectError(error.SystemResources, result);
+    try testing.expect(harness.terminal.state == .normal);
+    try testing.expectEqual(termios_cooked, harness.io.terminal.?.termios);
+    try testing.expectEqualStrings("", harness.output.buffered());
+    // The terminal was never opened, so the check passes.
+    harness.io.deinit();
+}
+
+test "Terminal.deinit" {
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{}, .{ .seed = 1 });
+
+    harness.terminal.deinit(&harness.io);
+    // Both files are closed, so the check passes.
+    harness.io.deinit();
+}
+
+test "Terminal.deinit when the reads wait" {
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{}, .{ .seed = 1 });
+
+    try testing.expectEqual(null, harness.tick());
+    try testing.expectEqual(2, harness.io.running_count);
+    harness.terminal.deinit(&harness.io);
+    // Each file stays open with its read, which Linux cancels with the ring.
+    harness.io.deinit();
+}
+
+test "Terminal.queue" {
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{}, .{ .seed = 1 });
+    defer harness.deinit();
+    const io = &harness.io;
+
+    harness.terminal.queue(io);
+    try testing.expectEqual(2, io.queued_count);
+    try testing.expect(io.slots_pending.get(.terminal_read)[0]);
+    try testing.expect(io.slots_pending.get(.signalfd_read)[0]);
+    io.submit();
+    try testing.expectEqual(2, io.running_count);
+    // Both reads still wait, so a second queue adds nothing.
+    harness.terminal.queue(io);
+    try testing.expectEqual(0, io.queued_count);
+    try testing.expectEqual(2, io.running_count);
+}
+
+test "Terminal.queueFrame" {
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{}, .{ .seed = 1 });
+    defer harness.deinit();
+
+    harness.terminal.queueFrame(&harness.io, "frame");
+    try testing.expectEqualStrings("frame", harness.terminal.frame.writing);
+    try testing.expectEqual(null, harness.tick());
+    try testing.expect(harness.terminal.frame == .idle);
+    try testing.expectEqualStrings(enter_bytes ++ "frame", harness.output.buffered());
+}
+
+test "Terminal.queueFrame when the write is short" {
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{}, .{ .seed = 1 });
+    defer harness.deinit();
+    const io = &harness.io;
+    io.options.write_short = .always;
+
+    // The rest is queued at the completion, before the next `queue`.
+    harness.terminal.queueFrame(io, "frame");
+    io.submit();
+    try testing.expectEqual(null, harness.drain());
+    try testing.expectEqual(1, io.queued_count);
+    const written = harness.output.buffered()[enter_bytes.len..];
+    try testing.expectEqualStrings("frame"[written.len..], harness.terminal.frame.writing);
+    io.options.write_short = .never;
+    io.submit();
+    try testing.expectEqual(null, harness.drain());
+    try testing.expect(harness.terminal.frame == .idle);
+    try testing.expectEqualStrings(enter_bytes ++ "frame", harness.output.buffered());
+}
+
+test "Terminal.queueFrame when several writes are short" {
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{}, .{ .seed = 1 });
+    defer harness.deinit();
+    const io = &harness.io;
+    io.options.write_short = .always;
+
+    // Each write takes at least one byte, so 5 submits finish the frame without a wait.
+    const start_ms = io.readClockMs();
+    harness.terminal.queueFrame(io, "frame");
+    for (0.."frame".len) |_| {
+        io.submit();
+        try testing.expectEqual(null, harness.drain());
+    }
+    try testing.expect(harness.terminal.frame == .idle);
+    try testing.expectEqualStrings(enter_bytes ++ "frame", harness.output.buffered());
+    try testing.expectEqual(start_ms, io.readClockMs());
+}
+
+test "Terminal.queueFrame when the write moves no byte" {
+    // The write gives `EINTR` or `EAGAIN`, so the whole frame is queued again at once.
+    for ([_]io_simulated.Options{
+        .{ .seed = 1, .write_fail = .always },
+        .{ .seed = 1, .terminal_again = .always },
+    }) |options| {
+        var harness: TerminalHarness = undefined;
+        try harness.init(.{}, .{ .seed = 1 });
+        defer harness.deinit();
+        const io = &harness.io;
+
+        io.options = options;
+        harness.terminal.queueFrame(io, "frame");
+        io.submit();
+        try testing.expectEqual(null, harness.drain());
+        try testing.expectEqual(1, io.queued_count);
+        try testing.expectEqualStrings("frame", harness.terminal.frame.writing);
+        try testing.expectEqualStrings(enter_bytes, harness.output.buffered());
+        io.options = .{ .seed = 1 };
+        io.submit();
+        try testing.expectEqual(null, harness.drain());
+        try testing.expect(harness.terminal.frame == .idle);
+        try testing.expectEqualStrings(enter_bytes ++ "frame", harness.output.buffered());
+    }
+}
+
+test "Terminal.queueFrame when the terminal hangs up" {
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{}, .{ .seed = 1 });
+    defer harness.deinit();
+    const io = &harness.io;
+
+    // No read is armed, so only the write sees the hang up.
+    harness.terminal.queueFrame(io, "frame");
+    io.terminal.?.is_hung_up = true;
+    io.submit();
+    try testing.expectEqual(.terminal_lost, harness.drain());
+    try testing.expect(harness.terminal.frame == .idle);
+}
+
+test "Terminal.queueFrame when the write is slow" {
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{}, .{ .seed = 1, .terminal_write_slow = .always });
+    defer harness.deinit();
+    const io = &harness.io;
+
+    // The frame stays writing while the write waits, so the next frame is skipped.
+    harness.terminal.queueFrame(io, "frame");
+    io.submit();
+    try testing.expectEqual(null, harness.drain());
+    try testing.expectEqualStrings("frame", harness.terminal.frame.writing);
+    // Two ticks reach any time up to 2 ticks.
+    try testing.expectEqual(null, harness.tick());
+    try testing.expectEqual(null, harness.tick());
+    try testing.expect(harness.terminal.frame == .idle);
+    try testing.expectEqualStrings(enter_bytes ++ "frame", harness.output.buffered());
+}
+
+test "Terminal.complete" {
+    // A whole read of one key acts.
+    const cases = [_]struct { input: []const u8, action: Action }{
+        .{ .input = "q", .action = .quit },
+        .{ .input = "\x03", .action = .quit },
+        .{ .input = "\x0c", .action = .redraw },
+    };
+    for (cases) |case| {
+        var harness: TerminalHarness = undefined;
+        try harness.init(.{}, .{ .seed = 1 });
+        defer harness.deinit();
+
+        try testing.expectEqual(null, harness.tick());
+        harness.io.terminal.?.input = case.input;
+        try testing.expectEqual(case.action, harness.tick());
+        // Only an exit leaves raw mode.
+        try testing.expectEqual(case.action == .redraw, harness.terminal.state == .raw);
+    }
+}
+
+test "Terminal.complete when the bytes are not a key" {
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{}, .{ .seed = 1 });
+    defer harness.deinit();
+
+    harness.io.terminal.?.input = "qq";
+    try testing.expectEqual(null, harness.tick());
+    try testing.expectEqualStrings("", harness.io.terminal.?.input);
+    // The next tick reads again.
+    harness.io.terminal.?.input = "q";
+    try testing.expectEqual(.quit, harness.tick());
+}
+
+test "Terminal.complete when the read gives 0" {
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{}, .{ .seed = 1 });
+    defer harness.deinit();
+
+    try testing.expectEqual(null, harness.tick());
+    harness.io.terminal.?.is_hung_up = true;
+    try testing.expectEqual(.terminal_lost, harness.tick());
+}
+
+test "Terminal.complete when the read gives EIO" {
+    // The read fails in the background, then the foreground says what happened.
+    const cases = [_]struct { is_foreground: bool, is_hung_up: bool, action: Action }{
+        .{ .is_foreground = true, .is_hung_up = false, .action = .redraw },
+        .{ .is_foreground = false, .is_hung_up = false, .action = .not_foreground },
+        .{ .is_foreground = true, .is_hung_up = true, .action = .terminal_lost },
+    };
+    for (cases) |case| {
+        var harness: TerminalHarness = undefined;
+        try harness.init(.{}, .{ .seed = 1 });
+        defer harness.deinit();
+        const io = &harness.io;
+
+        try testing.expectEqual(null, harness.tick());
+        io.terminal.?.is_foreground = false;
+        io.terminal.?.input = "q";
+        io.submit();
+        io.terminal.?.is_foreground = case.is_foreground;
+        io.terminal.?.is_hung_up = case.is_hung_up;
+        try testing.expectEqual(case.action, harness.drain());
+    }
+}
+
+test "Terminal.complete when the read ends without a byte" {
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{}, .{ .seed = 1, .terminal_again = .always });
+    defer harness.deinit();
+    const io = &harness.io;
+
+    // The read gives `EAGAIN` at each tick.
+    for (0..2) |_| try testing.expectEqual(null, harness.tick());
+    try testing.expect(!io.slots_pending.get(.terminal_read)[0]);
+    // The next tick reads again.
+    io.options.terminal_again = .never;
+    try testing.expectEqual(null, harness.tick());
+    io.terminal.?.input = "q";
+    try testing.expectEqual(.quit, harness.tick());
+}
+
+test "Terminal.complete when the read is canceled" {
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{}, .{ .seed = 1 });
+    defer harness.deinit();
+    const io = &harness.io;
+
+    try testing.expectEqual(null, harness.tick());
+    io.cancelSync(harness.terminal.fd);
+    try testing.expectEqual(null, harness.drain());
+    try testing.expect(harness.terminal.state == .raw);
+    // The next tick reads again.
+    io.terminal.?.input = "q";
+    try testing.expectEqual(.quit, harness.tick());
+}
+
+test "Terminal.complete when the read fails" {
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{}, .{ .seed = 1 });
+    defer harness.deinit();
+    const io = &harness.io;
+
+    try testing.expectEqual(null, harness.tick());
+    io.terminal.?.input = "q";
+    io.submit();
+    // The fake kernel never runs out of memory, so the test sets the result.
+    var completion = io.take().?;
+    try testing.expectEqual(.terminal_read, completion.user_data.operation);
+    completion.result = -@as(i32, @backingInt(linux.E.NOMEM));
+    try testing.expectEqual(.terminal_lost, harness.terminal.complete(io, completion));
+}
+
+test "Terminal.complete when a signal comes" {
+    const cases = [_]struct { signal: linux.SIG, action: ?Action }{
+        .{ .signal = .TERM, .action = .quit },
+        .{ .signal = .INT, .action = .quit },
+        .{ .signal = .QUIT, .action = .quit },
+        .{ .signal = .USR1, .action = .quit },
+        .{ .signal = .USR2, .action = .quit },
+        .{ .signal = .ALRM, .action = .quit },
+        .{ .signal = .HUP, .action = .terminal_lost },
+        .{ .signal = .WINCH, .action = .redraw },
+        .{ .signal = .CONT, .action = .redraw },
+        .{ .signal = .TSTP, .action = null },
+        .{ .signal = .TTIN, .action = null },
+        .{ .signal = .TTOU, .action = null },
+        .{ .signal = .PIPE, .action = null },
+    };
+    for (cases) |case| {
+        var harness: TerminalHarness = undefined;
+        try harness.init(.{}, .{ .seed = 1 });
+        defer harness.deinit();
+
+        try testing.expectEqual(null, harness.tick());
+        linux.sigaddset(&harness.io.signals_pending, case.signal);
+        try testing.expectEqual(case.action, harness.tick());
+        // Only an exit leaves raw mode.
+        const is_exit = case.action != null and case.action != .redraw;
+        try testing.expectEqual(!is_exit, harness.terminal.state == .raw);
+    }
+}
+
+test "Terminal.complete when two signals come" {
+    // The lower number comes first.
+    // The first exit wins.
+    // A signal that does nothing keeps the action of the other.
+    const cases = [_]struct { signals: [2]linux.SIG, action: Action, output: []const u8 }{
+        .{
+            .signals = .{ .TERM, .HUP },
+            .action = .terminal_lost,
+            .output = enter_bytes ++ restore_bytes,
+        },
+        .{
+            .signals = .{ .TERM, .PIPE },
+            .action = .quit,
+            .output = enter_bytes ++ restore_bytes,
+        },
+        .{
+            .signals = .{ .CONT, .WINCH },
+            .action = .redraw,
+            .output = enter_bytes ++ enter_bytes,
+        },
+        .{
+            .signals = .{ .CONT, .TTOU },
+            .action = .redraw,
+            .output = enter_bytes ++ enter_bytes,
+        },
+    };
+    for (cases) |case| {
+        var harness: TerminalHarness = undefined;
+        try harness.init(.{}, .{ .seed = 1 });
+        defer harness.deinit();
+
+        try testing.expectEqual(null, harness.tick());
+        for (case.signals) |signal| linux.sigaddset(&harness.io.signals_pending, signal);
+        try testing.expectEqual(case.action, harness.tick());
+        try testing.expectEqualStrings(case.output, harness.output.buffered());
+    }
+}
+
+test "Terminal.complete when more signals come than one read takes" {
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{}, .{ .seed = 1 });
+    defer harness.deinit();
+    const io = &harness.io;
+
+    // One read takes the 4 lowest, which do nothing, so the resize waits for the next read.
+    try testing.expectEqual(null, harness.tick());
+    for ([_]linux.SIG{ .PIPE, .TSTP, .TTIN, .TTOU, .WINCH }) |signal| {
+        linux.sigaddset(&io.signals_pending, signal);
+    }
+    try testing.expectEqual(null, harness.tick());
+    try testing.expectEqual(.redraw, harness.tick());
+}
+
+test "Terminal.complete when the signalfd read fails" {
+    // After a failed read, the next `queue` reads again.
+    for ([_]linux.E{ .AGAIN, .CANCELED }) |errno| {
+        var harness: TerminalHarness = undefined;
+        try harness.init(.{}, .{ .seed = 1 });
+        defer harness.deinit();
+        const io = &harness.io;
+
+        try testing.expectEqual(null, harness.tick());
+        linux.sigaddset(&io.signals_pending, .TSTP);
+        io.submit();
+        // The fake gives these results only to the terminal, so the test sets the result.
+        var completion = io.take().?;
+        try testing.expectEqual(.signalfd_read, completion.user_data.operation);
+        completion.result = -@as(i32, @backingInt(errno));
+        try testing.expectEqual(null, harness.terminal.complete(io, completion));
+        harness.terminal.queue(io);
+        linux.sigaddset(&io.signals_pending, .USR1);
+        io.submit();
+        try testing.expectEqual(.quit, harness.drain());
+    }
+}
+
+test "Terminal.complete when the frame write is canceled" {
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{}, .{ .seed = 1, .terminal_again = .always });
+    defer harness.deinit();
+    const io = &harness.io;
+
+    harness.terminal.queueFrame(io, "frame");
+    io.submit();
+    // The test sets `ECANCELED` on a write that `terminal_again` ended with no byte moved.
+    var completion = io.take().?;
+    try testing.expectEqual(.frame_write, completion.user_data.operation);
+    completion.result = result_canceled;
+    try testing.expectEqual(null, harness.terminal.complete(io, completion));
+    try testing.expectEqual(1, io.queued_count);
+    try testing.expectEqualStrings("frame", harness.terminal.frame.writing);
+    io.options = .{ .seed = 1 };
+    io.submit();
+    try testing.expectEqual(null, harness.drain());
+    try testing.expect(harness.terminal.frame == .idle);
+    try testing.expectEqualStrings(enter_bytes ++ "frame", harness.output.buffered());
+}
+
+test "Terminal.complete when the window is resized" {
+    // No `SIGWINCH` comes in the background, so a continue reads the size too.
+    for ([_]linux.SIG{ .WINCH, .CONT }) |signal| {
+        var harness: TerminalHarness = undefined;
+        try harness.init(.{}, .{ .seed = 1 });
+        defer harness.deinit();
+        const io = &harness.io;
+
+        const dimensions: Dimensions = .{ .row_count = 50, .column_count = 132 };
+        try testing.expectEqual(null, harness.tick());
+        io.terminal.?.dimensions = dimensions;
+        linux.sigaddset(&io.signals_pending, signal);
+        try testing.expectEqual(.redraw, harness.tick());
+        try testing.expectEqual(dimensions, harness.terminal.dimensions);
+    }
+}
+
+test "Terminal.complete when the size cannot be read" {
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{}, .{ .seed = 1 });
+    defer harness.deinit();
+    const io = &harness.io;
+
+    try testing.expectEqual(null, harness.tick());
+    linux.sigaddset(&io.signals_pending, .WINCH);
+    io.submit();
+    // The terminal hangs up after the signal and before the size is read.
+    io.terminal.?.is_hung_up = true;
+    try testing.expectEqual(.terminal_lost, harness.drain());
+}
+
+test "Terminal.complete when the process continues in the foreground" {
+    // The shell leaves the terminal raw, or cooked with a setting changed.
+    const termios_changed: linux.termios = changed: {
+        var termios = termios_cooked;
+        termios.iflag.IUTF8 = false;
+        break :changed termios;
+    };
+    for ([_]linux.termios{ termios_raw, termios_changed }) |termios_stopped| {
+        var harness: TerminalHarness = undefined;
+        try harness.init(.{ .termios = termios_cooked }, .{ .seed = 1 });
+        defer harness.deinit();
+        const io = &harness.io;
+
+        try testing.expectEqual(null, harness.tick());
+        io.terminal.?.termios = termios_stopped;
+        linux.sigaddset(&io.signals_pending, .CONT);
+        try testing.expectEqual(.redraw, harness.tick());
+        // Raw mode comes from the termios saved at `init`, not from the one the shell left.
+        try testing.expectEqual(termios_raw, io.terminal.?.termios);
+        try testing.expectEqualStrings(enter_bytes ++ enter_bytes, harness.output.buffered());
+        harness.terminal.restore(io);
+        try testing.expectEqual(termios_cooked, io.terminal.?.termios);
+    }
+}
+
+test "Terminal.complete when the process continues in the background" {
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{}, .{ .seed = 1 });
+    defer harness.deinit();
+    const io = &harness.io;
+
+    try testing.expectEqual(null, harness.tick());
+    io.terminal.?.is_foreground = false;
+    linux.sigaddset(&io.signals_pending, .CONT);
+    try testing.expectEqual(.not_foreground, harness.tick());
+}
+
+test "Terminal.complete when the enter bytes fail after a continue" {
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{}, .{ .seed = 1 });
+    defer harness.deinit();
+    const io = &harness.io;
+
+    try testing.expectEqual(null, harness.tick());
+    io.options.write_fail = .always;
+    linux.sigaddset(&io.signals_pending, .CONT);
+    try testing.expectEqual(.terminal_lost, harness.tick());
+}
+
+test "Terminal.complete when it returns an exit" {
+    // Each row is one way to exit that restores the terminal before the return.
+    const Cause = union(enum) {
+        input: []const u8,
+        signal: linux.SIG,
+        read_hang_up,
+        read_in_background,
+        frame_write_hang_up,
+        continue_in_background,
+    };
+    const cases = [_]struct { cause: Cause, action: Action }{
+        .{ .cause = .{ .input = "q" }, .action = .quit },
+        .{ .cause = .{ .input = "\x03" }, .action = .quit },
+        .{ .cause = .{ .signal = .TERM }, .action = .quit },
+        .{ .cause = .{ .signal = .INT }, .action = .quit },
+        .{ .cause = .{ .signal = .QUIT }, .action = .quit },
+        .{ .cause = .{ .signal = .USR1 }, .action = .quit },
+        .{ .cause = .{ .signal = .USR2 }, .action = .quit },
+        .{ .cause = .{ .signal = .ALRM }, .action = .quit },
+        .{ .cause = .{ .signal = .HUP }, .action = .terminal_lost },
+        .{ .cause = .read_hang_up, .action = .terminal_lost },
+        .{ .cause = .read_in_background, .action = .not_foreground },
+        .{ .cause = .frame_write_hang_up, .action = .terminal_lost },
+        .{ .cause = .continue_in_background, .action = .not_foreground },
+    };
+    for (cases) |case| {
+        var call_buffer: [4]TerminalCall = undefined;
+        var calls: std.ArrayList(TerminalCall) = .initBuffer(&call_buffer);
+        var harness: TerminalHarness = undefined;
+        try harness.init(.{ .termios = termios_cooked }, .{ .seed = 1 });
+        defer harness.deinit();
+        const io = &harness.io;
+        const terminal = &io.terminal.?;
+
+        // The frame write is alone, so only it sees the hang up.
+        if (case.cause == .frame_write_hang_up) {
+            harness.terminal.queueFrame(io, "frame");
+        } else {
+            try testing.expectEqual(null, harness.tick());
+        }
+        switch (case.cause) {
+            .input => |input| terminal.input = input,
+            .signal => |signal| linux.sigaddset(&io.signals_pending, signal),
+            .read_hang_up, .frame_write_hang_up => terminal.is_hung_up = true,
+            // A byte wakes the read, which fails in the background.
+            .read_in_background => {
+                terminal.is_foreground = false;
+                terminal.input = "q";
+            },
+            .continue_in_background => {
+                terminal.is_foreground = false;
+                linux.sigaddset(&io.signals_pending, .CONT);
+            },
+        }
+        io.submit();
+        terminal.calls = &calls;
+        try testing.expectEqual(case.action, harness.drain());
+        try testing.expect(harness.terminal.state == .normal);
+        try testing.expectEqualSlices(TerminalCall, &restore_calls, calls.items);
+        // A hung up terminal takes no byte and no termios.
+        if (terminal.is_hung_up) continue;
+        try testing.expectEqual(termios_cooked, terminal.termios);
+        try testing.expect(std.mem.endsWith(u8, harness.output.buffered(), restore_bytes));
+    }
+}
+
+test "Terminal.complete when a read is done before the restore" {
+    const Cause = union(enum) { input: []const u8, signal: linux.SIG };
+    const cases = [_]struct { cause: Cause, operation: Operation }{
+        .{ .cause = .{ .input = "q" }, .operation = .terminal_read },
+        .{ .cause = .{ .signal = .CONT }, .operation = .signalfd_read },
+    };
+    for (cases) |case| {
+        var harness: TerminalHarness = undefined;
+        try harness.init(.{ .termios = termios_cooked }, .{ .seed = 1 });
+        defer harness.deinit();
+        const io = &harness.io;
+
+        try testing.expectEqual(null, harness.tick());
+        switch (case.cause) {
+            .input => |input| io.terminal.?.input = input,
+            .signal => |signal| linux.sigaddset(&io.signals_pending, signal),
+        }
+        io.submit();
+        harness.terminal.restore(io);
+        // The read that is done before the restore is handled after it, so it does nothing.
+        var read_done_count: u32 = 0;
+        // At most the two reads are done.
+        for (0..2) |_| {
+            const completion = io.take() orelse break;
+            if (completion.user_data.operation == case.operation) {
+                try testing.expect(completion.result > 0);
+                read_done_count += 1;
+            }
+            try testing.expectEqual(null, harness.terminal.complete(io, completion));
+        }
+        try testing.expectEqual(1, read_done_count);
+        try testing.expectEqual(termios_cooked, io.terminal.?.termios);
+        try testing.expectEqualStrings(enter_bytes ++ restore_bytes, harness.output.buffered());
+    }
+}
+
+test "Terminal.restore" {
+    var call_buffer: [4]TerminalCall = undefined;
+    var calls: std.ArrayList(TerminalCall) = .initBuffer(&call_buffer);
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{ .termios = termios_cooked }, .{ .seed = 1 });
+    defer harness.deinit();
+    const io = &harness.io;
+    io.terminal.?.calls = &calls;
+
+    harness.terminal.restore(io);
+    try testing.expect(harness.terminal.state == .normal);
+    try testing.expectEqualSlices(TerminalCall, &restore_calls, calls.items);
+    try testing.expectEqual(termios_cooked, io.terminal.?.termios);
+    try testing.expectEqualStrings(enter_bytes ++ restore_bytes, harness.output.buffered());
+}
+
+test "Terminal.restore when it runs twice" {
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{ .termios = termios_cooked }, .{ .seed = 1 });
+    defer harness.deinit();
+    const io = &harness.io;
+
+    harness.terminal.restore(io);
+    // The second call leaves a change that another program made.
+    io.terminal.?.termios = termios_raw;
+    harness.terminal.restore(io);
+    try testing.expectEqual(termios_raw, io.terminal.?.termios);
+    try testing.expectEqualStrings(enter_bytes ++ restore_bytes, harness.output.buffered());
+}
+
+test "Terminal.restore when the terminal is normal" {
+    var io = IO.init(&.{}, .{ .seed = 1 });
+    defer io.deinit();
+    // Only the state is set, as before `init`.
+    var terminal: Terminal = undefined;
+    terminal.state = .normal;
+
+    // The fake kernel has no terminal, so any call on it would fail an assert.
+    terminal.restore(&io);
+    try testing.expect(terminal.state == .normal);
+}
+
+test "Terminal.restore when the terminal hangs up" {
+    var call_buffer: [4]TerminalCall = undefined;
+    var calls: std.ArrayList(TerminalCall) = .initBuffer(&call_buffer);
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{ .termios = termios_cooked }, .{ .seed = 1 });
+    defer harness.deinit();
+    const io = &harness.io;
+    io.terminal.?.calls = &calls;
+
+    try testing.expectEqual(null, harness.tick());
+    io.terminal.?.is_hung_up = true;
+    // Each step runs and fails.
+    // The cancel ends the read.
+    harness.terminal.restore(io);
+    try testing.expect(harness.terminal.state == .normal);
+    try testing.expectEqualSlices(TerminalCall, &restore_calls, calls.items);
+    try testing.expectEqual(termios_raw, io.terminal.?.termios);
+    try testing.expectEqualStrings(enter_bytes, harness.output.buffered());
+    const completion = io.take().?;
+    try testing.expectEqual(result_canceled, completion.result);
+    try testing.expectEqual(null, harness.terminal.complete(io, completion));
+}
+
+test "Terminal.restore when the restore write is short" {
+    var call_buffer: [4]TerminalCall = undefined;
+    var calls: std.ArrayList(TerminalCall) = .initBuffer(&call_buffer);
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{ .termios = termios_cooked }, .{ .seed = 1 });
+    defer harness.deinit();
+    const io = &harness.io;
+    io.terminal.?.calls = &calls;
+    io.options.write_short = .always;
+
+    // The termios is written back after a short write too.
+    harness.terminal.restore(io);
+    try testing.expectEqualSlices(TerminalCall, &restore_calls, calls.items);
+    try testing.expectEqual(termios_cooked, io.terminal.?.termios);
+    const restore_written = harness.output.buffered()[enter_bytes.len..];
+    try testing.expect(restore_written.len < restore_bytes.len);
+    try testing.expectEqualStrings(restore_bytes[0..restore_written.len], restore_written);
+}
+
+test "Terminal.restore when a terminal read and a frame write wait" {
+    var harness: TerminalHarness = undefined;
+    try harness.init(.{}, .{ .seed = 1, .terminal_write_slow = .always });
+    defer harness.deinit();
+    const io = &harness.io;
+
+    try testing.expectEqual(null, harness.tick());
+    harness.terminal.queueFrame(io, "frame");
+    io.submit();
+    harness.terminal.restore(io);
+    // Both end at once, so no frame byte comes after the restore bytes.
+    for (0..2) |_| {
+        const completion = io.take().?;
+        try testing.expectEqual(result_canceled, completion.result);
+        try testing.expectEqual(null, harness.terminal.complete(io, completion));
+    }
+    try testing.expect(harness.terminal.frame == .idle);
+    try testing.expectEqualStrings(enter_bytes ++ restore_bytes, harness.output.buffered());
 }
 
 test "Monitor.init" {

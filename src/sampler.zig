@@ -681,8 +681,8 @@ pub fn SamplerType(comptime IO: type) type {
             switch (completion.user_data.operation) {
                 .file_read => sampler.completeFile(io, completion),
                 .inotify_read => sampler.completeInotify(io, completion),
-                // The sampler queues only reads.
-                .socket, .line_write => unreachable,
+                // The sampler queues only file reads and inotify reads.
+                .signalfd_read, .terminal_read, .socket, .line_write, .frame_write => unreachable,
             }
         }
 
