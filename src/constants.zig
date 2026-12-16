@@ -1,4 +1,4 @@
-//! These are the limits that several files use.
+//! These are the limits and scales that several files use.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -47,3 +47,6 @@ pub const uptime_lag_ms_max = 1_000;
 
 /// This is the largest metrics response, three times the 85 KB of monad-bft 0.16.5.
 pub const response_size_max = 256 * 1024;
+
+/// This makes every percent keep 2 decimals, so 9963 means 99.63 %.
+pub const percent_scale = 2;

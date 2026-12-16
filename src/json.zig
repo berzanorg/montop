@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const constants = @import("constants.zig");
 const cpu = @import("cpu.zig");
 const metrics = @import("metrics.zig");
 const network = @import("network.zig");
@@ -74,10 +75,10 @@ fn writeObject(writer: *std.Io.Writer, object: anytype) std.Io.Writer.Error!void
         Node => .{
             .block_time_ms = node.block_time_ms_scale,
             .transactions_per_second = node.transactions_per_second_scale,
-            .round_percent_vote = node.percent_scale,
-            .round_percent_timeout = node.percent_scale,
-            .round_percent_leader = node.percent_scale,
-            .stake_percent = node.percent_scale,
+            .round_percent_vote = constants.percent_scale,
+            .round_percent_timeout = constants.percent_scale,
+            .round_percent_leader = constants.percent_scale,
+            .stake_percent = constants.percent_scale,
         },
         else => .{},
     };

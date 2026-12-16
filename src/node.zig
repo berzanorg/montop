@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const constants = @import("constants.zig");
 const stdx = @import("stdx.zig");
 const metrics = @import("metrics.zig");
 const Metric = metrics.Metric;
@@ -12,9 +13,6 @@ pub const block_time_ms_scale = 1;
 
 /// This makes 13333 mean 1333.3 transactions per second.
 pub const transactions_per_second_scale = 1;
-
-/// This makes 9963 mean 99.63 %.
-pub const percent_scale = 2;
 
 /// This holds the node's values, `null` when unknown, too big for its type, or for the other role.
 /// Each `_count` with an `_increase` is a total since the node started.
@@ -84,6 +82,8 @@ pub const Node = struct {
             .values = options.increase.values,
             .present = options.increase.present.intersectWith(now.present),
         };
+        // Basis points are already hundredths of a percent, so `stake_percent` needs no scaling.
+        comptime assert(constants.percent_scale == 2);
         var node: Node = .{
             .role = role,
             .status = status,
@@ -138,7 +138,6 @@ pub const Node = struct {
                 now,
                 .monad_state_vote_delay_ready_after_timer_start_p99_ms,
             ),
-            // Basis points are already hundredths of a percent.
             .stake_percent = narrow(u16, now.get(.monad_state_node_state_self_stake_bps)),
             .txpool_transaction_count = now.get(.monad_bft_txpool_pool_tracked_txs),
             .txpool_drop_count_pool_full = now.get(.monad_bft_txpool_pool_drop_pool_full),
@@ -271,7 +270,7 @@ fn calculateRoundPercent(now: *const Metrics, metric: Metric) ?u64 {
     // Monad does not count the node's first round (`monad-consensus/src/pacemaker.rs`).
     const round_count = @as(u128, qc_count) + tc_count + 1;
     if (part > round_count) return null;
-    const hundred_percent = comptime 100 * std.math.pow(u128, 10, percent_scale);
+    const hundred_percent = comptime 100 * std.math.pow(u128, 10, constants.percent_scale);
     const percent = part * hundred_percent / round_count;
     assert(percent <= hundred_percent);
     return @intCast(percent);
