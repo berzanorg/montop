@@ -496,7 +496,7 @@ pub fn SamplerType(comptime IO: type) type {
         }
 
         /// This returns the file of a kind with one file.
-        pub fn getFile(sampler: *Sampler, comptime kind: FileKind) *File {
+        fn getFile(sampler: *Sampler, comptime kind: FileKind) *File {
             comptime assert(kind.count() == 1);
             return &sampler.files[comptime kind.calculateSlotFirst()];
         }
@@ -508,7 +508,7 @@ pub fn SamplerType(comptime IO: type) type {
         }
 
         /// This returns the files of a unit, in the order of `CgroupFileKind`.
-        pub fn getFilesForUnit(sampler: *Sampler, unit: Unit) *[CgroupFileKind.count]File {
+        fn getFilesForUnit(sampler: *Sampler, unit: Unit) *[CgroupFileKind.count]File {
             return sampler.files[calculateSlotFirstForUnit(unit)..][0..CgroupFileKind.count];
         }
 

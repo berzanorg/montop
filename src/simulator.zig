@@ -62,7 +62,7 @@ const missing_tick_count_max = 2 * cgroup_open_try_count_max;
 /// The third is a spare.
 const free_deadline_count_max = 3;
 
-const proc_stat_slot = 0;
+pub const proc_stat_slot = 0;
 const proc_stat_row = 0;
 const route_row = proc_stat_row + 1;
 const net_dev_row = route_row + 1;
@@ -272,8 +272,6 @@ pub const Simulator = struct {
             if (random.boolean()) simulator.startUnit(unit, false);
         }
         simulator.harness.init(&simulator.files, drawFaultOptions(random));
-        const sampler = &simulator.harness.monitor.sampler;
-        assert(sampler.getFile(.proc_stat) == &sampler.files[proc_stat_slot]);
         simulator.replace_count_opened = simulator.files[proc_stat_row].replace_count;
     }
 

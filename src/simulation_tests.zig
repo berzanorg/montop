@@ -42,6 +42,7 @@ const metrics_body = @import("simulator.zig").metrics_body;
 const metrics_response_text = @import("simulator.zig").metrics_response_text;
 const response_text_not_found = @import("simulator.zig").response_text_not_found;
 const Command = @import("simulator.zig").Command;
+const proc_stat_slot = @import("simulator.zig").proc_stat_slot;
 const testing = std.testing;
 
 /// Together the seeds reach every case that `Simulator.step` counts.
@@ -960,6 +961,10 @@ fn testStopUnit(rows: *[4]FakeFile) void {
     for (rows) |*row| row.contents = null;
 }
 
+fn getFilesForUnit(sampler: *Sampler, unit: Unit) *[CgroupFileKind.count]Sampler.File {
+    return sampler.files[Sampler.calculateSlotFirstForUnit(unit)..][0..CgroupFileKind.count];
+}
+
 test "Sampler.queue when a read is still running" {
     var files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
     var harness: SamplerHarness = undefined;
@@ -968,7 +973,7 @@ test "Sampler.queue when a read is still running" {
 
     // Only a wait moves the clock, so the slow read is still running at the next tick.
     // The fake kernel asserts that the file is not queued twice.
-    const file = harness.sampler.getFile(.proc_stat);
+    const file = &harness.sampler.files[proc_stat_slot];
     try testing.expectEqual(null, harness.sample().proc_stat);
     try testing.expect(file.state == .reading);
     try testing.expectEqual(null, harness.sample().proc_stat);
@@ -1112,7 +1117,7 @@ test "Sampler.queue when a file is missing" {
         // The first tick sees the event.
         for (0..1 + case.try_count_failed) |_| {
             try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
-            for (harness.sampler.getFilesForUnit(.monad_bft)) |file| {
+            for (getFilesForUnit(&harness.sampler, .monad_bft)) |file| {
                 try testing.expect(file.state == .closed);
             }
         }
@@ -1199,7 +1204,7 @@ test "Sampler.complete when the read is from an earlier tick" {
     defer harness.deinit();
 
     // With one read queued, the kernel takes none.
-    const file = harness.sampler.getFile(.proc_stat);
+    const file = &harness.sampler.files[proc_stat_slot];
     try testing.expectEqual(null, harness.sample().proc_stat);
     try testing.expect(file.state == .reading);
     // The last tick's read is done at this submit.
@@ -1221,12 +1226,12 @@ test "Sampler.complete when a read fails" {
     // The failed read also closes the unit's files that read well.
     files[4].contents = null;
     try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
-    for (harness.sampler.getFilesForUnit(.monad_bft)) |file| {
+    for (getFilesForUnit(&harness.sampler, .monad_bft)) |file| {
         try testing.expect(file.state == .closed);
     }
     // The one open try at the next deadline fails, so no file stays open.
     try testing.expectEqual(null, harness.sample().services.get(.monad_bft));
-    for (harness.sampler.getFilesForUnit(.monad_bft)) |file| {
+    for (getFilesForUnit(&harness.sampler, .monad_bft)) |file| {
         try testing.expect(file.state == .closed);
     }
     // The failed read gave only that one try, so the file that comes back stays unread.
@@ -1242,7 +1247,7 @@ test "Sampler.complete when a read fails while a sibling read runs" {
 
     // The three reads of the first tick are slow. A wait ends the earliest.
     _ = harness.sample();
-    const unit_files = harness.sampler.getFilesForUnit(.monad_bft);
+    const unit_files = getFilesForUnit(&harness.sampler, .monad_bft);
     const done_index = done: for (0..2) |_| {
         harness.io.submitAndWait(constants.tick_ms);
         harness.drain();
