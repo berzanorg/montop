@@ -18,6 +18,7 @@ comptime {
     _ = @import("network.zig");
     _ = @import("node.zig");
     _ = @import("report.zig");
+    _ = @import("screen.zig");
     _ = @import("service.zig");
     _ = @import("simulation_tests.zig");
     _ = @import("stdx.zig");
