@@ -165,7 +165,10 @@ fn calculateCpuBusyCount(samples: []const ServiceSample) ?u32 {
         .scale = cpu.busy_count_scale,
     }) orelse return null;
     // One busy CPU uses 1,000,000 µs of CPU time per second.
-    return std.math.cast(u32, busy_us_per_second / std.time.us_per_s);
+    const busy_count = busy_us_per_second / std.time.us_per_s;
+    // A slow read can inflate the count, so it is capped at all CPUs of the largest machine.
+    const busy_count_max = cpu.cpu_count_max * comptime std.math.pow(u32, 10, cpu.busy_count_scale);
+    return @min(busy_count, busy_count_max);
 }
 
 /// This is the anonymous, shared, kernel, and socket memory, without the reclaimable slab.
@@ -633,10 +636,15 @@ test "Service.fromSamples when the busy count has a third decimal" {
     try std.testing.expectEqual(85, service.cpu_busy_count);
 }
 
-test "Service.fromSamples when the busy count is too big" {
-    const cases = [_]struct { usage_usec: u64, cpu_busy_count: ?u32 }{
-        .{ .usage_usec = 4_294_967_295_999, .cpu_busy_count = std.math.maxInt(u32) },
-        .{ .usage_usec = 4_294_967_296_000, .cpu_busy_count = null },
+test "Service.fromSamples when the busy count is at a limit" {
+    comptime assert(cpu.cpu_count_max == 128);
+    comptime assert(cpu.busy_count_scale == 3);
+    // One second at the cap of 128 busy CPUs is 128,000,000 µs of CPU time.
+    const cases = [_]struct { usage_usec: u64, cpu_busy_count: u32 }{
+        .{ .usage_usec = 127_999_999, .cpu_busy_count = 127_999 },
+        .{ .usage_usec = 128_000_000, .cpu_busy_count = 128_000 },
+        .{ .usage_usec = 128_001_000, .cpu_busy_count = 128_000 },
+        .{ .usage_usec = (std.math.maxInt(u32) + 1) * 1000, .cpu_busy_count = 128_000 },
     };
     for (cases) |case| {
         const samples = [_]ServiceSample{
