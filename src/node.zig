@@ -18,7 +18,7 @@ pub const percent_scale = 2;
 
 /// This holds the node's values, `null` when unknown, too big for its type, or for the other role.
 /// Each `_count` with an `_increase` is a total since the node started.
-/// Each `_increase` is its count's growth since it was first read or last reset.
+/// Each `_increase` is its count's growth in this session, summed across resets.
 pub const Node = struct {
     role: ?Role,
     status: ?Status,
@@ -67,9 +67,9 @@ pub const Node = struct {
         assert(@sizeOf(Node) == 528);
     }
 
-    /// This compares the response with older ones for rates and increases.
+    /// This compares the response with older ones for rates.
     pub fn fromMetrics(response: *const metrics.Response, options: struct {
-        baseline: *const Metrics,
+        increase: *const Metrics,
         window_start: ?*const Metrics,
         block_change_uptime_us: ?u64,
     }) Node {
@@ -79,7 +79,11 @@ pub const Node = struct {
         const role = chooseRole(now);
         const status = chooseStatus(now);
         const window: Window = .{ .start = options.window_start, .end = now };
-        const session: Window = .{ .start = options.baseline, .end = now };
+        // An increase shows only beside its count.
+        const increase: Metrics = .{
+            .values = options.increase.values,
+            .present = options.increase.present.intersectWith(now.present),
+        };
         var node: Node = .{
             .role = role,
             .status = status,
@@ -95,11 +99,11 @@ pub const Node = struct {
             .transactions_per_second = calculateTransactionsPerSecond(window),
             .statesync_block_count_remaining = calculateStatesyncBlockCountRemaining(now, status),
             .execution_lagging_count = now.get(.monad_state_consensus_events_rx_execution_lagging),
-            .execution_lagging_count_increase = session.calculateGrowth(
+            .execution_lagging_count_increase = increase.get(
                 .monad_state_consensus_events_rx_execution_lagging,
             ),
             .bad_state_root_count = now.get(.monad_state_consensus_events_rx_bad_state_root),
-            .bad_state_root_count_increase = session.calculateGrowth(
+            .bad_state_root_count_increase = increase.get(
                 .monad_state_consensus_events_rx_bad_state_root,
             ),
             .round_percent_vote = calculateRoundPercent(
@@ -115,11 +119,11 @@ pub const Node = struct {
                 .monad_state_consensus_events_creating_proposal,
             ),
             .round_timeout_count = now.get(.monad_state_consensus_events_enter_new_round_tc),
-            .round_timeout_count_increase = session.calculateGrowth(
+            .round_timeout_count_increase = increase.get(
                 .monad_state_consensus_events_enter_new_round_tc,
             ),
             .local_timeout_count = now.get(.monad_state_consensus_events_local_timeout),
-            .local_timeout_count_increase = session.calculateGrowth(
+            .local_timeout_count_increase = increase.get(
                 .monad_state_consensus_events_local_timeout,
             ),
             .vote_delay_ms_p50 = getVoteDelayMs(
@@ -138,7 +142,7 @@ pub const Node = struct {
             .stake_percent = narrow(u16, now.get(.monad_state_node_state_self_stake_bps)),
             .txpool_transaction_count = now.get(.monad_bft_txpool_pool_tracked_txs),
             .txpool_drop_count_pool_full = now.get(.monad_bft_txpool_pool_drop_pool_full),
-            .txpool_drop_count_pool_full_increase = session.calculateGrowth(
+            .txpool_drop_count_pool_full_increase = increase.get(
                 .monad_bft_txpool_pool_drop_pool_full,
             ),
             .peer_count = getCount(now, .monad_peer_disc_num_peers),
@@ -150,15 +154,15 @@ pub const Node = struct {
             ),
             .broadcast_latency_ms_p99 = getBroadcastLatencyMs(now, role),
             .udp_error_count_receive = now.get(.monad_dataplane_udp_total_receive_errors),
-            .udp_error_count_receive_increase = session.calculateGrowth(
+            .udp_error_count_receive_increase = increase.get(
                 .monad_dataplane_udp_total_receive_errors,
             ),
             .udp_error_count_send = now.get(.monad_dataplane_udp_total_send_errors),
-            .udp_error_count_send_increase = session.calculateGrowth(
+            .udp_error_count_send_increase = increase.get(
                 .monad_dataplane_udp_total_send_errors,
             ),
             .udp_drop_count_egress = now.get(.monad_dataplane_udp_total_egress_messages_dropped),
-            .udp_drop_count_egress_increase = session.calculateGrowth(
+            .udp_drop_count_egress_increase = increase.get(
                 .monad_dataplane_udp_total_egress_messages_dropped,
             ),
         };
@@ -341,7 +345,7 @@ const full_node_values = [_]metrics.MetricValue{
 
 fn buildNode(response: *const metrics.Response) Node {
     return .fromMetrics(response, .{
-        .baseline = &response.metrics,
+        .increase = &.zeroes,
         .window_start = null,
         .block_change_uptime_us = null,
     });
@@ -349,16 +353,16 @@ fn buildNode(response: *const metrics.Response) Node {
 
 test "Node.fromMetrics" {
     const response = metrics.buildResponse(&full_node_values);
-    var baseline = response.metrics;
-    baseline.values.set(.monad_state_consensus_events_rx_execution_lagging, 1448);
-    baseline.values.set(.monad_state_consensus_events_local_timeout, 2030);
+    var increase: Metrics = .zeroes;
+    increase.values.set(.monad_state_consensus_events_rx_execution_lagging, 3);
+    increase.values.set(.monad_state_consensus_events_local_timeout, 5);
     var window_start = response.metrics;
     window_start.values.set(.monad_total_uptime_us, 412328239137 - 3_000_000);
     window_start.values.set(.monad_execution_ledger_num_commits, 1362987 - 10);
     window_start.values.set(.monad_execution_ledger_num_tx_commits, 47171157 - 4000);
 
     const node = Node.fromMetrics(&response, .{
-        .baseline = &baseline,
+        .increase = &increase,
         .window_start = &window_start,
         .block_change_uptime_us = 412328239137 - 120_000,
     });
@@ -383,7 +387,7 @@ test "Node.fromMetrics" {
         .round_timeout_count = 1768,
         .round_timeout_count_increase = 0,
         .local_timeout_count = 2033,
-        .local_timeout_count_increase = 3,
+        .local_timeout_count_increase = 5,
         .vote_delay_ms_p50 = 76,
         .vote_delay_ms_p90 = 190,
         .vote_delay_ms_p99 = 295,
@@ -514,17 +518,17 @@ test "Node.fromMetrics when statesync runs" {
     }
 }
 
-test "Node.fromMetrics when a counter goes down" {
-    const response = metrics.buildResponse(&full_node_values);
-    var baseline = response.metrics;
-    baseline.values.set(.monad_state_consensus_events_rx_execution_lagging, 1452);
-    baseline.present.remove(.monad_state_consensus_events_local_timeout);
+test "Node.fromMetrics when an increase is unknown" {
+    var response = metrics.buildResponse(&full_node_values);
+    response.metrics.present.remove(.monad_state_consensus_events_rx_execution_lagging);
+    var increase: Metrics = .zeroes;
+    increase.present.remove(.monad_state_consensus_events_local_timeout);
     const node = Node.fromMetrics(&response, .{
-        .baseline = &baseline,
+        .increase = &increase,
         .window_start = null,
         .block_change_uptime_us = null,
     });
-    try std.testing.expectEqual(1451, node.execution_lagging_count);
+    try std.testing.expectEqual(null, node.execution_lagging_count);
     try std.testing.expectEqual(null, node.execution_lagging_count_increase);
     try std.testing.expectEqual(2033, node.local_timeout_count);
     try std.testing.expectEqual(null, node.local_timeout_count_increase);
@@ -544,7 +548,7 @@ test "Node.fromMetrics when no time has passed" {
     var window_start = response.metrics;
     window_start.values.set(.monad_execution_ledger_num_commits, 1362987 - 10);
     const node = Node.fromMetrics(&response, .{
-        .baseline = &response.metrics,
+        .increase = &.zeroes,
         .window_start = &window_start,
         .block_change_uptime_us = 412328239137,
     });
@@ -558,7 +562,7 @@ test "Node.fromMetrics when no block was committed" {
     var window_start = response.metrics;
     window_start.values.set(.monad_total_uptime_us, 412328239137 - 3_000_000);
     const node = Node.fromMetrics(&response, .{
-        .baseline = &response.metrics,
+        .increase = &.zeroes,
         .window_start = &window_start,
         .block_change_uptime_us = null,
     });
@@ -640,7 +644,7 @@ test "Node.fromMetrics when the metrics are random" {
             .service_version = null,
         };
         const node = Node.fromMetrics(&response, .{
-            .baseline = &all[1],
+            .increase = &all[1],
             .window_start = if (random.boolean()) &all[2] else null,
             .block_change_uptime_us = if (random.boolean())
                 random.uintAtMost(u64, all[0].get(.monad_total_uptime_us).?)

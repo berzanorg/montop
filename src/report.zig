@@ -63,7 +63,7 @@ pub const Report = struct {
                 .hugepage_count_free_1gib = sample.hugepage_count_free_1gib,
             }) else null,
             .network = .fromSamples(history.networkSamples(), .{
-                .baseline = history.link_stats_baseline,
+                .increase = history.link_stats_increase,
             }),
             .triedb = .fromSamples(history.diskStatSamples(), .{
                 .disk_size_total = metrics_newest.get(.monad_triedb_disk_capacity_bytes),
@@ -73,7 +73,7 @@ pub const Report = struct {
             .service_count_running = 0,
             .others = undefined,
             .node = if (response_newest) |now| .fromMetrics(now, .{
-                .baseline = &history.metrics_baseline,
+                .increase = &history.metrics_increase,
                 .window_start = history.findMetricsWindowStart(),
                 .block_change_uptime_us = history.block_change_uptime_us,
             }) else null,
@@ -192,7 +192,7 @@ fn buildSampleKnown(tick: u64) Sample {
 
 fn buildResponseKnown(tick: u64) metrics.Response {
     comptime assert(constants.sample_count_max == 11);
-    // The jump after tick 0 shows if the block time starts at the baseline.
+    // The jump after tick 0 shows if the block time starts at the first response.
     const commit_count: u64 = if (tick == 0) 0 else 100 + tick;
     return metrics.buildResponse(&.{
         .{ .metric = .monad_total_uptime_us, .value = 10_000_000 + 250_000 * tick },
@@ -206,7 +206,7 @@ fn buildResponseKnown(tick: u64) metrics.Response {
     });
 }
 
-/// This builds one tick more than a full window, so the baseline and the window start differ.
+/// This builds one tick more than a full window, so the increases span more than the window.
 fn buildHistoryKnown() History {
     var history: History = .empty;
     for (0..constants.sample_count_max + 1) |tick| {

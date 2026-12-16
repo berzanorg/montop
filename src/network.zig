@@ -171,11 +171,11 @@ pub const Network = struct {
     send_bytes_per_second: ?u64,
     /// This is `rx_errors` plus `tx_errors`.
     error_count: ?u64,
-    /// This is the growth of `error_count` since the baseline.
+    /// This is the growth of `error_count` in this session, summed across resets.
     error_count_increase: ?u64,
     /// This is `rx_dropped` plus `tx_dropped`.
     drop_count: ?u64,
-    /// This is the growth of `drop_count` since the baseline.
+    /// This is the growth of `drop_count` in this session, summed across resets.
     drop_count_increase: ?u64,
 
     comptime {
@@ -192,8 +192,8 @@ pub const Network = struct {
     };
 
     pub fn fromSamples(samples: []const NetworkSample, options: struct {
-        /// This holds the counters at the start, or 0 after a count drops.
-        baseline: ?LinkStats,
+        /// This holds each counter's growth, summed across resets.
+        increase: ?LinkStats,
     }) Network {
         assert(samples.len <= constants.sample_count_max);
         if (samples.len == 0) return unknown;
@@ -208,15 +208,10 @@ pub const Network = struct {
             .receive_bytes_per_second = calculateBytesPerSecond(samples, .rx_bytes),
             .send_bytes_per_second = calculateBytesPerSecond(samples, .tx_bytes),
             .error_count = error_count,
-            .error_count_increase = calculateCountIncrease(.{
-                .count = error_count,
-                .baseline = countErrors(options.baseline),
-            }),
+            // An increase shows only beside its count.
+            .error_count_increase = if (error_count) |_| countErrors(options.increase) else null,
             .drop_count = drop_count,
-            .drop_count_increase = calculateCountIncrease(.{
-                .count = drop_count,
-                .baseline = countDrops(options.baseline),
-            }),
+            .drop_count_increase = if (drop_count) |_| countDrops(options.increase) else null,
         };
     }
 };
@@ -251,12 +246,6 @@ fn calculateBytesPerSecond(
         .elapsed_us = std.math.mul(u64, elapsed_ms, std.time.us_per_ms) catch return null,
         .scale = 0,
     });
-}
-
-fn calculateCountIncrease(options: struct { count: ?u64, baseline: ?u64 }) ?u64 {
-    const count = options.count orelse return null;
-    const baseline = options.baseline orelse return null;
-    return std.math.sub(u64, count, baseline) catch null;
 }
 
 /// This pads a line with spaces, as the kernel does.
@@ -517,15 +506,15 @@ test "Network.fromSamples" {
         }) },
     };
     const network = Network.fromSamples(&samples, .{
-        .baseline = buildLinkStats(.{ .rx_errors = 1, .tx_errors = 1, .rx_dropped = 10 }),
+        .increase = buildLinkStats(.{ .rx_errors = 8, .tx_errors = 1, .rx_dropped = 6 }),
     });
     try std.testing.expectEqual(Network{
         .receive_bytes_per_second = 100_000_000,
         .send_bytes_per_second = 10_000,
         .error_count = 7,
-        .error_count_increase = 5,
+        .error_count_increase = 8 + 1,
         .drop_count = 10,
-        .drop_count_increase = 0,
+        .drop_count_increase = 6,
     }, network);
 }
 
@@ -541,7 +530,7 @@ test "Network.fromSamples when the window is full" {
             .tx_bytes = bytes,
         });
     }
-    const network = Network.fromSamples(&samples, .{ .baseline = null });
+    const network = Network.fromSamples(&samples, .{ .increase = null });
     try std.testing.expectEqual(100_000_000, network.receive_bytes_per_second);
     try std.testing.expectEqual(100_000_000, network.send_bytes_per_second);
 }
@@ -563,7 +552,7 @@ test "Network.fromSamples when a rate is unknown" {
             buildBytesSample(.{ .time_ms = std.math.maxInt(u64), .rx_bytes = 1, .tx_bytes = 1 }),
         },
     }) |samples| {
-        const network = Network.fromSamples(samples, .{ .baseline = null });
+        const network = Network.fromSamples(samples, .{ .increase = null });
         try std.testing.expectEqual(null, network.receive_bytes_per_second);
         try std.testing.expectEqual(null, network.send_bytes_per_second);
     }
@@ -572,21 +561,27 @@ test "Network.fromSamples when a rate is unknown" {
 test "Network.fromSamples when a count or increase is unknown" {
     const cases = [_]struct {
         link_stats: ?LinkStats,
-        baseline: ?LinkStats,
+        increase: ?LinkStats,
         error_count: ?u64,
+        error_count_increase: ?u64,
         drop_count: ?u64,
+        drop_count_increase: ?u64,
     }{
         .{
             .link_stats = null,
-            .baseline = null,
+            .increase = buildLinkStats(.{}),
             .error_count = null,
+            .error_count_increase = null,
             .drop_count = null,
+            .drop_count_increase = null,
         },
         .{
             .link_stats = buildLinkStats(.{ .rx_errors = 3, .tx_dropped = 4 }),
-            .baseline = null,
+            .increase = null,
             .error_count = 3,
+            .error_count_increase = null,
             .drop_count = 4,
+            .drop_count_increase = null,
         },
         .{
             .link_stats = buildLinkStats(.{
@@ -594,20 +589,11 @@ test "Network.fromSamples when a count or increase is unknown" {
                 .tx_errors = 1,
                 .rx_dropped = 1,
             }),
-            .baseline = buildLinkStats(.{ .rx_dropped = 2 }),
+            .increase = buildLinkStats(.{ .rx_dropped = 2 }),
             .error_count = null,
+            .error_count_increase = null,
             .drop_count = 1,
-        },
-        .{
-            .link_stats = buildLinkStats(.{ .rx_errors = 3, .tx_dropped = 4 }),
-            .baseline = buildLinkStats(.{
-                .rx_errors = std.math.maxInt(u64),
-                .tx_errors = 1,
-                .rx_dropped = std.math.maxInt(u64),
-                .tx_dropped = 1,
-            }),
-            .error_count = 3,
-            .drop_count = 4,
+            .drop_count_increase = 2,
         },
     };
     for (cases) |case| {
@@ -616,13 +602,34 @@ test "Network.fromSamples when a count or increase is unknown" {
             .receive_bytes_per_second = null,
             .send_bytes_per_second = null,
             .error_count = case.error_count,
-            .error_count_increase = null,
+            .error_count_increase = case.error_count_increase,
             .drop_count = case.drop_count,
-            .drop_count_increase = null,
+            .drop_count_increase = case.drop_count_increase,
         };
         try std.testing.expectEqual(expected, Network.fromSamples(&samples, .{
-            .baseline = case.baseline,
+            .increase = case.increase,
         }));
+    }
+}
+
+test "Network.fromSamples when an increase sum overflows" {
+    const samples = [_]NetworkSample{
+        .{ .time_ms = 0, .link_stats = buildLinkStats(.{ .rx_errors = 3, .tx_dropped = 4 }) },
+    };
+    const count_max = std.math.maxInt(u64);
+    const cases = [_]struct { increase_rx: u64, count_increase: ?u64 }{
+        .{ .increase_rx = count_max - 1, .count_increase = (count_max - 1) + 1 },
+        .{ .increase_rx = count_max, .count_increase = null },
+    };
+    for (cases) |case| {
+        const network = Network.fromSamples(&samples, .{ .increase = buildLinkStats(.{
+            .rx_errors = case.increase_rx,
+            .tx_errors = 1,
+            .rx_dropped = case.increase_rx,
+            .tx_dropped = 1,
+        }) });
+        try std.testing.expectEqual(case.count_increase, network.error_count_increase);
+        try std.testing.expectEqual(case.count_increase, network.drop_count_increase);
     }
 }
 
@@ -672,7 +679,7 @@ test "Network.fromSamples when a counter goes down" {
         },
     };
     for (cases) |case| {
-        const network = Network.fromSamples(case.samples, .{ .baseline = null });
+        const network = Network.fromSamples(case.samples, .{ .increase = null });
         try std.testing.expectEqual(
             case.receive_bytes_per_second,
             network.receive_bytes_per_second,

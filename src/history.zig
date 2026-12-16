@@ -48,7 +48,7 @@ pub const Sample = struct {
 };
 
 /// This holds the last `sample_count_max` samples, oldest first, in one column per source.
-/// It also holds what outlives the window, like the newest sample and the baselines.
+/// It also holds what outlives the window, like the newest sample and the increases.
 /// Slices and pointers into it are valid until the next `push`.
 pub const History = struct {
     sample_count: u32,
@@ -63,8 +63,9 @@ pub const History = struct {
     frequency_sums: cpu.FrequencySums,
     /// This is the time of the last good response, of any age.
     response_time_ms_previous: ?u64,
-    /// This holds each metric's first value, or 0 after a reset.
-    metrics_baseline: Metrics,
+    /// This holds each metric's growth in this session, summed across resets.
+    /// A metric whose sum overflowed is unknown for the rest of the session.
+    metrics_increase: Metrics,
     /// This holds each metric's last known value, kept when a response lacks it.
     metrics_previous: Metrics,
     /// This is the last known block number, forgotten on a restart.
@@ -73,8 +74,9 @@ pub const History = struct {
     block_change_uptime_us: ?u64,
     /// This is the last known reading of the default route's interface.
     link_stats_previous: ?network.LinkStats,
-    /// This holds the interface's first counters, or 0 after a reset.
-    link_stats_baseline: ?network.LinkStats,
+    /// This holds the interface's growth in this session, summed across resets.
+    /// It is `null` for the rest of the session once a sum overflows.
+    link_stats_increase: ?network.LinkStats,
 
     comptime {
         assert(@sizeOf(History) == 14072);
@@ -91,12 +93,12 @@ pub const History = struct {
         .response_newest = null,
         .frequency_sums = .{ .time_ticks = 0, .khz_time_ticks = 0 },
         .response_time_ms_previous = null,
-        .metrics_baseline = .empty,
+        .metrics_increase = .zeroes,
         .metrics_previous = .empty,
         .block_number_previous = null,
         .block_change_uptime_us = null,
         .link_stats_previous = null,
-        .link_stats_baseline = null,
+        .link_stats_increase = std.mem.zeroes(network.LinkStats),
     };
 
     pub fn cpuSamples(history: *const History) []const ?cpu.CpuSample {
@@ -189,19 +191,19 @@ pub const History = struct {
     }
 
     fn pushNetwork(history: *History, sample: *const Sample, index: u32) void {
-        assert((history.link_stats_previous == null) == (history.link_stats_baseline == null));
+        if (history.link_stats_increase == null) assert(history.link_stats_previous != null);
         history.network[index] = .{ .time_ms = sample.time_ms, .link_stats = sample.link_stats };
 
         const link_stats = sample.link_stats orelse return;
-        if (history.link_stats_previous) |link_stats_previous| {
-            if (isDrop(.{ .earlier = link_stats_previous, .later = link_stats })) {
-                // A drop means the counters were reset to 0.
-                history.link_stats_baseline = std.mem.zeroes(network.LinkStats);
-            }
-        } else {
-            history.link_stats_baseline = link_stats;
-        }
+        // The first reading gives an increase of 0.
+        const link_stats_previous = history.link_stats_previous orelse link_stats;
         history.link_stats_previous = link_stats;
+        const increase = history.link_stats_increase orelse return;
+        history.link_stats_increase = calculateLinkStatsIncrease(.{
+            .increase = increase,
+            .earlier = link_stats_previous,
+            .later = link_stats,
+        });
     }
 
     fn pushMetrics(history: *History, options: struct {
@@ -235,38 +237,61 @@ pub const History = struct {
             if (block_number != block_number_previous) history.block_change_uptime_us = uptime_us;
             history.block_number_previous = block_number;
         }
-        history.pushBaseline(now);
+        history.pushIncrease(now);
         history.response_time_ms_previous = options.time_ms;
     }
 
-    /// This forgets what came from the node before it restarted.
+    /// This forgets what came from the node before it restarted, except the increases.
     /// Every counter of the new node started at 0.
     fn forgetNode(history: *History, index: u32) void {
         @memset(history.metrics[0..index], null);
-        history.metrics_baseline = .{ .values = .initFill(0), .present = .full };
-        history.metrics_previous = .{ .values = .initFill(0), .present = .full };
+        history.metrics_previous = .zeroes;
         history.block_number_previous = null;
         history.block_change_uptime_us = null;
     }
 
-    /// This updates each metric's baseline and last known value.
-    fn pushBaseline(history: *History, now: *const Metrics) void {
-        assert(history.metrics_baseline.present.eql(history.metrics_previous.present));
+    /// This adds each metric's growth to its increase and keeps its last known value.
+    fn pushIncrease(history: *History, now: *const Metrics) void {
+        const increase_unknown = history.metrics_increase.present.complement();
+        assert(increase_unknown.subsetOf(history.metrics_previous.present));
         for (std.enums.values(Metric)) |metric| {
             const value = now.get(metric) orelse continue;
-            if (history.metrics_previous.get(metric)) |value_previous| {
-                // A count lower than its last known value was reset to 0.
-                if (value < value_previous) history.metrics_baseline.set(metric, 0);
-            } else {
-                history.metrics_baseline.set(metric, value);
-            }
+            // A metric's first value gives an increase of 0.
+            const value_previous = history.metrics_previous.get(metric) orelse value;
             history.metrics_previous.set(metric, value);
+            const increase = history.metrics_increase.get(metric) orelse continue;
+            // A count lower than its last known value was reset to 0.
+            const growth = if (value < value_previous) value else value - value_previous;
+            const sum = std.math.add(u64, increase, growth) catch {
+                history.metrics_increase.present.remove(metric);
+                continue;
+            };
+            history.metrics_increase.set(metric, sum);
         }
     }
 };
 
 fn shiftColumn(comptime T: type, column: *[sample_count_max]T) void {
     @memmove(column[0 .. sample_count_max - 1], column[1..]);
+}
+
+/// This adds each counter's growth to the increase, `null` when a sum overflows.
+fn calculateLinkStatsIncrease(options: struct {
+    increase: network.LinkStats,
+    earlier: network.LinkStats,
+    later: network.LinkStats,
+}) ?network.LinkStats {
+    // A drop means the counters were reset to 0.
+    const is_reset = isDrop(.{ .earlier = options.earlier, .later = options.later });
+    var increase = options.increase;
+    inline for (comptime std.meta.fieldNames(network.LinkStats)) |name| {
+        const earlier = @field(options.earlier, name);
+        const later = @field(options.later, name);
+        const growth = if (is_reset) later else later - earlier;
+        const counter_increase = &@field(increase, name);
+        counter_increase.* = std.math.add(u64, counter_increase.*, growth) catch return null;
+    }
+    return increase;
 }
 
 /// This is true when any counter went down.
@@ -341,6 +366,19 @@ fn buildResponseAt(uptime_ms: u64) metrics.Response {
     });
 }
 
+/// This builds a history that read `values` of `metric` one tick apart, with no restart.
+fn buildHistoryOfMetric(metric: Metric, values: []const ?u64) History {
+    var history: History = .empty;
+    for (values, 0..) |value, tick| {
+        const response = metrics.buildResponse(&.{
+            .{ .metric = .monad_total_uptime_us, .value = (10_000 + tick * 250) * 1000 },
+            .{ .metric = metric, .value = value },
+        });
+        history.push(&buildSample(tick * 250), .{ .response = &response });
+    }
+    return history;
+}
+
 test "History.findMetricsWindowStart" {
     var history: History = .empty;
     try std.testing.expectEqual(null, history.findMetricsWindowStart());
@@ -378,6 +416,7 @@ test "History.push" {
     const response_first = metrics.buildResponse(&.{
         .{ .metric = .monad_total_uptime_us, .value = 10_000_000 },
         .{ .metric = .monad_execution_ledger_block_num, .value = 5 },
+        .{ .metric = .monad_state_consensus_events_local_timeout, .value = 7 },
     });
     history.push(&sample, .{ .response = &response_first });
 
@@ -388,6 +427,7 @@ test "History.push" {
     const response = metrics.buildResponse(&.{
         .{ .metric = .monad_total_uptime_us, .value = 10_250_000 },
         .{ .metric = .monad_execution_ledger_block_num, .value = 6 },
+        .{ .metric = .monad_state_consensus_events_local_timeout, .value = 9 },
     });
     history.push(&sample, .{ .response = &response });
 
@@ -404,7 +444,7 @@ test "History.push" {
         .{ .time_ms = 0, .link_stats = buildLinkStats(1000) },
         .{ .time_ms = 250, .link_stats = buildLinkStats(2000) },
     }, history.networkSamples());
-    try std.testing.expectEqual(buildLinkStats(1000), history.link_stats_baseline);
+    try std.testing.expectEqual(buildLinkStats(1000), history.link_stats_increase);
     try std.testing.expectEqual(2, history.diskStatSamples().len);
     try std.testing.expectEqual(sample.disk_stat, history.diskStatSamples()[1].disk_stat);
     try std.testing.expectEqualSlices(service.ServiceSample, &.{
@@ -415,7 +455,9 @@ test "History.push" {
     try std.testing.expectEqual(response_first.metrics, history.findMetricsWindowStart().?.*);
     try std.testing.expectEqual(response, history.response_newest.?);
     try std.testing.expectEqual(10_250_000, history.block_change_uptime_us);
-    try std.testing.expectEqual(5, history.metrics_baseline.get(.monad_execution_ledger_block_num));
+    const timeout_increase =
+        history.metrics_increase.get(.monad_state_consensus_events_local_timeout);
+    try std.testing.expectEqual(9 - 7, timeout_increase);
     try std.testing.expectEqual(250, history.sample_newest.?.time_ms);
 }
 
@@ -510,9 +552,13 @@ test "History.push when a link counter goes down" {
             sample.time_ms = 500;
             @field(sample.link_stats.?, name) = value;
             history.push(&sample, .{ .response = null });
-            // A drop resets the baseline to 0, even when the value stays above the first reading.
-            const baseline = if (value < 2000) buildLinkStats(0) else buildLinkStats(1000);
-            try std.testing.expectEqual(baseline, history.link_stats_baseline);
+            // A drop in one counter means all of them were reset to 0.
+            var increase = buildLinkStats(1000);
+            if (value < 2000) {
+                increase = buildLinkStats(1000 + 2000);
+                @field(increase, name) = 1000 + 1999;
+            }
+            try std.testing.expectEqual(increase, history.link_stats_increase);
         }
     }
 }
@@ -529,31 +575,81 @@ test "History.push when a link reading is missing" {
         sample.link_stats = link_stats;
         history.push(&sample, .{ .response = null });
     }
-    try std.testing.expectEqual(buildLinkStats(0), history.link_stats_baseline);
+    try std.testing.expectEqual(buildLinkStats(50), history.link_stats_increase);
+}
+
+test "History.push when a link reading first appears" {
+    var history: History = .empty;
+    for ([_]?network.LinkStats{ null, buildLinkStats(70) }, 0..) |link_stats, tick| {
+        var sample = buildSample(tick * 250);
+        sample.link_stats = link_stats;
+        history.push(&sample, .{ .response = null });
+    }
+    try std.testing.expectEqual(buildLinkStats(0), history.link_stats_increase);
+}
+
+test "History.push when a link increase overflows" {
+    const count_max = std.math.maxInt(u64);
+    const cases = [_]struct { values: []const u64, increase: ?u64 }{
+        .{ .values = &.{ 1, count_max, 1 }, .increase = (count_max - 1) + 1 },
+        .{ .values = &.{ 0, count_max, 1 }, .increase = null },
+        .{ .values = &.{ 0, count_max, 1, 2 }, .increase = null },
+    };
+    inline for (comptime std.meta.fieldNames(network.LinkStats)) |name| {
+        for (cases) |case| {
+            var history: History = .empty;
+            for (case.values, 0..) |value, tick| {
+                var sample = buildSample(tick * 250);
+                sample.link_stats = buildLinkStats(0);
+                @field(sample.link_stats.?, name) = value;
+                history.push(&sample, .{ .response = null });
+            }
+            const increase = if (history.link_stats_increase) |link_stats_increase|
+                @field(link_stats_increase, name)
+            else
+                null;
+            try std.testing.expectEqual(case.increase, increase);
+        }
+    }
 }
 
 test "History.push when a metric count goes down" {
     const metric: Metric = .monad_state_consensus_events_local_timeout;
-    const cases = [_]struct { values: []const ?u64, baseline: u64 }{
-        .{ .values = &.{ 50, 40 }, .baseline = 0 },
-        .{ .values = &.{ 50, 50 }, .baseline = 50 },
-        .{ .values = &.{ 50, 100, 60 }, .baseline = 0 },
-        .{ .values = &.{ 50, null, 40 }, .baseline = 0 },
-        .{ .values = &.{ 50, null, 60 }, .baseline = 50 },
-        .{ .values = &.{ null, 70 }, .baseline = 70 },
+    const cases = [_]struct { values: []const ?u64, increase: u64 }{
+        .{ .values = &.{ 50, 49 }, .increase = 49 },
+        .{ .values = &.{ 50, 50 }, .increase = 0 },
+        .{ .values = &.{ 50, 100, 60 }, .increase = 50 + 60 },
+        .{ .values = &.{ 50, null, 40 }, .increase = 40 },
+        .{ .values = &.{ 50, null, 60 }, .increase = 10 },
         // The last known value of 100 outlives the gap, so 60 counts as a reset.
-        .{ .values = &.{ 50, 100, null, 60 }, .baseline = 0 },
+        .{ .values = &.{ 50, 100, null, 60 }, .increase = 50 + 60 },
     };
     for (cases) |case| {
-        var history: History = .empty;
-        for (case.values, 0..) |value, tick| {
-            const response = metrics.buildResponse(&.{
-                .{ .metric = .monad_total_uptime_us, .value = (10_000 + tick * 250) * 1000 },
-                .{ .metric = metric, .value = value },
-            });
-            history.push(&buildSample(tick * 250), .{ .response = &response });
-        }
-        try std.testing.expectEqual(case.baseline, history.metrics_baseline.get(metric));
+        const history = buildHistoryOfMetric(metric, case.values);
+        try std.testing.expectEqual(case.increase, history.metrics_increase.get(metric));
+    }
+}
+
+test "History.push when a metric first appears" {
+    const metric: Metric = .monad_state_consensus_events_local_timeout;
+    for ([_][]const ?u64{ &.{70}, &.{ null, 70 } }) |values| {
+        const history = buildHistoryOfMetric(metric, values);
+        try std.testing.expectEqual(0, history.metrics_increase.get(metric));
+    }
+}
+
+test "History.push when a metric increase overflows" {
+    const metric: Metric = .monad_state_consensus_events_local_timeout;
+    // The largest value stands in for about 18 000 resets of values below 10^15.
+    const count_max = std.math.maxInt(u64);
+    const cases = [_]struct { values: []const ?u64, increase: ?u64 }{
+        .{ .values = &.{ 1, count_max, 1 }, .increase = (count_max - 1) + 1 },
+        .{ .values = &.{ 0, count_max, 1 }, .increase = null },
+        .{ .values = &.{ 0, count_max, 1, 2 }, .increase = null },
+    };
+    for (cases) |case| {
+        const history = buildHistoryOfMetric(metric, case.values);
+        try std.testing.expectEqual(case.increase, history.metrics_increase.get(metric));
     }
 }
 
@@ -569,42 +665,68 @@ test "History.push when the node restarts" {
     };
     for (cases) |case| {
         var history: History = .empty;
-        for ([_]u64{ 10_000, 10_250 }, [_]u64{ 5, 6 }, 0..) |uptime_ms, block_number, tick| {
+        for (
+            [_]u64{ 10_000, 10_250 },
+            [_]u64{ 5, 6 },
+            [_]u64{ 7, 12 },
+            0..,
+        ) |uptime_ms, block_number, timeout_count, tick| {
             const response = metrics.buildResponse(&.{
                 .{ .metric = .monad_total_uptime_us, .value = uptime_ms * 1000 },
                 .{ .metric = .monad_execution_ledger_block_num, .value = block_number },
-                .{ .metric = .monad_state_consensus_events_local_timeout, .value = 7 },
+                .{ .metric = .monad_state_consensus_events_local_timeout, .value = timeout_count },
             });
             history.push(&buildSample(tick * 250), .{ .response = &response });
         }
         const response = metrics.buildResponse(&.{
             .{ .metric = .monad_total_uptime_us, .value = case.uptime_ms * 1000 },
-            .{ .metric = .monad_state_consensus_events_local_timeout, .value = 9 },
+            .{ .metric = .monad_state_consensus_events_local_timeout, .value = 15 },
         });
         history.push(&buildSample(250 + case.elapsed_ms), .{ .response = &response });
         // The first block number after a restart is not a block change.
         const response_next = metrics.buildResponse(&.{
             .{ .metric = .monad_total_uptime_us, .value = (case.uptime_ms + 250) * 1000 },
             .{ .metric = .monad_execution_ledger_block_num, .value = 7 },
+            .{ .metric = .monad_dataplane_udp_total_send_errors, .value = 4 },
         });
         history.push(&buildSample(500 + case.elapsed_ms), .{ .response = &response_next });
 
         const window_start = history.findMetricsWindowStart().?;
-        const baseline = &history.metrics_baseline;
-        const timeout_baseline = baseline.get(.monad_state_consensus_events_local_timeout);
+        const increase = &history.metrics_increase;
+        const timeout_increase = increase.get(.monad_state_consensus_events_local_timeout);
+        const send_error_increase = increase.get(.monad_dataplane_udp_total_send_errors);
         if (case.is_restart) {
             try std.testing.expectEqual(response.metrics, window_start.*);
-            try std.testing.expectEqual(0, timeout_baseline);
-            // A metric that the response lacks counts from 0 too.
-            try std.testing.expectEqual(0, baseline.get(.monad_peer_disc_num_peers));
+            try std.testing.expectEqual(5 + 15, timeout_increase);
+            // A metric first read after a restart counts from 0.
+            try std.testing.expectEqual(4, send_error_increase);
             try std.testing.expectEqual(null, history.block_change_uptime_us);
         } else {
             try std.testing.expectEqual(10_000_000, window_start.get(.monad_total_uptime_us));
-            try std.testing.expectEqual(7, timeout_baseline);
+            try std.testing.expectEqual(5 + 3, timeout_increase);
+            try std.testing.expectEqual(0, send_error_increase);
             const block_change_uptime_us = (case.uptime_ms + 250) * 1000;
             try std.testing.expectEqual(block_change_uptime_us, history.block_change_uptime_us);
         }
     }
+}
+
+test "History.push when the node restarts after an increase overflows" {
+    const metric: Metric = .monad_state_consensus_events_local_timeout;
+    var history = buildHistoryOfMetric(metric, &.{ 0, std.math.maxInt(u64), 1 });
+    try std.testing.expectEqual(null, history.metrics_increase.get(metric));
+
+    // The uptime goes down, so the node restarted.
+    const response = metrics.buildResponse(&.{
+        .{ .metric = .monad_total_uptime_us, .value = 1_000_000 },
+        .{ .metric = metric, .value = 5 },
+    });
+    history.push(&buildSample(750), .{ .response = &response });
+    try std.testing.expectEqual(response.metrics, history.findMetricsWindowStart().?.*);
+    try std.testing.expectEqual(null, history.metrics_increase.get(metric));
+    // Another metric keeps its increase.
+    const uptime_increase = history.metrics_increase.get(.monad_total_uptime_us);
+    try std.testing.expectEqual(500_000 + 1_000_000, uptime_increase);
 }
 
 test "History.push when the block number changes" {

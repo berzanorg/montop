@@ -65,6 +65,9 @@ pub const Metrics = struct {
     /// This has no metric.
     pub const empty: Metrics = .{ .values = .initFill(0), .present = .empty };
 
+    /// This has every metric at 0.
+    pub const zeroes: Metrics = .{ .values = .initFill(0), .present = .full };
+
     /// This is `null` when the metric is missing, repeated, or bad.
     pub fn get(metrics: *const Metrics, metric: Metric) ?u64 {
         return if (metrics.present.contains(metric)) metrics.values.get(metric) else null;
