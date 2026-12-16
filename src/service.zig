@@ -520,7 +520,7 @@ test "Service.fromSamples" {
     });
     try std.testing.expectEqual(Service{
         .unit = .monad_bft,
-        .cpu_busy_count = 250,
+        .cpu_busy_count = 2500,
         .memory_size_used = 339920280,
         .memory_size_cache = 1293957736,
         .thread_count = 29,
@@ -539,7 +539,7 @@ test "Service.fromSamples when the window is full" {
         .memory_stat = null,
         .thread_count = 1,
     }) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(10, service.cpu_busy_count);
+    try std.testing.expectEqual(100, service.cpu_busy_count);
 }
 
 test "Service.fromSamples when the unit is not running" {
@@ -595,17 +595,17 @@ test "Service.fromSamples when the CPU time is unknown" {
 test "Service.fromSamples when the CPU time goes down" {
     const cases = [_]struct { usage_usec: []const ?u64, cpu_busy_count: ?u32 }{
         // Each gap after the drop has its own rate, so a window that starts one sample off fails.
-        .{ .usage_usec = &.{ 900_000, 960_000, 10_000, 100_000, 130_000 }, .cpu_busy_count = 24 },
-        .{ .usage_usec = &.{ 900_000, null, 10_000, 100_000, 130_000 }, .cpu_busy_count = 24 },
+        .{ .usage_usec = &.{ 900_000, 960_000, 10_000, 100_000, 130_000 }, .cpu_busy_count = 240 },
+        .{ .usage_usec = &.{ 900_000, null, 10_000, 100_000, 130_000 }, .cpu_busy_count = 240 },
         // The last of two drops starts the window.
-        .{ .usage_usec = &.{ 900_000, 20_000, 10_000, 100_000, 130_000 }, .cpu_busy_count = 24 },
+        .{ .usage_usec = &.{ 900_000, 20_000, 10_000, 100_000, 130_000 }, .cpu_busy_count = 240 },
         // The drop stays above the first sample.
-        .{ .usage_usec = &.{ 100_000, 500_000, 200_000, 260_000 }, .cpu_busy_count = 24 },
+        .{ .usage_usec = &.{ 100_000, 500_000, 200_000, 260_000 }, .cpu_busy_count = 240 },
         // The drop is the newest sample, so the window has no gap.
         .{ .usage_usec = &.{ 900_000, 960_000, 10_000 }, .cpu_busy_count = null },
         // An idle gap or an unknown sample is not a drop.
-        .{ .usage_usec = &.{ 100_000, 100_000, 160_000 }, .cpu_busy_count = 12 },
-        .{ .usage_usec = &.{ 100_000, null, 160_000 }, .cpu_busy_count = 12 },
+        .{ .usage_usec = &.{ 100_000, 100_000, 160_000 }, .cpu_busy_count = 120 },
+        .{ .usage_usec = &.{ 100_000, null, 160_000 }, .cpu_busy_count = 120 },
     };
     for (cases) |case| {
         var sample_buffer: [constants.sample_count_max]ServiceSample = undefined;
@@ -621,10 +621,22 @@ test "Service.fromSamples when the CPU time goes down" {
     }
 }
 
+test "Service.fromSamples when the busy count has a third decimal" {
+    const samples = [_]ServiceSample{
+        .{ .time_ms = 0, .usage_usec = 0 },
+        .{ .time_ms = 1000, .usage_usec = 85_000 },
+    };
+    const service = Service.fromSamples(.monad_bft, &samples, .{
+        .memory_stat = null,
+        .thread_count = 1,
+    }) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(85, service.cpu_busy_count);
+}
+
 test "Service.fromSamples when the busy count is too big" {
     const cases = [_]struct { usage_usec: u64, cpu_busy_count: ?u32 }{
-        .{ .usage_usec = 42_949_672_950_000, .cpu_busy_count = std.math.maxInt(u32) },
-        .{ .usage_usec = 42_949_672_960_000, .cpu_busy_count = null },
+        .{ .usage_usec = 4_294_967_295_999, .cpu_busy_count = std.math.maxInt(u32) },
+        .{ .usage_usec = 4_294_967_296_000, .cpu_busy_count = null },
     };
     for (cases) |case| {
         const samples = [_]ServiceSample{

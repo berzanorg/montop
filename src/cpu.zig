@@ -8,8 +8,8 @@ const stdx = @import("stdx.zig");
 /// This is 64 cores of 2 threads, like a Threadripper PRO 7985WX.
 pub const cpu_count_max = 64 * 2;
 
-/// This makes 210 mean 2.10 busy CPUs.
-pub const busy_count_scale = 2;
+/// This makes 2100 mean 2.100 busy CPUs, so one step is 0.1 % of a CPU.
+pub const busy_count_scale = 3;
 
 /// This makes 450 mean 4.50 GHz, since the readings are too rough for a third decimal.
 pub const frequency_ghz_scale = 2;
@@ -750,7 +750,7 @@ test "Cpu.fromSamples" {
     const model = cpu.model orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("Ryzen 9 9955HX", model);
     try std.testing.expectEqual(16, cpu.count);
-    try std.testing.expectEqual(840, cpu.busy_count);
+    try std.testing.expectEqual(8400, cpu.busy_count);
     try std.testing.expectEqual(450, cpu.frequency_ghz);
     try std.testing.expectEqual(5100, cpu.temperature_celsius);
     try std.testing.expectEqual(453, cpu.thread_count);
@@ -802,8 +802,8 @@ test "Cpu.fromSamples when the busy share is at a limit" {
     };
     const cases = [_]struct { time_ticks_busy: u64, busy_count: u32 }{
         .{ .time_ticks_busy = 0, .busy_count = 0 },
-        .{ .time_ticks_busy = 200, .busy_count = 200 },
-        .{ .time_ticks_busy = 250, .busy_count = 200 },
+        .{ .time_ticks_busy = 200, .busy_count = 2000 },
+        .{ .time_ticks_busy = 250, .busy_count = 2000 },
     };
     for (cases) |case| {
         const sample_newest: CpuSample = .{
@@ -907,6 +907,6 @@ test "Cpu.fromSamples when the window is full" {
         .thread_count = null,
         .temperature_millicelsius = null,
     });
-    try std.testing.expectEqual(6400, cpu.busy_count);
+    try std.testing.expectEqual(64_000, cpu.busy_count);
     try std.testing.expectEqual(420, cpu.frequency_ghz);
 }

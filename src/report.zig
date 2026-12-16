@@ -223,7 +223,7 @@ test "Report.fromHistory" {
     try std.testing.expectEqualDeep(Cpu{
         .model = "Ryzen 9 9955HX",
         .count = 2,
-        .busy_count = 160,
+        .busy_count = 1600,
         .frequency_ghz = 400,
         .temperature_celsius = 4500,
         .thread_count = 500,
@@ -258,21 +258,21 @@ test "Report.fromHistory" {
     try std.testing.expectEqualSlices(Service, &.{
         .{
             .unit = .monad_execution,
-            .cpu_busy_count = 100,
+            .cpu_busy_count = 1000,
             .memory_size_used = 2 * stdx.MiB,
             .memory_size_cache = 4096,
             .thread_count = 40,
         },
         .{
             .unit = .monad_bft,
-            .cpu_busy_count = 50,
+            .cpu_busy_count = 500,
             .memory_size_used = 1 * stdx.MiB,
             .memory_size_cache = 4096,
             .thread_count = 29,
         },
     }, report.servicesRunning());
     try std.testing.expectEqual(Others{
-        .cpu_busy_count = 10,
+        .cpu_busy_count = 100,
         .memory_size_used = 15_564 * stdx.KiB - 3 * stdx.MiB,
         .thread_count = 431,
     }, report.others);

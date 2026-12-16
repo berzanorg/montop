@@ -181,14 +181,14 @@ const services_example: [service.service_count]Service = services: {
     var services: [service.service_count]Service = undefined;
     services[0] = .{
         .unit = .monad_execution,
-        .cpu_busy_count = 412,
+        .cpu_busy_count = 4120,
         .memory_size_used = 17_179_869_184,
         .memory_size_cache = 268_435_456,
         .thread_count = 40,
     };
     services[1] = .{
         .unit = .monad_bft,
-        .cpu_busy_count = 105,
+        .cpu_busy_count = 1050,
         .memory_size_used = 2_147_483_648,
         .memory_size_cache = 1_048_576,
         .thread_count = 29,
@@ -201,7 +201,7 @@ const report_example: Report = .{
     .cpu = .{
         .model = "Ryzen 9 9955HX",
         .count = 32,
-        .busy_count = 524,
+        .busy_count = 5240,
         .frequency_ghz = 450,
         .temperature_celsius = 4512,
         .thread_count = 1503,
@@ -235,7 +235,7 @@ const report_example: Report = .{
     },
     .services = services_example,
     .service_count_running = 2,
-    .others = .{ .cpu_busy_count = 7, .memory_size_used = 2_684_354_560, .thread_count = 1434 },
+    .others = .{ .cpu_busy_count = 70, .memory_size_used = 2_684_354_560, .thread_count = 1434 },
     .node = .{
         .role = .validator,
         .status = .live,
@@ -282,7 +282,7 @@ const report_example: Report = .{
 const line_example =
     \\{"montop_version":"0.1.2",
 ++
-    \\"cpu":{"model":"Ryzen 9 9955HX","count":32,"busy_count":5.24,"frequency_ghz":4.50,
+    \\"cpu":{"model":"Ryzen 9 9955HX","count":32,"busy_count":5.240,"frequency_ghz":4.50,
 ++
     \\"temperature_celsius":45.12,"thread_count":1503},
 ++
@@ -302,15 +302,15 @@ const line_example =
 ++
     \\"write_bytes_per_second":52428800,"write_latency_us":23},
 ++
-    \\"services":[{"unit":"monad-execution","cpu_busy_count":4.12,
+    \\"services":[{"unit":"monad-execution","cpu_busy_count":4.120,
 ++
     \\"memory_size_used":17179869184,"memory_size_cache":268435456,"thread_count":40},
 ++
-    \\{"unit":"monad-bft","cpu_busy_count":1.05,"memory_size_used":2147483648,
+    \\{"unit":"monad-bft","cpu_busy_count":1.050,"memory_size_used":2147483648,
 ++
     \\"memory_size_cache":1048576,"thread_count":29}],
 ++
-    \\"others":{"cpu_busy_count":0.07,"memory_size_used":2684354560,"thread_count":1434},
+    \\"others":{"cpu_busy_count":0.070,"memory_size_used":2684354560,"thread_count":1434},
 ++
     \\"node":{"role":"validator","status":"live","chain":"mainnet","version":"0.12.3",
 ++
