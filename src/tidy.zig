@@ -14,7 +14,7 @@ const file_count_max = 32;
 const path_size_max = 32;
 
 /// This is the most bytes in a file.
-const file_size_max = 128 * stdx.KiB;
+const file_size_max = 256 * stdx.KiB;
 
 const Errors = struct {
     count: u32 = 0,
