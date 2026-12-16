@@ -76,6 +76,15 @@ const result_canceled = -@as(i32, @backingInt(linux.E.CANCELED));
 /// This is the result of a write to a full disk (`man 2 write`).
 const result_no_space = -@as(i32, @backingInt(linux.E.NOSPC));
 
+/// This is the result of a terminal read in the background with `SIGTTIN` blocked
+/// (`__tty_check_change` in `drivers/tty/tty_jobctrl.c`).
+/// A terminal write gives it after a hang up (`hung_up_tty_write` in `drivers/tty/tty_io.c`).
+const result_io_error = -@as(i32, @backingInt(linux.E.IO));
+
+/// This is the result of a ring write to the terminal that a signal stops before any byte
+/// (`n_tty_write` in `drivers/tty/n_tty.c`, `io_rw_done` in `io_uring/rw.c`).
+const result_interrupted = -@as(i32, @backingInt(linux.E.INTR));
+
 /// This is like `fs.inotify.max_queued_events` (`fs/notify/inotify/inotify_user.c`).
 /// A small limit lets a short test fill the queue.
 pub const inotify_event_count_max = 4;
@@ -148,9 +157,12 @@ pub const FakeTerminal = struct {
     /// This is `false` while another process group is in the foreground.
     is_foreground: bool = true,
     termios: linux.termios = std.mem.zeroes(linux.termios),
-    /// This takes the bytes of `writeTerminal`, through a writer that the test owns.
+    /// These are the typed bytes that no read took yet, which the test owns.
+    input: []const u8 = "",
+    /// This takes the bytes written to the terminal, through a writer that the test owns.
     output: ?*std.Io.Writer = null,
     /// This makes every call on the terminal fail, as after a hang up.
+    /// A ring read gives 0 bytes instead.
     is_hung_up: bool = false,
 };
 
@@ -176,7 +188,7 @@ pub const Options = struct {
     /// This makes `openSocket` fail, like a process with no file number left.
     socket_fail: Chance = .never,
     /// This makes a read done 1 ms to 2 ticks after the kernel takes it, like a read that waits.
-    /// It does not delay an inotify read or a signalfd read.
+    /// It does not delay an inotify read, a signalfd read or a terminal read.
     read_slow: Chance = .never,
     /// This makes a connect done 1 ms to 2 ticks after the kernel takes it, like a busy machine.
     /// It does not delay a connect to a server that hangs.
@@ -196,6 +208,7 @@ pub const Options = struct {
     /// This makes a write take only some of its bytes, like an almost full pipe or terminal.
     write_short: Chance = .never,
     /// This makes a write fail, like on a full disk or terminal.
+    /// On the terminal it gives `-EINTR`, as a full terminal makes a write wait, not fail.
     write_fail: Chance = .never,
 };
 
@@ -310,6 +323,7 @@ const Request = struct {
     open_file: OpenFile,
     /// This is the time a file read or a connect is done.
     /// For a receive, it is the time its bytes arrive.
+    /// For a terminal read taken in the background, it is the time of the submit.
     /// It is set when the kernel takes the request.
     /// Without a clock deadline, it is the largest time.
     ready_ms: u64,
@@ -498,25 +512,32 @@ pub const IO = struct {
     }
 
     /// This checks that every file and the socket are closed.
-    /// An inotify instance and a signalfd may each stay open while one read of it runs.
+    /// An inotify instance, a signalfd and the terminal may each stay open while one read runs.
     /// Linux cancels such a read when it tears down the ring (`io_uring/io_uring.c`).
     pub fn deinit(io: *IO) void {
-        for (io.open_files) |open_file| {
-            assert(open_file == null or open_file.? == .inotify or open_file.? == .signalfd);
-        }
-        if (io.inotify == null and io.signalfd_mask == null) return;
+        var is_terminal_open = false;
+        for (io.open_files) |open_file| switch (open_file orelse continue) {
+            .inotify, .signalfd => {},
+            .terminal => is_terminal_open = true,
+            // Standard output has no number in `open_files`.
+            .file, .socket, .stdout => unreachable,
+        };
+        if (io.inotify == null and io.signalfd_mask == null and !is_terminal_open) return;
         assert(io.completed_count == 0);
         assert(io.queued_count == 0);
         var inotify_read_count: u32 = 0;
         var signalfd_read_count: u32 = 0;
+        var terminal_read_count: u32 = 0;
         for (io.requests[0..io.running_count]) |running| switch (running.open_file) {
             .inotify => inotify_read_count += 1,
             .signalfd => signalfd_read_count += 1,
-            // Every file, the socket and the terminal are closed, and a write is done at once.
-            .file, .socket, .stdout, .terminal => unreachable,
+            .terminal => terminal_read_count += 1,
+            // Every file and the socket are closed, and a write is done at once.
+            .file, .socket, .stdout => unreachable,
         };
         assert(inotify_read_count == @intFromBool(io.inotify != null));
         assert(signalfd_read_count == @intFromBool(io.signalfd_mask != null));
+        assert(terminal_read_count == @intFromBool(is_terminal_open));
     }
 
     /// This queues a read and fills its buffer with `junk`.
@@ -524,7 +545,7 @@ pub const IO = struct {
         assert(buffer.len > 0);
         assert(buffer.len <= std.math.maxInt(u32));
         const open_file = io.getOpenFile(fd).*;
-        assert(open_file == .file or open_file == .inotify or open_file == .signalfd);
+        assert(open_file != .socket and open_file != .stdout);
         @memset(buffer, junk);
         io.queue(user_data, fd, .{ .read = buffer });
     }
@@ -568,34 +589,40 @@ pub const IO = struct {
         io.queue(user_data, fd, .{ .receive = buffer });
     }
 
-    /// This queues a write to standard output.
-    /// The write is done at once, like a write with room in the file, pipe or socket.
+    /// This queues a write to standard output or the terminal.
+    /// The write is done at once, like a write with room in the file, pipe, socket or terminal.
     pub fn queueWrite(io: *IO, user_data: UserData, fd: i32, buffer: []const u8) void {
         assert(buffer.len > 0);
         assert(buffer.len <= std.math.maxInt(i32));
-        assert(fd == std.posix.STDOUT_FILENO);
-        assert(io.stdout != null);
+        if (fd == std.posix.STDOUT_FILENO) {
+            assert(io.stdout != null);
+        } else {
+            assert(io.getOpenFile(fd).* == .terminal);
+        }
         assert(user_data.operation == .line_write);
         assert(user_data.slot == 0);
         io.queue(user_data, fd, .{ .write = buffer });
     }
 
-    /// This ends the running request of the socket with `-ECANCELED`.
-    /// Like Linux, the fake posts that completion before the call returns
+    /// This ends every running request of the socket or the terminal with `-ECANCELED`.
+    /// Like Linux, the fake posts those completions before the call returns
     /// (`io_poll_cancel_req` in `io_uring/poll.c`).
     /// A queued request, or a done one, stays as it is.
     pub fn cancelSync(io: *IO, fd: i32) void {
-        assert(io.getOpenFile(fd).* == .socket);
-        const running_requests = io.requests[io.completed_count..][0..io.running_count];
-        for (running_requests, 0..) |*running, index| switch (running.open_file) {
-            .file, .inotify, .stdout, .terminal, .signalfd => {},
-            .socket => {
+        const open_file = io.getOpenFile(fd).*;
+        assert(open_file == .socket or open_file == .terminal);
+        // This counts the running requests passed over, which stay running.
+        var index: u32 = 0;
+        for (0..io.running_count) |_| {
+            const running = &io.requests[io.completed_count + index];
+            if (running.open_file == std.meta.activeTag(open_file)) {
                 running.result = result_canceled;
-                // The index is below `submission_entry_count`, so it fits in `u32`.
-                io.moveDone(@intCast(index));
-                return;
-            },
-        };
+                io.moveDone(index);
+            } else {
+                index += 1;
+            }
+        }
+        assert(index == io.running_count);
     }
 
     /// This queues a request of any kind.
@@ -630,6 +657,7 @@ pub const IO = struct {
     /// A file read that is not slow is done at once, as a `/proc` read is (`io_uring/rw.c`).
     /// An inotify read is done once its instance has an event.
     /// A signalfd read is done once a signal waits.
+    /// A terminal read is done once a byte waits, or at once in the background or after a hang up.
     /// A connect that is not slow is done at once, unless the server hangs.
     /// The kernel may take none, as `io_linux.zig` allows.
     pub fn submit(io: *IO) void {
@@ -644,19 +672,26 @@ pub const IO = struct {
         // The first queued requests become the last running ones without a move.
         for (io.requests[io.completed_count + io.running_count ..][0..taken_count]) |*taken| {
             // A queued request of a number that is closed and not opened again is a bug.
-            taken.open_file = if (taken.kind == .write) .stdout else io.getOpenFile(taken.fd).*;
+            taken.open_file = if (taken.fd == std.posix.STDOUT_FILENO)
+                .stdout
+            else
+                io.getOpenFile(taken.fd).*;
             switch (taken.open_file) {
                 .file => taken.ready_ms = io.drawReadyMs(io.options.read_slow),
                 .inotify, .signalfd => taken.ready_ms = std.math.maxInt(u64),
                 .stdout => taken.ready_ms = io.clock_ms,
-                // The `openTerminal` call asserts that no queued request has the terminal's number.
-                .terminal => unreachable,
+                .terminal => taken.ready_ms = switch (taken.kind) {
+                    .read => if (io.terminal.?.is_foreground) std.math.maxInt(u64) else io.clock_ms,
+                    .write => io.clock_ms,
+                    // A socket request stays on the socket, as its `close` asserts none is queued.
+                    .connect, .send, .receive => unreachable,
+                },
                 .socket => {
                     const socket = &io.socket.?;
                     switch (taken.kind) {
                         // The `queueRead` call asserts that a read never lands on the socket.
                         .read => unreachable,
-                        // A write always goes to standard output.
+                        // The `queueWrite` call asserts that a write never lands on the socket.
                         .write => unreachable,
                         .connect => |address| {
                             assert(socket.server == null);
@@ -760,16 +795,26 @@ pub const IO = struct {
                 running.result = inotify.read(running.kind.read);
             },
             .signalfd => running.result = io.readSignalfd(running.kind.read) orelse return false,
-            .stdout => running.result = io.writeStdout(running.kind.write),
-            // The `submit` call asserts that no request lands on the terminal.
-            .terminal => unreachable,
+            .stdout => {
+                const buffer = running.kind.write;
+                running.result = io.completeWrite(io.stdout.?, buffer, result_no_space);
+            },
+            .terminal => running.result = switch (running.kind) {
+                .read => io.completeTerminalRead(running) orelse return false,
+                .write => |buffer| if (io.terminal.?.is_hung_up)
+                    result_io_error
+                else
+                    io.completeWrite(io.terminal.?.output.?, buffer, result_interrupted),
+                // The `submit` call asserts that a socket request stays on the socket.
+                .connect, .send, .receive => unreachable,
+            },
             .socket => {
                 // The `close` call asserts that no request of a closed socket runs.
                 const socket = &io.socket.?;
                 switch (running.kind) {
                     // The `queueRead` call asserts that a read never lands on the socket.
                     .read => unreachable,
-                    // A write always goes to standard output.
+                    // The `queueWrite` call asserts that a write never lands on the socket.
                     .write => unreachable,
                     .connect => {
                         if (running.ready_ms > io.clock_ms) return false;
@@ -863,7 +908,12 @@ pub const IO = struct {
         const taken = io.requests[0 .. io.completed_count + io.running_count];
         const queued = io.requests[taken.len..][0..io.queued_count];
         switch (io.open_files[index].?) {
-            .file, .terminal => {},
+            .file => {},
+            .terminal => {
+                // Linux keeps the terminal open while a request holds it, so none may run here.
+                for (taken[io.completed_count..]) |running| assert(running.open_file != .terminal);
+                for (queued) |request| assert(request.fd != fd);
+            },
             .inotify => {
                 // Unlike Linux, the fake drops an instance that a ring read holds.
                 // A done read whose completion is not taken is fine.
@@ -974,6 +1024,7 @@ pub const IO = struct {
     pub fn openTerminal(io: *IO) ?i32 {
         const terminal = io.terminal orelse return null;
         if (terminal.is_hung_up) return null;
+        for (io.open_files) |open_file| assert(open_file == null or open_file.? != .terminal);
         const fd = io.insertOpenFile(.terminal);
         const taken = io.requests[0 .. io.completed_count + io.running_count];
         const queued = io.requests[taken.len..][0..io.queued_count];
@@ -1074,13 +1125,34 @@ pub const IO = struct {
         return @intCast(size);
     }
 
-    /// This writes the bytes to `stdout`, or only the first ones when the write is short.
-    fn writeStdout(io: *IO, buffer: []const u8) i32 {
-        if (io.drawFault(io.options.write_fail)) return result_no_space;
+    /// This returns the result of a ring read of the terminal, or `null` while it waits.
+    /// A read looks at the foreground when the kernel takes it and when bytes wake it
+    /// (`n_tty_read` in `drivers/tty/n_tty.c`).
+    fn completeTerminalRead(io: *IO, running: *const Request) ?i32 {
+        const terminal = &io.terminal.?;
+        // A hang up wakes the read, which gives 0 (`hung_up_tty_read` in `drivers/tty/tty_io.c`).
+        if (terminal.is_hung_up) return 0;
+        if (terminal.input.len == 0 and running.ready_ms > io.clock_ms) return null;
+        if (!terminal.is_foreground) return result_io_error;
+        // A read that the kernel takes in the background fails above, in the same submit.
+        assert(terminal.input.len > 0);
+        const buffer = running.kind.read;
+        const size = @min(buffer.len, terminal.input.len, read_size_max);
+        @memcpy(buffer[0..size], terminal.input[0..size]);
+        terminal.input = terminal.input[size..];
+        comptime assert(read_size_max <= std.math.maxInt(i32));
+        return @intCast(size);
+    }
+
+    /// This returns the result of a ring write to `output`.
+    /// It writes the bytes, or only the first ones when the write is short.
+    fn completeWrite(io: *IO, output: *std.Io.Writer, buffer: []const u8, result_failed: i32) i32 {
+        assert(result_failed < 0);
+        if (io.drawFault(io.options.write_fail)) return result_failed;
         const size = io.drawWriteSize(buffer.len);
         // The test's writer has room for every byte it expects.
-        io.stdout.?.writeAll(buffer[0..size]) catch unreachable;
-        assert(size <= std.math.maxInt(i32));
+        output.writeAll(buffer[0..size]) catch unreachable;
+        // The `queueWrite` call asserts that the size fits.
         return @intCast(size);
     }
 
@@ -1699,10 +1771,10 @@ test "IO.queueReceive when the server is silent" {
     try testCancel(&io, fd);
 }
 
-/// This writes to standard output once and returns the result.
-fn testWrite(io: *IO, bytes: []const u8) !i32 {
+/// This writes once through the ring and returns the result.
+fn testWrite(io: *IO, fd: i32, bytes: []const u8) !i32 {
     const user_data: UserData = .{ .operation = .line_write };
-    io.queueWrite(user_data, std.posix.STDOUT_FILENO, bytes);
+    io.queueWrite(user_data, fd, bytes);
     io.submit();
     const completion = io.take().?;
     try testing.expectEqual(user_data, completion.user_data);
@@ -1717,7 +1789,7 @@ test "IO.queueWrite" {
     io.stdout = &stdout;
 
     // The write is whole and done at the submit.
-    try testing.expectEqual(3, try testWrite(&io, "{}\n"));
+    try testing.expectEqual(3, try testWrite(&io, std.posix.STDOUT_FILENO, "{}\n"));
     try testing.expectEqualStrings("{}\n", stdout.buffered());
 }
 
@@ -1729,13 +1801,13 @@ test "IO.queueWrite when the write is short" {
     io.stdout = &stdout;
 
     // A short write takes the first bytes, at least one.
-    const size = try testWrite(&io, "{}\n");
+    const size = try testWrite(&io, std.posix.STDOUT_FILENO, "{}\n");
     try testing.expect(size >= 1);
     try testing.expect(size < 3);
     try testing.expectEqualStrings("{}\n"[0..@intCast(size)], stdout.buffered());
     // A single byte is always whole.
     stdout.end = 0;
-    try testing.expectEqual(1, try testWrite(&io, "\n"));
+    try testing.expectEqual(1, try testWrite(&io, std.posix.STDOUT_FILENO, "\n"));
     try testing.expectEqualStrings("\n", stdout.buffered());
 }
 
@@ -1746,7 +1818,7 @@ test "IO.queueWrite when the write fails" {
     var stdout: std.Io.Writer = .fixed(&buffer);
     io.stdout = &stdout;
 
-    try testing.expectEqual(result_no_space, try testWrite(&io, "{}\n"));
+    try testing.expectEqual(result_no_space, try testWrite(&io, std.posix.STDOUT_FILENO, "{}\n"));
     try testing.expectEqualStrings("", stdout.buffered());
 }
 
@@ -2485,8 +2557,8 @@ fn buildSignalRecord(signal: linux.SIG) [signal_record_size]u8 {
     return std.mem.toBytes(record);
 }
 
-/// This queues a signalfd read, submits it and takes its completion, if it is done.
-fn testReadSignalfd(io: *IO, fd: i32, buffer: []u8) ?Completion {
+/// This queues a read, submits it and takes its completion, if it is done.
+fn testRead(io: *IO, fd: i32, buffer: []u8) ?Completion {
     io.queueRead(.{ .operation = .file_read }, fd, buffer);
     io.submit();
     return io.take();
@@ -2519,7 +2591,7 @@ test "IO.openSignalfd when the signal is sent before the read" {
 
     linux.sigaddset(&io.signals_pending, .WINCH);
     var buffer: [signal_record_size]u8 = undefined;
-    try testing.expectEqual(signal_record_size, testReadSignalfd(&io, fd, &buffer).?.result);
+    try testing.expectEqual(signal_record_size, testRead(&io, fd, &buffer).?.result);
     try testing.expectEqualSlices(u8, &buildSignalRecord(.WINCH), &buffer);
 }
 
@@ -2531,7 +2603,7 @@ test "IO.openSignalfd when several signals wait" {
 
     io.signals_pending = buildSignals(&.{ .URG, .WINCH });
     var buffer: [2 * signal_record_size]u8 = undefined;
-    try testing.expectEqual(2 * signal_record_size, testReadSignalfd(&io, fd, &buffer).?.result);
+    try testing.expectEqual(2 * signal_record_size, testRead(&io, fd, &buffer).?.result);
     const records = buildSignalRecord(.URG) ++ buildSignalRecord(.WINCH);
     try testing.expectEqualSlices(u8, &records, &buffer);
 }
@@ -2545,9 +2617,9 @@ test "IO.openSignalfd when more signals wait than fit" {
     io.signals_pending = buildSignals(&.{ .URG, .WINCH });
     // A buffer 1 byte short of two records gets only the first.
     var buffer: [2 * signal_record_size - 1]u8 = undefined;
-    try testing.expectEqual(signal_record_size, testReadSignalfd(&io, fd, &buffer).?.result);
+    try testing.expectEqual(signal_record_size, testRead(&io, fd, &buffer).?.result);
     try testing.expectEqualSlices(u8, &buildSignalRecord(.URG), buffer[0..signal_record_size]);
-    try testing.expectEqual(signal_record_size, testReadSignalfd(&io, fd, &buffer).?.result);
+    try testing.expectEqual(signal_record_size, testRead(&io, fd, &buffer).?.result);
     try testing.expectEqualSlices(u8, &buildSignalRecord(.WINCH), buffer[0..signal_record_size]);
 }
 
@@ -2559,10 +2631,10 @@ test "IO.openSignalfd when the buffer is too small" {
 
     linux.sigaddset(&io.signals_pending, .WINCH);
     var buffer: [signal_record_size]u8 = undefined;
-    const too_small = testReadSignalfd(&io, fd, buffer[0 .. signal_record_size - 1]).?;
+    const too_small = testRead(&io, fd, buffer[0 .. signal_record_size - 1]).?;
     try testing.expectEqual(result_too_small, too_small.result);
     // The signal stays for the next read.
-    try testing.expectEqual(signal_record_size, testReadSignalfd(&io, fd, &buffer).?.result);
+    try testing.expectEqual(signal_record_size, testRead(&io, fd, &buffer).?.result);
     try testing.expectEqualSlices(u8, &buildSignalRecord(.WINCH), &buffer);
 }
 
@@ -2602,7 +2674,7 @@ test "IO.openSignalfd when a signal waits from before a close" {
     const fd = io.openSignalfd(buildSignals(&.{.URG})).?;
     defer io.close(fd);
     var buffer: [signal_record_size]u8 = undefined;
-    try testing.expectEqual(signal_record_size, testReadSignalfd(&io, fd, &buffer).?.result);
+    try testing.expectEqual(signal_record_size, testRead(&io, fd, &buffer).?.result);
     try testing.expectEqualSlices(u8, &buildSignalRecord(.URG), &buffer);
 }
 
@@ -2897,4 +2969,230 @@ test "IO.writeTerminal when the terminal hangs up" {
     io.terminal.?.is_hung_up = true;
     try testing.expectEqual(null, io.writeTerminal(fd, "abc"));
     try testing.expectEqualStrings("", output.buffered());
+}
+
+test "IO.queueRead when the file is a terminal" {
+    var opened = testOpenTerminal(.{}, .{ .seed = 1 });
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    var buffer: [4]u8 = undefined;
+    io.queueRead(.{ .operation = .file_read }, fd, &buffer);
+    io.submitAndWait(constants.tick_ms);
+    try testing.expectEqual(null, io.take());
+    io.terminal.?.input = "q";
+    io.submit();
+    try testing.expectEqual(1, io.take().?.result);
+    try testing.expectEqualSlices(u8, "q" ++ @as([3]u8, @splat(junk)), &buffer);
+    try testing.expectEqualStrings("", io.terminal.?.input);
+}
+
+test "IO.queueRead when bytes wait on the terminal" {
+    // A read takes at most the 4 bytes of its buffer.
+    const cases = [_]struct { input: []const u8, size: i32 }{
+        .{ .input = "abc", .size = 3 },
+        .{ .input = "abcd", .size = 4 },
+        .{ .input = "abcde", .size = 4 },
+    };
+    for (cases) |case| {
+        var opened = testOpenTerminal(.{ .input = case.input }, .{ .seed = 1 });
+        const io = &opened.io;
+        const fd = opened.fd;
+        defer testClose(io, fd);
+
+        var buffer: [4]u8 = undefined;
+        try testing.expectEqual(case.size, testRead(io, fd, &buffer).?.result);
+        const size: usize = @intCast(case.size);
+        try testing.expectEqualStrings(case.input[0..size], buffer[0..size]);
+        try testing.expectEqualStrings(case.input[size..], io.terminal.?.input);
+    }
+}
+
+test "IO.queueRead when the terminal hangs up" {
+    var opened = testOpenTerminal(.{}, .{ .seed = 1 });
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    var buffer: [4]u8 = undefined;
+    try testing.expectEqual(null, testRead(io, fd, &buffer));
+    io.terminal.?.is_hung_up = true;
+    io.submit();
+    try testing.expectEqual(0, io.take().?.result);
+}
+
+test "IO.queueRead when the terminal hangs up in the background" {
+    var opened = testOpenTerminal(.{ .is_foreground = false }, .{ .seed = 1 });
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    // A hang up comes before the background check, so the read gives 0 at the submit.
+    io.terminal.?.is_hung_up = true;
+    var buffer: [4]u8 = undefined;
+    try testing.expectEqual(0, testRead(io, fd, &buffer).?.result);
+}
+
+test "IO.queueRead when the terminal is in the background" {
+    // The read fails at the submit and leaves the bytes.
+    for ([_][]const u8{ "", "q" }) |input| {
+        const terminal: FakeTerminal = .{ .is_foreground = false, .input = input };
+        var opened = testOpenTerminal(terminal, .{ .seed = 1 });
+        const io = &opened.io;
+        const fd = opened.fd;
+        defer testClose(io, fd);
+
+        var buffer: [4]u8 = undefined;
+        try testing.expectEqual(result_io_error, testRead(io, fd, &buffer).?.result);
+        try testing.expectEqualStrings(input, io.terminal.?.input);
+    }
+}
+
+test "IO.queueRead when the terminal goes to the background during the read" {
+    var opened = testOpenTerminal(.{}, .{ .seed = 1 });
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    var buffer: [4]u8 = undefined;
+    try testing.expectEqual(null, testRead(io, fd, &buffer));
+    // In the background the read waits for bytes, then fails and leaves them.
+    io.terminal.?.is_foreground = false;
+    io.submit();
+    try testing.expectEqual(null, io.take());
+    io.terminal.?.input = "q";
+    io.submit();
+    try testing.expectEqual(result_io_error, io.take().?.result);
+    try testing.expectEqualStrings("q", io.terminal.?.input);
+}
+
+test "IO.queueWrite when the file is a terminal" {
+    // With `TOSTOP` off a background write works (`n_tty_write` in `drivers/tty/n_tty.c`).
+    for ([_]bool{ true, false }) |is_foreground| {
+        var buffer: [8]u8 = undefined;
+        var output: std.Io.Writer = .fixed(&buffer);
+        const terminal: FakeTerminal = .{ .is_foreground = is_foreground, .output = &output };
+        var opened = testOpenTerminal(terminal, .{ .seed = 1 });
+        const io = &opened.io;
+        const fd = opened.fd;
+        defer testClose(io, fd);
+
+        try testing.expectEqual(3, try testWrite(io, fd, "abc"));
+        try testing.expectEqualStrings("abc", output.buffered());
+    }
+}
+
+test "IO.queueWrite when the terminal write is short" {
+    var buffer: [8]u8 = undefined;
+    var output: std.Io.Writer = .fixed(&buffer);
+    const options: Options = .{ .seed = 1, .write_short = .always };
+    var opened = testOpenTerminal(.{ .output = &output }, options);
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    // A short write takes the first bytes, at least one.
+    const size = try testWrite(io, fd, "abc");
+    try testing.expect(size >= 1);
+    try testing.expect(size < 3);
+    try testing.expectEqualStrings("abc"[0..@intCast(size)], output.buffered());
+}
+
+test "IO.queueWrite when the terminal write fails" {
+    var buffer: [8]u8 = undefined;
+    var output: std.Io.Writer = .fixed(&buffer);
+    const options: Options = .{ .seed = 1, .write_fail = .always };
+    var opened = testOpenTerminal(.{ .output = &output }, options);
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    try testing.expectEqual(result_interrupted, try testWrite(io, fd, "abc"));
+    try testing.expectEqualStrings("", output.buffered());
+}
+
+test "IO.queueWrite when the terminal hangs up" {
+    var buffer: [8]u8 = undefined;
+    var output: std.Io.Writer = .fixed(&buffer);
+    var opened = testOpenTerminal(.{ .output = &output }, .{ .seed = 1 });
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    io.terminal.?.is_hung_up = true;
+    try testing.expectEqual(result_io_error, try testWrite(io, fd, "abc"));
+    try testing.expectEqualStrings("", output.buffered());
+}
+
+test "IO.cancelSync when the terminal has two reads and a write" {
+    var buffer: [8]u8 = undefined;
+    var output: std.Io.Writer = .fixed(&buffer);
+    var opened = testOpenTerminal(.{ .output = &output }, .{ .seed = 1 });
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer testClose(io, fd);
+
+    var read_buffers: [2][4]u8 = undefined;
+    for (&read_buffers, 0..) |*read_buffer, slot| {
+        io.queueRead(.{ .operation = .file_read, .slot = @intCast(slot) }, fd, read_buffer);
+    }
+    io.queueWrite(.{ .operation = .line_write }, fd, "abc");
+    io.submit();
+    io.cancelSync(fd);
+    // The write was done at the submit, so it keeps its result.
+    try testing.expectEqual(3, io.take().?.result);
+    for (0..read_buffers.len) |slot| {
+        const completion = io.take().?;
+        try testing.expectEqual(slot, completion.user_data.slot);
+        try testing.expectEqual(result_canceled, completion.result);
+    }
+    try testing.expectEqual(null, io.take());
+}
+
+test "IO.cancelSync when a file read holds the terminal's number" {
+    var io, const file_fd = testOpen(&test_files, .{ .seed = 1, .read_slow = .always });
+    defer io.deinit();
+    io.terminal = .{};
+    var buffers: [2][4]u8 = undefined;
+    io.queueRead(.{ .operation = .file_read }, file_fd, &buffers[0]);
+    io.submit();
+    io.close(file_fd);
+    const fd = io.openTerminal().?;
+    defer io.close(fd);
+    try testing.expectEqual(file_fd, fd);
+
+    // Only the terminal's read ends, as the file read keeps its old file.
+    io.queueRead(.{ .operation = .file_read, .slot = 1 }, fd, &buffers[1]);
+    io.submit();
+    io.cancelSync(fd);
+    const completion = io.take().?;
+    try testing.expectEqual(1, completion.user_data.slot);
+    try testing.expectEqual(result_canceled, completion.result);
+    try testing.expectEqual(1, io.running_count);
+}
+
+test "IO.close when a terminal read is done" {
+    var opened = testOpenTerminal(.{ .input = "q" }, .{ .seed = 1 });
+    const io = &opened.io;
+    const fd = opened.fd;
+    defer io.deinit();
+
+    // A done read whose completion is not taken lets the terminal close.
+    var buffer: [4]u8 = undefined;
+    io.queueRead(.{ .operation = .file_read }, fd, &buffer);
+    io.submit();
+    io.close(fd);
+    try testing.expectEqual(1, io.take().?.result);
+}
+
+test "IO.deinit when a terminal read runs" {
+    var opened = testOpenTerminal(.{}, .{ .seed = 1 });
+    const io = &opened.io;
+    const fd = opened.fd;
+    var buffer: [4]u8 = undefined;
+    io.queueRead(.{ .operation = .file_read }, fd, &buffer);
+    io.submit();
+    try testing.expectEqual(1, io.running_count);
+    io.deinit();
 }

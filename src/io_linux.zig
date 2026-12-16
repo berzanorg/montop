@@ -19,6 +19,7 @@ const Dimensions = @import("io.zig").Dimensions;
 const stdx = @import("stdx.zig");
 
 /// With `O_NONBLOCK`, a write to a full terminal fails instead of waiting.
+/// It also lets a ring read or write wait by `poll`, not on a kernel worker (`io_uring/rw.c`).
 const terminal_flags: linux.O = .{
     .ACCMODE = .RDWR,
     .NOCTTY = true,
@@ -138,32 +139,26 @@ pub const IO = struct {
         entry.user_data = @bitCast(user_data);
     }
 
-    /// This makes the waiting operation of `fd` report `-ECANCELED`.
+    /// This makes every waiting operation of `fd` report `-ECANCELED`.
     /// A racing completion can keep its result (`io_poll_cancel` in `io_uring/poll.c`).
-    /// The completion is posted by task work before the call returns (`io_uring/poll.c`).
+    /// Task work posts the canceled poll requests before the call returns (`io_uring/poll.c`).
     /// An operation the kernel has not taken, or one already done, stays as it is.
+    /// A request on a kernel worker is not waited for and can complete later (`io_uring/cancel.c`).
     pub fn cancelSync(io: *IO, fd: i32) void {
         assert(fd >= 0);
         const cancel: linux.io_uring_sync_cancel_reg = .{
             .addr = 0,
             .fd = fd,
-            .flags = linux.IORING_ASYNC_CANCEL_FD,
-            // Wait for a racing completion (`io_sync_cancel` in `io_uring/cancel.c`).
-            .timeout = .{ .sec = -1, .nsec = -1 },
+            .flags = linux.IORING_ASYNC_CANCEL_FD | linux.IORING_ASYNC_CANCEL_ALL,
+            // With `ALL` the kernel never waits, so it skips the timeout (`io_uring/cancel.c`).
+            .timeout = .{ .sec = 0, .nsec = 0 },
             .pad = @splat(0),
         };
-        // The loop needs no limit.
-        // The kernel gives `EINTR` only while a worker runs the operation (`io_uring/cancel.c`).
-        while (true) {
-            // The kernel takes exactly one argument here (`io_uring/register.c`).
-            const result = linux.io_uring_register(io.ring.fd, .REGISTER_SYNC_CANCEL, &cancel, 1);
-            switch (linux.errno(result)) {
-                .SUCCESS, .NOENT => return,
-                .INTR => continue,
-                // The descriptor is open and the registration fields are valid.
-                else => unreachable,
-            }
-        }
+        // The kernel takes exactly one argument here (`io_uring/register.c`).
+        const result = linux.io_uring_register(io.ring.fd, .REGISTER_SYNC_CANCEL, &cancel, 1);
+        // The result counts the canceled operations (`__io_async_cancel` in `io_uring/cancel.c`).
+        // The descriptors are open and the registration fields are valid.
+        assert(linux.errno(result) == .SUCCESS);
     }
 
     /// This takes a submission entry and counts it as queued.
@@ -583,7 +578,7 @@ fn openPipe() ![2]i32 {
     return fds;
 }
 
-/// This writes all the bytes to a pipe or a socket.
+/// This writes all the bytes to a pipe, a socket or a pseudoterminal.
 fn writeBytes(fd: i32, bytes: []const u8) !void {
     const result = linux.write(fd, bytes.ptr, bytes.len);
     try testing.expectEqual(.SUCCESS, linux.errno(result));
@@ -1836,4 +1831,219 @@ test "IO.writeTerminal when the terminal hangs up" {
     defer io.close(slave);
 
     try testing.expectEqual(null, io.writeTerminal(slave, "abc"));
+}
+
+test "IO.queueRead when the file is a terminal" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const pseudoterminal = try openPseudoterminal(&io);
+    defer io.close(pseudoterminal.master);
+    defer io.close(pseudoterminal.slave);
+
+    var buffer: [8]u8 = undefined;
+    io.queueRead(.{ .operation = .file_read }, pseudoterminal.slave, &buffer);
+    io.submit();
+    try testing.expectEqual(0, io.queued_count);
+    try testing.expectEqual(null, io.take());
+    try expectNoWorker(&io);
+    // A new terminal reads whole lines, so the newline ends the read (`drivers/tty/n_tty.c`).
+    try writeBytes(pseudoterminal.master, "abc\n");
+    const completion = try testTake(&io);
+    try expectNoWorker(&io);
+    try testing.expectEqual(4, completion.result);
+    try testing.expectEqualStrings("abc\n", buffer[0..4]);
+}
+
+test "IO.queueRead when the terminal hangs up" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const pseudoterminal = try openPseudoterminal(&io);
+    defer io.close(pseudoterminal.slave);
+
+    var buffer: [8]u8 = undefined;
+    {
+        errdefer io.close(pseudoterminal.master);
+        io.queueRead(.{ .operation = .file_read }, pseudoterminal.slave, &buffer);
+        io.submit();
+        try testing.expectEqual(0, io.queued_count);
+        try testing.expectEqual(null, io.take());
+    }
+    // The hang up wakes the read, which gives 0 (`hung_up_tty_read` in `drivers/tty/tty_io.c`).
+    io.close(pseudoterminal.master);
+    try testing.expectEqual(0, (try testTake(&io)).result);
+    try expectNoWorker(&io);
+}
+
+/// This forks a child that leads a new process group in the caller's session.
+/// It returns 0 in the child.
+/// The terminal keeps the caller's group in the foreground.
+fn forkGroup() !linux.pid_t {
+    const result = linux.fork();
+    try testing.expectEqual(.SUCCESS, linux.errno(result));
+    assert(result <= std.math.maxInt(linux.pid_t));
+    const pid: linux.pid_t = @intCast(result);
+    if (pid > 0) return pid;
+    // A child leads no session, so it may start a group (`sys_setpgid` in `kernel/sys.c`).
+    assert(linux.errno(linux.setpgid(0, 0)) == .SUCCESS);
+    return pid;
+}
+
+test "IO.queueRead when the terminal is in the background" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const pseudoterminal = try openPseudoterminal(&io);
+    defer io.close(pseudoterminal.master);
+    defer io.close(pseudoterminal.slave);
+    // A line is ready, so only the background fails the read.
+    try writeBytes(pseudoterminal.master, "abc\n");
+
+    const pid = try forkSession(pseudoterminal.slave);
+    if (pid == 0) {
+        const pid_background = forkGroup() catch exitChild(false);
+        if (pid_background == 0) {
+            // With `SIGTTIN` blocked a background read fails (`__tty_check_change`).
+            const signals = buildSignals(&.{.TTIN});
+            assert(linux.errno(linux.sigprocmask(linux.SIG.BLOCK, &signals, null)) == .SUCCESS);
+            // The child makes its own ring, as it shares the memory of the test's ring.
+            var io_background = IO.init() catch exitChild(false);
+            var buffer: [8]u8 = undefined;
+            io_background.queueRead(.{ .operation = .file_read }, pseudoterminal.slave, &buffer);
+            io_background.submit();
+            const completion = io_background.take() orelse exitChild(false);
+            exitChild(completion.result == buildResultFailed(.IO));
+        }
+        expectChildPassed(pid_background) catch exitChild(false);
+        exitChild(true);
+    }
+    try expectChildPassed(pid);
+}
+
+test "IO.queueWrite when the file is a terminal" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const pseudoterminal = try openPseudoterminal(&io);
+    defer io.close(pseudoterminal.master);
+    defer io.close(pseudoterminal.slave);
+
+    io.queueWrite(.{ .operation = .line_write }, pseudoterminal.slave, "abc");
+    io.submit();
+    // A terminal with room takes the bytes at the submit.
+    try testing.expectEqual(3, io.take().?.result);
+    try expectNoWorker(&io);
+    var buffer: [8]u8 = undefined;
+    const result = linux.read(pseudoterminal.master, &buffer, buffer.len);
+    try testing.expectEqual(.SUCCESS, linux.errno(result));
+    try testing.expectEqualStrings("abc", buffer[0..result]);
+}
+
+/// This writes the bytes to the slave through the ring until a write waits for room.
+/// A pseudoterminal holds about 12 KiB (`pty_common_install`), so the 64 writes of 4 KiB fill it.
+fn fillPseudoterminal(io: *IO, slave: i32, bytes: *const [4096]u8) !void {
+    for (0..64) |_| {
+        io.queueWrite(.{ .operation = .line_write }, slave, bytes);
+        io.submit();
+        try testing.expectEqual(0, io.queued_count);
+        const completion = io.take() orelse return;
+        try testing.expectEqual(.line_write, completion.user_data.operation);
+        try testing.expect(completion.result > 0);
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "IO.queueWrite when the terminal is full" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const pseudoterminal = try openPseudoterminal(&io);
+    defer io.close(pseudoterminal.master);
+    defer io.close(pseudoterminal.slave);
+    // The master reads without waiting, so the loop below cannot hang.
+    const flags: linux.O = .{ .ACCMODE = .RDWR, .NONBLOCK = true };
+    const flags_bits: u32 = @bitCast(flags);
+    const flags_result = linux.fcntl(pseudoterminal.master, linux.F.SETFL, flags_bits);
+    try testing.expectEqual(.SUCCESS, linux.errno(flags_result));
+
+    const bytes: [4096]u8 = @splat('a');
+    try fillPseudoterminal(&io, pseudoterminal.slave, &bytes);
+    try expectNoWorker(&io);
+    // A read of the master wakes the write (`n_tty_check_unthrottle` in `drivers/tty/n_tty.c`).
+    var buffer: [4096]u8 = undefined;
+    const completion = for (0..10) |_| {
+        const errno = linux.errno(linux.read(pseudoterminal.master, &buffer, buffer.len));
+        try testing.expect(errno == .SUCCESS or errno == .AGAIN);
+        io.submitAndWait(constants.tick_ms);
+        if (io.take()) |completion| break completion;
+    } else return error.TestUnexpectedResult;
+    try expectNoWorker(&io);
+    try testing.expectEqual(.line_write, completion.user_data.operation);
+    try testing.expect(completion.result > 0);
+}
+
+test "IO.queueWrite when the terminal hangs up" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const slave = try openHungUpPseudoterminal(&io);
+    defer io.close(slave);
+
+    io.queueWrite(.{ .operation = .line_write }, slave, "abc");
+    io.submit();
+    try testing.expectEqual(buildResultFailed(.IO), io.take().?.result);
+    try expectNoWorker(&io);
+}
+
+test "IO.queueWrite when the terminal is in the background" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const pseudoterminal = try openPseudoterminal(&io);
+    defer io.close(pseudoterminal.master);
+    defer io.close(pseudoterminal.slave);
+
+    const pid = try forkSession(pseudoterminal.slave);
+    if (pid == 0) {
+        const pid_background = forkGroup() catch exitChild(false);
+        if (pid_background == 0) {
+            // The child makes its own ring, as it shares the memory of the test's ring.
+            var io_background = IO.init() catch exitChild(false);
+            // With `TOSTOP` off a background write works (`n_tty_write` in `drivers/tty/n_tty.c`).
+            io_background.queueWrite(.{ .operation = .line_write }, pseudoterminal.slave, "abc");
+            io_background.submit();
+            const completion = io_background.take() orelse exitChild(false);
+            expectNoWorker(&io_background) catch exitChild(false);
+            exitChild(completion.result == 3);
+        }
+        expectChildPassed(pid_background) catch exitChild(false);
+        exitChild(true);
+    }
+    try expectChildPassed(pid);
+}
+
+test "IO.cancelSync when a terminal read and a terminal write wait" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var io = try testInit();
+    defer io.deinit();
+    const pseudoterminal = try openPseudoterminal(&io);
+    defer io.close(pseudoterminal.master);
+    defer io.close(pseudoterminal.slave);
+
+    var buffer: [8]u8 = undefined;
+    io.queueRead(.{ .operation = .file_read }, pseudoterminal.slave, &buffer);
+    const bytes: [4096]u8 = @splat('a');
+    try fillPseudoterminal(&io, pseudoterminal.slave, &bytes);
+    try testing.expectEqual(2, io.in_flight_count);
+    io.cancelSync(pseudoterminal.slave);
+    // Both completions are posted when the call returns, in either order.
+    const first = io.take().?;
+    const second = io.take().?;
+    try expectNoWorker(&io);
+    try testing.expectEqual(buildResultFailed(.CANCELED), first.result);
+    try testing.expectEqual(buildResultFailed(.CANCELED), second.result);
+    try testing.expect(first.user_data.operation != second.user_data.operation);
+    try testing.expectEqual(null, io.take());
+    try testing.expectEqual(0, io.in_flight_count);
 }
