@@ -7,7 +7,6 @@ const cpu = @import("cpu.zig");
 const memory = @import("memory.zig");
 const metrics = @import("metrics.zig");
 const network = @import("network.zig");
-const node = @import("node.zig");
 const service = @import("service.zig");
 const triedb = @import("triedb.zig");
 const Metric = metrics.Metric;
@@ -37,8 +36,6 @@ pub const Sample = struct {
     cpu_temperature_millicelsius: ?u32,
     cpu_pressure_stall_us: ?u64,
     meminfo: ?memory.Meminfo,
-    hugepage_count_free_2mib: ?u64,
-    hugepage_count_free_1gib: ?u64,
     /// This points at storage filled once at startup.
     interface_name: ?[]const u8,
     /// This holds the counters of the interface that had the default route at startup.
@@ -49,7 +46,7 @@ pub const Sample = struct {
     services: std.enums.EnumArray(Unit, ?UnitReading),
 
     comptime {
-        assert(@sizeOf(Sample) == 4752);
+        assert(@sizeOf(Sample) == 4712);
     }
 };
 
@@ -95,7 +92,7 @@ pub const History = struct {
     vote_count_missed_increase: ?u64,
 
     comptime {
-        assert(@sizeOf(History) == 14560);
+        assert(@sizeOf(History) == 12752);
     }
 
     pub const empty: History = .{
@@ -327,7 +324,7 @@ pub const History = struct {
         for (&history.metrics) |*slot| {
             const slot_metrics = if (slot.*) |*slot_metrics| slot_metrics else return;
             const slot_vote_count_missed =
-                node.calculateVoteCountMissed(slot_metrics) orelse return;
+                slot_metrics.calculateVoteCountMissed() orelse return;
             vote_count_missed_min = @min(vote_count_missed_min, slot_vote_count_missed);
         }
         // The first value gives an increase of 0.
@@ -399,8 +396,6 @@ pub fn buildSample(time_ms: u64) Sample {
         .cpu_temperature_millicelsius = null,
         .cpu_pressure_stall_us = null,
         .meminfo = null,
-        .hugepage_count_free_2mib = null,
-        .hugepage_count_free_1gib = null,
         .interface_name = null,
         .link_stats = null,
         .udp_in_error_count = null,
@@ -477,9 +472,7 @@ test "History.push" {
     sample.disk_stat = .{
         .read_ios = 1,
         .read_ticks = 2,
-        .write_ios = 3,
         .write_sectors = 4,
-        .write_ticks = 5,
     };
     sample.services.set(.monad_bft, .{
         .usage_usec = 7000,
@@ -490,7 +483,7 @@ test "History.push" {
     const response_first = metrics.buildResponse(&.{
         .{ .metric = .monad_total_uptime_us, .value = 10_000_000 },
         .{ .metric = .monad_execution_ledger_block_num, .value = 5 },
-        .{ .metric = .monad_state_consensus_events_local_timeout, .value = 7 },
+        .{ .metric = .monad_state_consensus_events_enter_new_round_tc, .value = 7 },
     });
     history.push(&sample, .{ .response = &response_first });
 
@@ -503,7 +496,7 @@ test "History.push" {
     const response = metrics.buildResponse(&.{
         .{ .metric = .monad_total_uptime_us, .value = 10_250_000 },
         .{ .metric = .monad_execution_ledger_block_num, .value = 6 },
-        .{ .metric = .monad_state_consensus_events_local_timeout, .value = 9 },
+        .{ .metric = .monad_state_consensus_events_enter_new_round_tc, .value = 9 },
     });
     history.push(&sample, .{ .response = &response });
 
@@ -538,7 +531,7 @@ test "History.push" {
     try std.testing.expectEqual(response, history.response_newest.?);
     try std.testing.expectEqual(10_250_000, history.block_change_uptime_us);
     const timeout_increase =
-        history.metrics_increase.get(.monad_state_consensus_events_local_timeout);
+        history.metrics_increase.get(.monad_state_consensus_events_enter_new_round_tc);
     try std.testing.expectEqual(9 - 7, timeout_increase);
     try std.testing.expectEqual(250, history.sample_newest.?.time_ms);
 }
@@ -590,9 +583,7 @@ test "History.push when the samples are random" {
         disk_stat.* = if (random.boolean()) null else .{
             .read_ios = random.int(u64),
             .read_ticks = 0,
-            .write_ios = 0,
             .write_sectors = 0,
-            .write_ticks = 0,
         };
         var sample = buildSample(time_ms);
         sample.disk_stat = disk_stat.*;
@@ -733,7 +724,7 @@ test "History.push when a UDP increase is the largest" {
 }
 
 test "History.push when a metric count goes down" {
-    const metric: Metric = .monad_state_consensus_events_local_timeout;
+    const metric: Metric = .monad_state_consensus_events_enter_new_round_tc;
     const cases = [_]struct { values: []const ?u64, increase: u64 }{
         .{ .values = &.{ 50, 49 }, .increase = 49 },
         .{ .values = &.{ 50, 50 }, .increase = 0 },
@@ -750,7 +741,7 @@ test "History.push when a metric count goes down" {
 }
 
 test "History.push when a metric first appears" {
-    const metric: Metric = .monad_state_consensus_events_local_timeout;
+    const metric: Metric = .monad_state_consensus_events_enter_new_round_tc;
     for ([_][]const ?u64{ &.{70}, &.{ null, 70 } }) |values| {
         const history = buildHistoryOfMetric(metric, values);
         try std.testing.expectEqual(0, history.metrics_increase.get(metric));
@@ -758,7 +749,7 @@ test "History.push when a metric first appears" {
 }
 
 test "History.push when a metric increase overflows" {
-    const metric: Metric = .monad_state_consensus_events_local_timeout;
+    const metric: Metric = .monad_state_consensus_events_enter_new_round_tc;
     // The largest value stands in for about 18 000 resets of values below 10^15.
     const count_max = std.math.maxInt(u64);
     const cases = [_]struct { values: []const ?u64, increase: ?u64 }{
@@ -794,7 +785,10 @@ test "History.push when the node restarts" {
             const response = metrics.buildResponse(&.{
                 .{ .metric = .monad_total_uptime_us, .value = uptime_ms * 1000 },
                 .{ .metric = .monad_execution_ledger_block_num, .value = block_number },
-                .{ .metric = .monad_state_consensus_events_local_timeout, .value = timeout_count },
+                .{
+                    .metric = .monad_state_consensus_events_enter_new_round_tc,
+                    .value = timeout_count,
+                },
             });
             var sample = buildSample(tick * 250);
             sample.udp_in_error_count = udp_in_error_count;
@@ -802,7 +796,7 @@ test "History.push when the node restarts" {
         }
         const response = metrics.buildResponse(&.{
             .{ .metric = .monad_total_uptime_us, .value = case.uptime_ms * 1000 },
-            .{ .metric = .monad_state_consensus_events_local_timeout, .value = 15 },
+            .{ .metric = .monad_state_consensus_events_enter_new_round_tc, .value = 15 },
         });
         var sample = buildSample(250 + case.elapsed_ms);
         sample.udp_in_error_count = 112;
@@ -821,7 +815,7 @@ test "History.push when the node restarts" {
         try std.testing.expectEqual(119 - 100, history.udp_in_error_count_increase);
         const window_start = history.findMetricsWindowStart().?;
         const increase = &history.metrics_increase;
-        const timeout_increase = increase.get(.monad_state_consensus_events_local_timeout);
+        const timeout_increase = increase.get(.monad_state_consensus_events_enter_new_round_tc);
         const send_error_increase = increase.get(.monad_dataplane_udp_total_send_errors);
         if (case.is_restart) {
             try std.testing.expectEqual(response.metrics, window_start.*);
@@ -840,7 +834,7 @@ test "History.push when the node restarts" {
 }
 
 test "History.push when the node restarts after an increase overflows" {
-    const metric: Metric = .monad_state_consensus_events_local_timeout;
+    const metric: Metric = .monad_state_consensus_events_enter_new_round_tc;
     var history = buildHistoryOfMetric(metric, &.{ 0, std.math.maxInt(u64), 1 });
     try std.testing.expectEqual(null, history.metrics_increase.get(metric));
 

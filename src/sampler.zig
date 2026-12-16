@@ -74,14 +74,10 @@ comptime {
 const number_size_max = 32;
 
 comptime {
-    // Linux writes a temperature with `%ld` (`drivers/hwmon/hwmon.c`).
-    const temperature_line = std.fmt.comptimePrint("{d}\n", .{std.math.minInt(i64)});
-    // Linux writes a free hugepage count with `%lu` (`mm/hugetlb.c`).
-    const count_line = std.fmt.comptimePrint("{d}\n", .{std.math.maxInt(u64)});
-    // Linux writes `pids.current` with `%lld` (`cgroup_seqfile_show` in `kernel/cgroup/cgroup.c`).
-    const pids_current_line = std.fmt.comptimePrint("{d}\n", .{std.math.minInt(i64)});
-    const line_size_max = @max(temperature_line.len, count_line.len, pids_current_line.len);
-    assert(number_size_max == std.math.ceilPowerOfTwoAssert(usize, line_size_max));
+    // Linux prints temperature with `%ld` in `drivers/hwmon/hwmon.c`.
+    // Linux prints `pids.current` with `%lld` in `kernel/cgroup/cgroup.c`.
+    const line = std.fmt.comptimePrint("{d}\n", .{std.math.minInt(i64)});
+    assert(number_size_max == std.math.ceilPowerOfTwoAssert(usize, line.len));
 }
 
 /// This is the most bytes of a block device's `stat` that one read copies.
@@ -248,8 +244,6 @@ const FileKind = enum {
     cpu_temperature,
     cpu_pressure,
     meminfo,
-    free_hugepages_2mib,
-    free_hugepages_1gib,
     disk_stat,
     net_dev,
     snmp,
@@ -265,8 +259,6 @@ const FileKind = enum {
             .cpu_temperature,
             .cpu_pressure,
             .meminfo,
-            .free_hugepages_2mib,
-            .free_hugepages_1gib,
             .disk_stat,
             .net_dev,
             .snmp,
@@ -396,8 +388,6 @@ pub fn SamplerType(comptime IO: type) type {
         cpu_temperature_buffer: [number_size_max]u8,
         cpu_pressure_buffer: [cpu_pressure_size_max]u8,
         meminfo_buffer: [meminfo_size_max]u8,
-        free_hugepages_2mib_buffer: [number_size_max]u8,
-        free_hugepages_1gib_buffer: [number_size_max]u8,
         disk_stat_buffer: [disk_stat_size_max]u8,
         net_dev_buffer: [net_dev_size_max]u8,
         snmp_buffer: [snmp_size_max]u8,
@@ -423,7 +413,7 @@ pub fn SamplerType(comptime IO: type) type {
         tick: u32,
 
         comptime {
-            assert(@sizeOf(Sampler) == 160928);
+            assert(@sizeOf(Sampler) == 160800);
         }
 
         /// This fills the sampler in place, as file buffers, names and samples point into it.
@@ -435,8 +425,6 @@ pub fn SamplerType(comptime IO: type) type {
                 .cpu_temperature_buffer = undefined,
                 .cpu_pressure_buffer = undefined,
                 .meminfo_buffer = undefined,
-                .free_hugepages_2mib_buffer = undefined,
-                .free_hugepages_1gib_buffer = undefined,
                 .disk_stat_buffer = undefined,
                 .net_dev_buffer = undefined,
                 .snmp_buffer = undefined,
@@ -469,8 +457,6 @@ pub fn SamplerType(comptime IO: type) type {
                         .cpu_temperature => &sampler.cpu_temperature_buffer,
                         .cpu_pressure => &sampler.cpu_pressure_buffer,
                         .meminfo => &sampler.meminfo_buffer,
-                        .free_hugepages_2mib => &sampler.free_hugepages_2mib_buffer,
-                        .free_hugepages_1gib => &sampler.free_hugepages_1gib_buffer,
                         .disk_stat => &sampler.disk_stat_buffer,
                         .net_dev => &sampler.net_dev_buffer,
                         .snmp => &sampler.snmp_buffer,
@@ -501,15 +487,6 @@ pub fn SamplerType(comptime IO: type) type {
             // Its mode 0666 lets any user read it.
             sampler.getFile(.cpu_pressure).open(io, "/proc/pressure/cpu");
             sampler.getFile(.meminfo).open(io, "/proc/meminfo");
-            // Linux creates these system-wide folders at boot (`mm/hugetlb.c`).
-            sampler.getFile(.free_hugepages_2mib).open(
-                io,
-                "/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages",
-            );
-            sampler.getFile(.free_hugepages_1gib).open(
-                io,
-                "/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages",
-            );
             openDiskStat(io, sampler.getFile(.disk_stat));
             sampler.openNetDev(io);
             sampler.getFile(.snmp).open(io, "/proc/net/snmp");
@@ -823,10 +800,6 @@ pub fn SamplerType(comptime IO: type) type {
                 .cpu_pressure_stall_us = sampler.getFile(.cpu_pressure)
                     .takeValue(cpu.parsePressure),
                 .meminfo = sampler.getFile(.meminfo).takeValue(memory.parseMeminfo),
-                .hugepage_count_free_2mib = sampler.getFile(.free_hugepages_2mib)
-                    .takeValue(stdx.parseDecimalLine),
-                .hugepage_count_free_1gib = sampler.getFile(.free_hugepages_1gib)
-                    .takeValue(stdx.parseDecimalLine),
                 .interface_name = sampler.interface_name,
                 // A text needs an open file, which needs the interface (`openNetDev`).
                 .link_stats = if (net_dev_text) |text| network.parseNetDev(.{

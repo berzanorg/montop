@@ -68,7 +68,7 @@ pub fn ConnectionType(comptime IO: type) type {
         response_buffer: [constants.response_size_max]u8,
 
         comptime {
-            assert(@sizeOf(Connection) == 262536);
+            assert(@sizeOf(Connection) == 262416);
         }
 
         /// This fills the connection in place, as it holds its own buffers.

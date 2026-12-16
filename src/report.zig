@@ -12,6 +12,7 @@ const node = @import("node.zig");
 const service = @import("service.zig");
 const stdx = @import("stdx.zig");
 const triedb = @import("triedb.zig");
+const Chain = node.Chain;
 const Cpu = cpu.Cpu;
 const History = @import("history.zig").History;
 const Memory = memory.Memory;
@@ -31,18 +32,19 @@ const montop_version = metrics.Version.parse(@import("build_zon").version).?;
 /// This holds every value of one tick, with `null` for an unknown value.
 pub const Report = struct {
     montop_version: metrics.Version,
+    chain: ?Chain,
+    node: ?Node,
     cpu: Cpu,
     memory: ?Memory,
-    network: Network,
     triedb: Triedb,
+    network: Network,
     /// This is set only in the first `service_count_running` rows.
     services: [service.service_count]Service,
     service_count_running: u32,
     others: Others,
-    node: ?Node,
 
     comptime {
-        assert(@sizeOf(Report) == 1896);
+        assert(@sizeOf(Report) == 1448);
     }
 
     pub fn fromHistory(history: *const History) Report {
@@ -52,19 +54,29 @@ pub const Report = struct {
         const metrics_newest = if (response_newest) |now| &now.metrics else &Metrics.empty;
         var report: Report = .{
             .montop_version = montop_version,
+            .chain = if (response_newest) |now| .fromMetrics(now, .{
+                .increase = &history.metrics_increase,
+                .window_start = history.findMetricsWindowStart(),
+            }) else null,
+            .node = if (response_newest) |now| .fromMetrics(now, .{
+                .block_change_uptime_us = history.block_change_uptime_us,
+                .vote_count_missed = history.vote_count_missed,
+                .vote_count_missed_increase = history.vote_count_missed_increase,
+            }) else null,
             .cpu = .fromSamples(history.cpuSamples(), .{
                 .model = sample.cpu_model,
                 .count = if (sample.proc_stat) |*proc_stat| proc_stat.cpu_count else null,
-                .thread_count = sample.thread_count,
                 .temperature_millicelsius = sample.cpu_temperature_millicelsius,
                 .pressure_samples = history.cpuPressureSamples(),
             }),
-            .memory = if (sample.meminfo) |*meminfo| .fromMeminfo(meminfo, .{
-                .hugepage_count_free_2mib = sample.hugepage_count_free_2mib,
-                .hugepage_count_free_1gib = sample.hugepage_count_free_1gib,
-            }) else null,
+            .memory = if (sample.meminfo) |*meminfo| .fromMeminfo(meminfo) else null,
+            .triedb = .fromSamples(history.diskStatSamples(), .{
+                .disk_size_total = metrics_newest.get(.monad_triedb_disk_capacity_bytes),
+                .disk_size_used = metrics_newest.get(.monad_triedb_disk_used_bytes),
+            }),
             .network = .fromSamples(history.networkSamples(), .{
                 .interface_name = sample.interface_name,
+                .peer_count_known = metrics_newest.get(.monad_peer_disc_num_peers),
                 .link_stats_increase = history.link_stats_increase,
                 .udp_in_error_count = sample.udp_in_error_count,
                 .udp_in_error_count_increase = history.udp_in_error_count_increase,
@@ -75,20 +87,9 @@ pub const Report = struct {
                     &history.metrics_increase,
                 ),
             }),
-            .triedb = .fromSamples(history.diskStatSamples(), .{
-                .disk_size_total = metrics_newest.get(.monad_triedb_disk_capacity_bytes),
-                .disk_size_used = metrics_newest.get(.monad_triedb_disk_used_bytes),
-            }),
             .services = undefined,
             .service_count_running = 0,
             .others = undefined,
-            .node = if (response_newest) |now| .fromMetrics(now, .{
-                .increase = &history.metrics_increase,
-                .window_start = history.findMetricsWindowStart(),
-                .block_change_uptime_us = history.block_change_uptime_us,
-                .vote_count_missed = history.vote_count_missed,
-                .vote_count_missed_increase = history.vote_count_missed_increase,
-            }) else null,
         };
         report.addServices(history, sample);
         report.others = .fromServices(report.servicesRunning(), .{
@@ -97,7 +98,7 @@ pub const Report = struct {
                 machine_memory.size_used
             else
                 null,
-            .thread_count = report.cpu.thread_count,
+            .thread_count = sample.thread_count,
         });
         return report;
     }
@@ -180,8 +181,6 @@ fn buildSampleKnown(tick: u64) Sample {
         .SReclaimable = 10,
         .Hugetlb = 4096,
     };
-    sample.hugepage_count_free_2mib = 1;
-    sample.hugepage_count_free_1gib = 0;
     sample.interface_name = "enp4s0";
     sample.link_stats = .{
         .rx_bytes = 1000 * tick,
@@ -195,9 +194,7 @@ fn buildSampleKnown(tick: u64) Sample {
     sample.disk_stat = .{
         .read_ios = 100 * tick,
         .read_ticks = @intCast(50 * tick),
-        .write_ios = 10 * tick,
         .write_sectors = 8 * tick,
-        .write_ticks = @intCast(20 * tick),
     };
     sample.services.set(.monad_bft, buildUnitReading(.{
         .usage_usec = 125_000 * tick,
@@ -225,13 +222,14 @@ fn buildResponseKnown(tick: u64) metrics.Response {
         // The last block arrives one step before the end, so it is 250 ms old.
         .{ .metric = .monad_execution_ledger_block_num, .value = 100 + @as(u64, @min(tick, 10)) },
         .{ .metric = .monad_execution_ledger_num_commits, .value = commit_count },
-        .{ .metric = .monad_state_consensus_events_local_timeout, .value = 3 + 2 * tick },
+        .{ .metric = .monad_execution_ledger_num_tx_commits, .value = 400 * tick },
         .{ .metric = .monad_state_consensus_events_enter_new_round_qc, .value = 100 + tick },
-        .{ .metric = .monad_state_consensus_events_enter_new_round_tc, .value = 0 },
+        .{ .metric = .monad_state_consensus_events_enter_new_round_tc, .value = 3 + 2 * tick },
         .{
             .metric = .monad_state_consensus_events_created_vote,
-            .value = 101 + tick - vote_count_missed,
+            .value = 104 + 3 * tick - vote_count_missed,
         },
+        .{ .metric = .monad_peer_disc_num_peers, .value = 226 },
         .{ .metric = .monad_dataplane_udp_total_send_errors, .value = 1000 + 5 * tick },
         .{ .metric = .monad_dataplane_udp_total_egress_messages_dropped, .value = 2000 + 6 * tick },
         // The sizes grow, so an older response gives other values.
@@ -262,37 +260,30 @@ test "Report.fromHistory" {
         .pressure_percent = 2000,
         .frequency_ghz = 400,
         .temperature_celsius = 4500,
-        .thread_count = 500,
     }, report.cpu);
     try std.testing.expectEqual(Memory{
         .size_total = 20_000 * stdx.KiB,
         .size_used = 15_564 * stdx.KiB,
+        .size_huge = 4 * stdx.MiB,
         .size_cache = 240 * stdx.KiB,
         .size_free = 100 * stdx.KiB,
-        .hugepage_size_total = 4 * stdx.MiB,
-        .hugepage_size_used = 2 * stdx.MiB,
         .swap_size_total = 40 * stdx.KiB,
         .swap_size_used = 10 * stdx.KiB,
     }, report.memory.?);
     try std.testing.expectEqualDeep(Network{
         .interface_name = "enp4s0",
-        .receive_bytes_per_second = 4000,
-        .send_bytes_per_second = 8000,
-        .error_count = 16,
-        .error_count_increase = 11,
-        .drop_count = 29,
-        .drop_count_increase = 22,
+        .in_bytes_per_second = 4000,
+        .out_bytes_per_second = 8000,
+        .peer_count_known = 226,
         .packet_count_lost = 16 + 29 + 144 + 1055 + 2066,
         .packet_count_lost_increase = 11 + 22 + 44 + 55 + 66,
     }, report.network);
     try std.testing.expectEqual(Triedb{
         .disk_size_total = 1011,
         .disk_size_used = 411,
-        .reads_per_second = 400,
+        .read_operations_per_second = 400,
         .read_latency_us = 500,
-        .read_latency_us_max = 500,
         .write_bytes_per_second = 16_384,
-        .write_latency_us = 2000,
     }, report.triedb);
     try std.testing.expectEqualSlices(Service, &.{
         .{
@@ -323,13 +314,15 @@ test "Report.fromHistory when the node answers" {
     const history = buildHistoryKnown();
     const report: Report = .fromHistory(&history);
 
+    const chain = report.chain.?;
+    try std.testing.expectEqual(.mainnet, chain.name);
+    try std.testing.expectEqual(110, chain.block_number);
+    try std.testing.expectEqual(2500, chain.block_time_ms);
+    try std.testing.expectEqual(16000, chain.transactions_per_second);
+    try std.testing.expectEqual(25, chain.timeout_count);
+    try std.testing.expectEqual(22, chain.timeout_count_increase);
     const node_report = report.node.?;
-    try std.testing.expectEqual(.mainnet, node_report.chain);
-    try std.testing.expectEqual(110, node_report.block_number);
     try std.testing.expectEqual(250, node_report.block_age_ms);
-    try std.testing.expectEqual(2500, node_report.block_time_ms);
-    try std.testing.expectEqual(25, node_report.local_timeout_count);
-    try std.testing.expectEqual(22, node_report.local_timeout_count_increase);
     try std.testing.expectEqual(3, node_report.vote_count_missed);
     try std.testing.expectEqual(1, node_report.vote_count_missed_increase);
 }
@@ -346,11 +339,10 @@ test "Report.fromHistory when nothing is known" {
         .pressure_percent = null,
         .frequency_ghz = null,
         .temperature_celsius = null,
-        .thread_count = null,
     }, report.cpu);
     try std.testing.expectEqual(null, report.memory);
     try std.testing.expectEqual(null, report.network.interface_name);
-    try std.testing.expectEqual(null, report.network.error_count);
+    try std.testing.expectEqual(null, report.network.peer_count_known);
     try std.testing.expectEqual(null, report.network.packet_count_lost);
     try std.testing.expectEqual(null, report.triedb.disk_size_total);
     try std.testing.expectEqual(0, report.servicesRunning().len);
@@ -359,6 +351,7 @@ test "Report.fromHistory when nothing is known" {
         .memory_size_used = null,
         .thread_count = null,
     }, report.others);
+    try std.testing.expectEqual(null, report.chain);
     try std.testing.expectEqual(null, report.node);
 }
 
@@ -369,12 +362,14 @@ test "Report.fromHistory when the response is missing" {
     history.push(&buildSampleKnown(1), .{ .response = null });
     const report: Report = .fromHistory(&history);
 
+    try std.testing.expectEqual(null, report.chain);
     try std.testing.expectEqual(null, report.node);
     try std.testing.expectEqual(null, report.triedb.disk_size_total);
     try std.testing.expectEqual(null, report.triedb.disk_size_used);
+    try std.testing.expectEqual(null, report.network.peer_count_known);
     try std.testing.expectEqual(null, report.network.packet_count_lost);
     // The kernel's values do not depend on the node.
-    try std.testing.expectEqual(400, report.triedb.reads_per_second);
+    try std.testing.expectEqual(400, report.triedb.read_operations_per_second);
 }
 
 test "Report.fromHistory when a unit is not running" {

@@ -9,6 +9,7 @@ const network = @import("network.zig");
 const node = @import("node.zig");
 const service = @import("service.zig");
 const stdx = @import("stdx.zig");
+const Chain = node.Chain;
 const Cpu = cpu.Cpu;
 const Memory = @import("memory.zig").Memory;
 const Network = network.Network;
@@ -20,7 +21,7 @@ const Triedb = @import("triedb.zig").Triedb;
 const Unit = service.Unit;
 
 /// This is the longest line in bytes, which the test "write when every value is longest" checks.
-pub const json_size_max = 5751;
+pub const json_size_max = 4212;
 
 /// This writes the report into `json_buffer` as one line, ending in a newline.
 /// An unknown value is written as `null`, not left out.
@@ -35,17 +36,21 @@ pub fn write(json_buffer: *[json_size_max]u8, report: *const Report) []const u8 
 
 fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.Error!void {
     // A new `Report` field fails this, so the field is not forgotten below.
-    comptime assert(std.meta.fieldNames(Report).len == 9);
+    comptime assert(std.meta.fieldNames(Report).len == 10);
     try writer.writeAll("{\"montop_version\":");
     try writeValue(writer, report.montop_version, 0);
+    try writer.writeAll(",\"chain\":");
+    if (report.chain) |*object| try writeObject(writer, object) else try writer.writeAll("null");
+    try writer.writeAll(",\"node\":");
+    if (report.node) |*object| try writeObject(writer, object) else try writer.writeAll("null");
     try writer.writeAll(",\"cpu\":");
     try writeObject(writer, &report.cpu);
     try writer.writeAll(",\"memory\":");
     if (report.memory) |*object| try writeObject(writer, object) else try writer.writeAll("null");
-    try writer.writeAll(",\"network\":");
-    try writeObject(writer, &report.network);
     try writer.writeAll(",\"triedb\":");
     try writeObject(writer, &report.triedb);
+    try writer.writeAll(",\"network\":");
+    try writeObject(writer, &report.network);
     // The list's length is `service_count_running`, so that field is not written.
     try writer.writeAll(",\"services\":[");
     const services = report.servicesRunning();
@@ -56,16 +61,17 @@ fn writeReport(writer: *std.Io.Writer, report: *const Report) std.Io.Writer.Erro
     }
     try writer.writeAll("],\"others\":");
     try writeObject(writer, &report.others);
-    try writer.writeAll(",\"node\":");
-    if (report.node) |*object| try writeObject(writer, object) else try writer.writeAll("null");
     try writer.writeAll("}\n");
 }
 
-/// This writes one object, like `cpu`, with all its fields in order.
 fn writeObject(writer: *std.Io.Writer, object: anytype) std.Io.Writer.Error!void {
     const Object = std.meta.Child(@TypeOf(object));
     // These fields are stored as whole numbers and written with decimals, like 210 as 2.10.
     const scales = comptime switch (Object) {
+        Chain => .{
+            .block_time_ms = node.block_time_ms_scale,
+            .transactions_per_second = node.transactions_per_second_scale,
+        },
         Cpu => .{
             .busy_count = cpu.busy_count_scale,
             .pressure_percent = constants.percent_scale,
@@ -74,11 +80,7 @@ fn writeObject(writer: *std.Io.Writer, object: anytype) std.Io.Writer.Error!void
         },
         Service, Others => .{ .cpu_busy_count = cpu.busy_count_scale },
         Node => .{
-            .block_time_ms = node.block_time_ms_scale,
-            .transactions_per_second = node.transactions_per_second_scale,
-            .round_percent_vote = constants.percent_scale,
-            .round_percent_timeout = constants.percent_scale,
-            .round_percent_leader = constants.percent_scale,
+            .lead_percent = constants.percent_scale,
             .stake_percent = constants.percent_scale,
         },
         else => .{},
@@ -87,11 +89,9 @@ fn writeObject(writer: *std.Io.Writer, object: anytype) std.Io.Writer.Error!void
         comptime assert(@hasField(Object, name));
     }
     const names = comptime std.meta.fieldNames(Object);
-    comptime assert(names.len > 0);
+    comptime assert(isWritten(names[0]));
     inline for (names, 0..) |name, index| {
-        if (comptime std.mem.cutSuffix(u8, name, "_increase")) |count_name| {
-            comptime assert(std.mem.eql(u8, names[index - 1], count_name));
-        }
+        if (comptime !isWritten(name)) continue;
         try writer.writeAll((if (index == 0) "{\"" else ",\"") ++ name ++ "\":");
         const value = @field(object, name);
         if (@TypeOf(value) == ?[]const u8) {
@@ -102,6 +102,11 @@ fn writeObject(writer: *std.Io.Writer, object: anytype) std.Io.Writer.Error!void
         }
     }
     try writer.writeByte('}');
+}
+
+/// Scripts compare totals between lines, so the increase of this session is left out.
+fn isWritten(comptime name: []const u8) bool {
+    return !std.mem.endsWith(u8, name, "_increase");
 }
 
 fn writeValue(
@@ -215,6 +220,27 @@ const services_example: [service.service_count]Service = services: {
 
 const report_example: Report = .{
     .montop_version = .{ .major = 0, .minor = 1, .patch = 2 },
+    .chain = .{
+        .name = .mainnet,
+        .block_number = 126_006_777,
+        .block_time_ms = 3002,
+        .timeout_count = 1768,
+        .timeout_count_increase = 4,
+        .transactions_per_second = 13_333,
+    },
+    .node = .{
+        .role = .validator,
+        .status = .live,
+        .version = .{ .major = 0, .minor = 16, .patch = 5 },
+        .uptime_us = 412_328_239_137,
+        .block_age_ms = 250,
+        .statesync_block_count_remaining = null,
+        .block_source_count = null,
+        .vote_count_missed = 1305,
+        .vote_count_missed_increase = 2,
+        .lead_percent = 5,
+        .stake_percent = 120,
+    },
     .cpu = .{
         .model = "Ryzen 9 9955HX",
         .count = 32,
@@ -222,112 +248,64 @@ const report_example: Report = .{
         .pressure_percent = 123,
         .frequency_ghz = 450,
         .temperature_celsius = 4512,
-        .thread_count = 1503,
     },
     .memory = .{
         .size_total = 66_571_993_088,
         .size_used = 22_011_707_392,
+        .size_huge = 31_138_512_896,
         .size_cache = 12_348_030_976,
         .size_free = 1_073_741_824,
-        .hugepage_size_total = 31_138_512_896,
-        .hugepage_size_used = 4_294_967_296,
         .swap_size_total = 0,
         .swap_size_used = 0,
-    },
-    .network = .{
-        .interface_name = "enp4s0",
-        .receive_bytes_per_second = 12_500_000,
-        .send_bytes_per_second = 31_250_000,
-        .error_count = 0,
-        .error_count_increase = 0,
-        .drop_count = 1206,
-        .drop_count_increase = 3,
-        .packet_count_lost = 1320,
-        .packet_count_lost_increase = 579,
     },
     .triedb = .{
         .disk_size_total = 1_920_383_410_176,
         .disk_size_used = 412_316_860_416,
-        .reads_per_second = 8412,
+        .read_operations_per_second = 8412,
         .read_latency_us = 96,
-        .read_latency_us_max = 140,
         .write_bytes_per_second = 52_428_800,
-        .write_latency_us = 23,
+    },
+    .network = .{
+        .interface_name = "enp4s0",
+        .in_bytes_per_second = 12_500_000,
+        .out_bytes_per_second = 31_250_000,
+        .peer_count_known = 226,
+        .packet_count_lost = 1320,
+        .packet_count_lost_increase = 579,
     },
     .services = services_example,
     .service_count_running = 2,
     .others = .{ .cpu_busy_count = 70, .memory_size_used = 2_684_354_560, .thread_count = 1434 },
-    .node = .{
-        .role = .validator,
-        .status = .live,
-        .chain = .mainnet,
-        .version = .{ .major = 0, .minor = 12, .patch = 3 },
-        .uptime_us = 412_328_239_137,
-        .block_number = 126_006_777,
-        .block_age_ms = 250,
-        .block_time_ms = 3002,
-        .transactions_per_second = 13_333,
-        .statesync_block_count_remaining = 0,
-        .execution_lagging_count = 1451,
-        .execution_lagging_count_increase = 2,
-        .bad_state_root_count = 0,
-        .bad_state_root_count_increase = 0,
-        .round_percent_vote = 9977,
-        .round_percent_timeout = 13,
-        .round_percent_leader = 5,
-        .round_timeout_count = 1768,
-        .round_timeout_count_increase = 4,
-        .local_timeout_count = 2033,
-        .local_timeout_count_increase = 5,
-        .vote_count_missed = 1305,
-        .vote_count_missed_increase = 2,
-        .vote_delay_ms_p50 = 76,
-        .vote_delay_ms_p90 = 190,
-        .vote_delay_ms_p99 = 295,
-        .stake_percent = 120,
-        .txpool_transaction_count = 3120,
-        .txpool_drop_count_pool_full = 6,
-        .txpool_drop_count_pool_full_increase = 1,
-        .peer_count = 226,
-        .validator_count_upstream = 3,
-        .full_node_count_downstream = 18,
-        .raptorcast_group_count = 7,
-        .broadcast_latency_ms_p99 = 41,
-        .udp_error_count_receive = 9,
-        .udp_error_count_receive_increase = 8,
-        .udp_error_count_send = 11,
-        .udp_error_count_send_increase = 10,
-        .udp_drop_count_egress = 13,
-        .udp_drop_count_egress_increase = 12,
-    },
 };
 
 const line_example =
     \\{"montop_version":"0.1.2",
 ++
+    \\"chain":{"name":"mainnet","block_number":126006777,"block_time_ms":300.2,
+++
+    \\"timeout_count":1768,"transactions_per_second":1333.3},
+++
+    \\"node":{"role":"validator","status":"live","version":"0.16.5","uptime_us":412328239137,
+++
+    \\"block_age_ms":250,"statesync_block_count_remaining":null,"block_source_count":null,
+++
+    \\"vote_count_missed":1305,"lead_percent":0.05,"stake_percent":1.20},
+++
     \\"cpu":{"model":"Ryzen 9 9955HX","count":32,"busy_count":5.240,"pressure_percent":1.23,
 ++
-    \\"frequency_ghz":4.50,"temperature_celsius":45.12,"thread_count":1503},
+    \\"frequency_ghz":4.50,"temperature_celsius":45.12},
 ++
-    \\"memory":{"size_total":66571993088,"size_used":22011707392,"size_cache":12348030976,
+    \\"memory":{"size_total":66571993088,"size_used":22011707392,"size_huge":31138512896,
 ++
-    \\"size_free":1073741824,"hugepage_size_total":31138512896,"hugepage_size_used":4294967296,
-++
-    \\"swap_size_total":0,"swap_size_used":0},
-++
-    \\"network":{"interface_name":"enp4s0","receive_bytes_per_second":12500000,
-++
-    \\"send_bytes_per_second":31250000,"error_count":0,"error_count_increase":0,
-++
-    \\"drop_count":1206,"drop_count_increase":3,
-++
-    \\"packet_count_lost":1320,"packet_count_lost_increase":579},
+    \\"size_cache":12348030976,"size_free":1073741824,"swap_size_total":0,"swap_size_used":0},
 ++
     \\"triedb":{"disk_size_total":1920383410176,"disk_size_used":412316860416,
 ++
-    \\"reads_per_second":8412,"read_latency_us":96,"read_latency_us_max":140,
+    \\"read_operations_per_second":8412,"read_latency_us":96,"write_bytes_per_second":52428800},
 ++
-    \\"write_bytes_per_second":52428800,"write_latency_us":23},
+    \\"network":{"interface_name":"enp4s0","in_bytes_per_second":12500000,
+++
+    \\"out_bytes_per_second":31250000,"peer_count_known":226,"packet_count_lost":1320},
 ++
     \\"services":[{"unit":"monad-execution","cpu_busy_count":4.120,"pin_count":7,
 ++
@@ -337,43 +315,7 @@ const line_example =
 ++
     \\"memory_size_used":2147483648,"memory_size_cache":1048576,"thread_count":29}],
 ++
-    \\"others":{"cpu_busy_count":0.070,"memory_size_used":2684354560,"thread_count":1434},
-++
-    \\"node":{"role":"validator","status":"live","chain":"mainnet","version":"0.12.3",
-++
-    \\"uptime_us":412328239137,"block_number":126006777,"block_age_ms":250,
-++
-    \\"block_time_ms":300.2,"transactions_per_second":1333.3,
-++
-    \\"statesync_block_count_remaining":0,
-++
-    \\"execution_lagging_count":1451,"execution_lagging_count_increase":2,
-++
-    \\"bad_state_root_count":0,"bad_state_root_count_increase":0,
-++
-    \\"round_percent_vote":99.77,"round_percent_timeout":0.13,"round_percent_leader":0.05,
-++
-    \\"round_timeout_count":1768,"round_timeout_count_increase":4,
-++
-    \\"local_timeout_count":2033,"local_timeout_count_increase":5,
-++
-    \\"vote_count_missed":1305,"vote_count_missed_increase":2,
-++
-    \\"vote_delay_ms_p50":76,"vote_delay_ms_p90":190,"vote_delay_ms_p99":295,
-++
-    \\"stake_percent":1.20,"txpool_transaction_count":3120,
-++
-    \\"txpool_drop_count_pool_full":6,"txpool_drop_count_pool_full_increase":1,
-++
-    \\"peer_count":226,"validator_count_upstream":3,"full_node_count_downstream":18,
-++
-    \\"raptorcast_group_count":7,"broadcast_latency_ms_p99":41,
-++
-    \\"udp_error_count_receive":9,"udp_error_count_receive_increase":8,
-++
-    \\"udp_error_count_send":11,"udp_error_count_send_increase":10,
-++
-    \\"udp_drop_count_egress":13,"udp_drop_count_egress_increase":12}}
+    \\"others":{"cpu_busy_count":0.070,"memory_size_used":2684354560,"thread_count":1434}}
 ++ "\n";
 
 test "write" {
@@ -399,33 +341,25 @@ test "write when the model has a quote and a backslash" {
 test "write when nothing is known" {
     const report = std.mem.zeroes(Report);
     const line_expected =
-        \\{"montop_version":"0.0.0",
+        \\{"montop_version":"0.0.0","chain":null,"node":null,
     ++
         \\"cpu":{"model":null,"count":null,"busy_count":null,"pressure_percent":null,
     ++
-        \\"frequency_ghz":null,"temperature_celsius":null,"thread_count":null},
+        \\"frequency_ghz":null,"temperature_celsius":null},
     ++
         \\"memory":null,
     ++
-        \\"network":{"interface_name":null,"receive_bytes_per_second":null,
+        \\"triedb":{"disk_size_total":null,"disk_size_used":null,
     ++
-        \\"send_bytes_per_second":null,"error_count":null,"error_count_increase":null,
+        \\"read_operations_per_second":null,"read_latency_us":null,"write_bytes_per_second":null},
     ++
-        \\"drop_count":null,"drop_count_increase":null,
+        \\"network":{"interface_name":null,"in_bytes_per_second":null,
     ++
-        \\"packet_count_lost":null,"packet_count_lost_increase":null},
-    ++
-        \\"triedb":{"disk_size_total":null,"disk_size_used":null,"reads_per_second":null,
-    ++
-        \\"read_latency_us":null,"read_latency_us_max":null,"write_bytes_per_second":null,
-    ++
-        \\"write_latency_us":null},
+        \\"out_bytes_per_second":null,"peer_count_known":null,"packet_count_lost":null},
     ++
         \\"services":[],
     ++
-        \\"others":{"cpu_busy_count":null,"memory_size_used":null,"thread_count":null},
-    ++
-        \\"node":null}
+        \\"others":{"cpu_busy_count":null,"memory_size_used":null,"thread_count":null}}
     ++ "\n";
 
     var json_buffer: [json_size_max]u8 = undefined;
@@ -434,18 +368,25 @@ test "write when nothing is known" {
     try expectJsonLine(line);
 }
 
-test "write when the node values are unknown" {
+test "write when the chain and node values are unknown" {
     var report = report_example;
+    report.chain = std.mem.zeroes(Chain);
     report.node = std.mem.zeroes(Node);
 
     var json_buffer: [json_size_max]u8 = undefined;
     const line = write(&json_buffer, &report);
-    const node_json = line[std.mem.find(u8, line, "\"node\":{").?..];
-    // Every node value is `null` except `uptime_us`.
-    const null_count = std.mem.count(u8, node_json, ":null");
-    try std.testing.expectEqual(std.meta.fieldNames(Node).len - 1, null_count);
-    try std.testing.expect(std.mem.find(u8, node_json, "\"uptime_us\":0,") != null);
-    try std.testing.expectStringEndsWith(line, ":null}}\n");
+    const chain_and_node_expected =
+        \\"chain":{"name":null,"block_number":null,"block_time_ms":null,"timeout_count":null,
+    ++
+        \\"transactions_per_second":null},"node":{"role":null,"status":null,"version":null,
+    ++
+        \\"uptime_us":0,"block_age_ms":null,"statesync_block_count_remaining":null,
+    ++
+        \\"block_source_count":null,"vote_count_missed":null,"lead_percent":null,
+    ++
+        \\"stake_percent":null},
+    ;
+    try std.testing.expect(std.mem.find(u8, line, chain_and_node_expected) != null);
     try expectJsonLine(line);
 }
 
@@ -457,14 +398,15 @@ test "write when every value is longest" {
     }
     const report: Report = .{
         .montop_version = version_longest,
+        .chain = buildLongest(Chain),
+        .node = buildLongest(Node),
         .cpu = buildLongest(Cpu),
         .memory = buildLongest(Memory),
-        .network = buildLongest(Network),
         .triedb = buildLongest(Triedb),
+        .network = buildLongest(Network),
         .services = services,
         .service_count_running = service.service_count,
         .others = buildLongest(Others),
-        .node = buildLongest(Node),
     };
 
     var json_buffer: [json_size_max]u8 = undefined;

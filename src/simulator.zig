@@ -132,7 +132,7 @@ pub const metrics_response_text = metrics.buildResponseText(metrics_body);
 
 const packet_count_lost_dataplane = 2 + 5;
 const packet_count_lost = 3 + 4 + 6 + 7 + 8 + packet_count_lost_dataplane;
-/// Monad does not count the node's first round (`calculateVoteCountMissed` in `node.zig`).
+/// Monad does not count the node's first round (`calculateVoteCountMissed` in `metrics.zig`).
 const vote_count_missed_window = 1362166 + 1768 + 1 - 1358949;
 
 pub const response_text_not_found = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
@@ -322,7 +322,9 @@ pub const Simulator = struct {
         const history = &simulator.harness.monitor.history;
         const report: Report = .fromHistory(history);
         const response = if (history.response_newest) |*response| response else {
+            try std.testing.expectEqual(null, report.chain);
             try std.testing.expectEqual(null, report.node);
+            try std.testing.expectEqual(null, report.network.peer_count_known);
             try std.testing.expectEqual(null, report.network.packet_count_lost);
             simulator.node_expected.response_count_consecutive = 0;
             simulator.coverage.response_missing_count += 1;

@@ -18,12 +18,10 @@ const latency_wait_ms_min = 10;
 pub const DiskStat = struct {
     read_ios: u64,
     read_ticks: u32,
-    write_ios: u64,
     write_sectors: u64,
-    write_ticks: u32,
 };
 
-/// This keeps the waits in a `u32`, as the kernel writes `unsigned int` (`block/genhd.c`).
+/// The kernel prints read milliseconds as `unsigned int` in `part_stat_show` in `block/genhd.c`.
 pub fn parseDiskStat(text: []const u8) ?DiskStat {
     const line = std.mem.cutSuffix(u8, text, "\n") orelse return null;
     var fields = std.mem.tokenizeScalar(u8, line, ' ');
@@ -35,9 +33,7 @@ pub fn parseDiskStat(text: []const u8) ?DiskStat {
     return .{
         .read_ios = values[0],
         .read_ticks = std.math.cast(u32, values[3]) orelse return null,
-        .write_ios = values[4],
         .write_sectors = values[6],
-        .write_ticks = std.math.cast(u32, values[7]) orelse return null,
     };
 }
 
@@ -47,15 +43,12 @@ pub const DiskStatSample = struct { time_ms: u64, disk_stat: ?DiskStat };
 pub const Triedb = struct {
     disk_size_total: ?u64,
     disk_size_used: ?u64,
-    reads_per_second: ?u64,
+    read_operations_per_second: ?u64,
     read_latency_us: ?u32,
-    /// This is the slowest average between two neighbour samples, not the slowest single read.
-    read_latency_us_max: ?u32,
     write_bytes_per_second: ?u64,
-    write_latency_us: ?u32,
 
     comptime {
-        assert(@sizeOf(Triedb) == 88);
+        assert(@sizeOf(Triedb) == 72);
     }
 
     pub fn fromSamples(samples: []const DiskStatSample, options: struct {
@@ -68,24 +61,20 @@ pub const Triedb = struct {
                 .total = options.disk_size_total,
                 .used = options.disk_size_used,
             }),
-            .reads_per_second = null,
+            .read_operations_per_second = null,
             .read_latency_us = null,
-            .read_latency_us_max = null,
             .write_bytes_per_second = null,
-            .write_latency_us = null,
         };
         const window = findWindow(samples) orelse return triedb;
 
         // The window starts and ends with a known sample.
         const start = window[0].disk_stat.?;
         const end = window[window.len - 1].disk_stat.?;
-        triedb.read_latency_us = calculateLatencyUs(.read, .{ .earlier = start, .later = end });
-        triedb.read_latency_us_max = findReadLatencyUsMax(window);
-        triedb.write_latency_us = calculateLatencyUs(.write, .{ .earlier = start, .later = end });
+        triedb.read_latency_us = calculateReadLatencyUs(.{ .earlier = start, .later = end });
 
         const elapsed_ms = window[window.len - 1].time_ms - window[0].time_ms;
         const elapsed_us = std.math.mul(u64, elapsed_ms, std.time.us_per_ms) catch return triedb;
-        triedb.reads_per_second = stdx.calculatePerSecond(.{
+        triedb.read_operations_per_second = stdx.calculatePerSecond(.{
             .earlier = start.read_ios,
             .later = end.read_ios,
             .elapsed_us = elapsed_us,
@@ -132,39 +121,18 @@ fn findWindow(samples: []const DiskStatSample) ?[]const DiskStatSample {
 
 fn isDrop(options: struct { earlier: DiskStat, later: DiskStat }) bool {
     return options.later.read_ios < options.earlier.read_ios or
-        options.later.write_ios < options.earlier.write_ios or
         options.later.write_sectors < options.earlier.write_sectors;
 }
 
-fn findReadLatencyUsMax(window: []const DiskStatSample) ?u32 {
-    assert(window.len <= constants.sample_count_max);
-    assert(window.len > 0);
-    var latency_us_max: ?u32 = null;
-    for (window[0 .. window.len - 1], window[1..]) |earlier_sample, later_sample| {
-        const earlier = earlier_sample.disk_stat orelse continue;
-        const later = later_sample.disk_stat orelse continue;
-        const latency_us = calculateLatencyUs(.read, .{ .earlier = earlier, .later = later }) orelse
-            continue;
-        latency_us_max = @max(latency_us_max orelse 0, latency_us);
-    }
-    return latency_us_max;
-}
+fn calculateReadLatencyUs(options: struct { earlier: DiskStat, later: DiskStat }) ?u32 {
+    assert(options.earlier.read_ios <= options.later.read_ios);
+    const read_count = options.later.read_ios - options.earlier.read_ios;
+    if (read_count == 0) return null;
 
-/// This is the wait growth per request that ended, in µs.
-fn calculateLatencyUs(
-    comptime side: enum { read, write },
-    options: struct { earlier: DiskStat, later: DiskStat },
-) ?u32 {
-    const ios_name = @tagName(side) ++ "_ios";
-    const ticks_name = @tagName(side) ++ "_ticks";
-    assert(@field(options.earlier, ios_name) <= @field(options.later, ios_name));
-    const request_count = @field(options.later, ios_name) - @field(options.earlier, ios_name);
-    if (request_count == 0) return null;
-
-    // The kernel's wait time wraps, and wrapping subtraction undoes it (`block/genhd.c`).
-    const wait_ms: u64 = @field(options.later, ticks_name) -% @field(options.earlier, ticks_name);
+    // The read wait wraps at 32 bits in `part_stat_show` in `block/genhd.c`.
+    const wait_ms: u64 = options.later.read_ticks -% options.earlier.read_ticks;
     if (wait_ms < latency_wait_ms_min) return null;
-    return std.math.cast(u32, wait_ms * std.time.us_per_ms / request_count);
+    return std.math.cast(u32, wait_ms * std.time.us_per_ms / read_count);
 }
 
 /// This is a node's `stat` line of the Triedb partition.
@@ -175,9 +143,7 @@ const disk_stat_text =
 const disk_stat_node: DiskStat = .{
     .read_ios = 441799726,
     .read_ticks = 57220245,
-    .write_ios = 21648925,
     .write_sectors = 5439926664,
-    .write_ticks = 1586917,
 };
 
 test "parseDiskStat" {
@@ -190,9 +156,7 @@ test "parseDiskStat when the numbers are small" {
     try std.testing.expectEqual(DiskStat{
         .read_ios = 1,
         .read_ticks = 3,
-        .write_ios = 2,
         .write_sectors = 16,
-        .write_ticks = 4,
     }, parseDiskStat(text));
 }
 
@@ -200,23 +164,19 @@ test "parseDiskStat when a field is bad" {
     for ([_][]const u8{
         "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 x\n",
         "1 2 3 4294967296 5 6 7 8 9 10 11 12 13 14 15 16 17\n",
-        "1 2 3 4 5 6 7 4294967296 9 10 11 12 13 14 15 16 17\n",
         "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17\n\n",
         "1\t2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17\n",
     }) |text| try std.testing.expectEqual(null, parseDiskStat(text));
-    const text_max = "1 2 3 4294967295 5 6 7 4294967295 9 10 11 12 13 14 15 16 17\n";
+    const text_max = "1 2 3 4294967295 5 6 7 8 9 10 11 12 13 14 15 16 17\n";
     const disk_stat = parseDiskStat(text_max) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(std.math.maxInt(u32), disk_stat.read_ticks);
-    try std.testing.expectEqual(std.math.maxInt(u32), disk_stat.write_ticks);
 }
 
 test "parseDiskStat when the field count varies" {
     const disk_stat: DiskStat = .{
         .read_ios = 1,
         .read_ticks = 4,
-        .write_ios = 5,
         .write_sectors = 7,
-        .write_ticks = 8,
     };
     const cases = [_]struct { text: []const u8, disk_stat: ?DiskStat }{
         .{ .text = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n", .disk_stat = null },
@@ -251,16 +211,12 @@ fn buildDiskStatSample(options: struct {
     time_ms: u64,
     read_ios: u64 = 0,
     read_ticks: u32 = 0,
-    write_ios: u64 = 0,
     write_sectors: u64 = 0,
-    write_ticks: u32 = 0,
 }) DiskStatSample {
     return .{ .time_ms = options.time_ms, .disk_stat = .{
         .read_ios = options.read_ios,
         .read_ticks = options.read_ticks,
-        .write_ios = options.write_ios,
         .write_sectors = options.write_sectors,
-        .write_ticks = options.write_ticks,
     } };
 }
 
@@ -276,17 +232,13 @@ test "Triedb.fromSamples" {
             .time_ms = 2000,
             .read_ios = 4000,
             .read_ticks = 600,
-            .write_ios = 10,
             .write_sectors = 100_000,
-            .write_ticks = 20,
         }),
         buildDiskStatSample(.{
             .time_ms = 3000,
             .read_ios = 8000,
             .read_ticks = 1000,
-            .write_ios = 20,
             .write_sectors = 200_000,
-            .write_ticks = 40,
         }),
     };
     const triedb = Triedb.fromSamples(&samples, .{
@@ -296,11 +248,9 @@ test "Triedb.fromSamples" {
     try std.testing.expectEqual(Triedb{
         .disk_size_total = 3_840_000_000_000,
         .disk_size_used = 1_600_000_000_000,
-        .reads_per_second = 4000,
+        .read_operations_per_second = 4000,
         .read_latency_us = 125,
-        .read_latency_us_max = 150,
         .write_bytes_per_second = 51_200_000,
-        .write_latency_us = 2000,
     }, triedb);
 }
 
@@ -316,19 +266,15 @@ test "Triedb.fromSamples when the window is full" {
             .time_ms = index * 100,
             .read_ios = index * 1000,
             .read_ticks = read_ticks,
-            .write_ios = if (is_written) 30 else 0,
             .write_sectors = if (is_written) 300_000 else 0,
-            .write_ticks = if (is_written) 60 else 0,
         });
     }
     try std.testing.expectEqual(Triedb{
         .disk_size_total = null,
         .disk_size_used = null,
-        .reads_per_second = 10_000,
+        .read_operations_per_second = 10_000,
         .read_latency_us = 140,
-        .read_latency_us_max = 500,
         .write_bytes_per_second = 153_600_000,
-        .write_latency_us = 2000,
     }, buildTriedbUnsized(&samples));
 }
 
@@ -352,7 +298,7 @@ test "Triedb.fromSamples when a rate is unknown" {
         &samples_elapsed_overflow,
     }) |samples| {
         const triedb = buildTriedbUnsized(samples);
-        try std.testing.expectEqual(null, triedb.reads_per_second);
+        try std.testing.expectEqual(null, triedb.read_operations_per_second);
         try std.testing.expectEqual(null, triedb.write_bytes_per_second);
     }
     // The latency needs no elapsed time, so it is known when the elapsed time overflows.
@@ -365,10 +311,8 @@ test "Triedb.fromSamples when no request ends" {
         buildDiskStatSample(.{ .time_ms = 0, .read_ios = 5, .read_ticks = 50 }),
         buildDiskStatSample(.{ .time_ms = 1000, .read_ios = 5, .read_ticks = 80 }),
     });
-    try std.testing.expectEqual(0, triedb.reads_per_second);
+    try std.testing.expectEqual(0, triedb.read_operations_per_second);
     try std.testing.expectEqual(null, triedb.read_latency_us);
-    try std.testing.expectEqual(null, triedb.read_latency_us_max);
-    try std.testing.expectEqual(null, triedb.write_latency_us);
 }
 
 test "Triedb.fromSamples when the wait is short" {
@@ -382,7 +326,6 @@ test "Triedb.fromSamples when the wait is short" {
             buildDiskStatSample(.{ .time_ms = 250, .read_ios = 10, .read_ticks = case.read_ticks }),
         });
         try std.testing.expectEqual(case.read_latency_us, triedb.read_latency_us);
-        try std.testing.expectEqual(case.read_latency_us, triedb.read_latency_us_max);
     }
 }
 
@@ -397,57 +340,40 @@ test "Triedb.fromSamples when the latency is too big" {
             buildDiskStatSample(.{ .time_ms = 250, .read_ios = 1, .read_ticks = case.read_ticks }),
         });
         try std.testing.expectEqual(case.read_latency_us, triedb.read_latency_us);
-        try std.testing.expectEqual(case.read_latency_us, triedb.read_latency_us_max);
     }
-}
-
-test "Triedb.fromSamples when the slowest gap skips a missing sample" {
-    const triedb = buildTriedbUnsized(&.{
-        buildDiskStatSample(.{ .time_ms = 0 }),
-        buildDiskStatSample(.{ .time_ms = 250, .read_ios = 100, .read_ticks = 20 }),
-        .{ .time_ms = 500, .disk_stat = null },
-        buildDiskStatSample(.{ .time_ms = 750, .read_ios = 110, .read_ticks = 520 }),
-    });
-    try std.testing.expectEqual(4727, triedb.read_latency_us);
-    try std.testing.expectEqual(200, triedb.read_latency_us_max);
 }
 
 test "Triedb.fromSamples when a counter goes down" {
     // Each case drops one count at 2000 ms, and the window must start there.
-    const cases = [_]struct { read_ios: u64, write_ios: u64, write_sectors: u64 }{
-        .{ .read_ios = 900, .write_ios = 10, .write_sectors = 100 },
-        .{ .read_ios = 1000, .write_ios = 9, .write_sectors = 100 },
-        .{ .read_ios = 1000, .write_ios = 10, .write_sectors = 99 },
+    const cases = [_]struct { read_ios: u64, write_sectors: u64 }{
+        .{ .read_ios = 900, .write_sectors = 100 },
+        .{ .read_ios = 1000, .write_sectors = 99 },
     };
     for (cases) |case| {
         const triedb = buildTriedbUnsized(&.{
             buildDiskStatSample(.{
                 .time_ms = 0,
                 .read_ios = 500,
-                .write_ios = 10,
                 .write_sectors = 100,
             }),
             buildDiskStatSample(.{
                 .time_ms = 1000,
                 .read_ios = 1000,
-                .write_ios = 10,
                 .write_sectors = 100,
             }),
             .{ .time_ms = 1500, .disk_stat = null },
             buildDiskStatSample(.{
                 .time_ms = 2000,
                 .read_ios = case.read_ios,
-                .write_ios = case.write_ios,
                 .write_sectors = case.write_sectors,
             }),
             buildDiskStatSample(.{
                 .time_ms = 3000,
                 .read_ios = case.read_ios + 50,
-                .write_ios = case.write_ios,
                 .write_sectors = case.write_sectors,
             }),
         });
-        try std.testing.expectEqual(50, triedb.reads_per_second);
+        try std.testing.expectEqual(50, triedb.read_operations_per_second);
         try std.testing.expectEqual(0, triedb.write_bytes_per_second);
     }
 }

@@ -176,8 +176,8 @@ fn expectReportLine(line: []const u8) !void {
     defer parsed.deinit();
     try testing.expect(parsed.value == .object);
     const keys_expected = [_][]const u8{
-        "montop_version", "cpu",      "memory", "network",
-        "triedb",         "services", "others", "node",
+        "montop_version", "chain",   "node",     "cpu",    "memory",
+        "triedb",         "network", "services", "others",
     };
     const keys = parsed.value.object.keys();
     try testing.expectEqual(keys_expected.len, keys.len);

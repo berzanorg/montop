@@ -26,28 +26,13 @@ pub const Metric = enum {
     monad_statesync_syncing,
     monad_statesync_last_target,
     monad_statesync_progress_estimate,
-    monad_state_consensus_events_rx_execution_lagging,
-    monad_state_consensus_events_rx_bad_state_root,
     monad_state_consensus_events_enter_new_round_qc,
     monad_state_consensus_events_enter_new_round_tc,
     monad_state_consensus_events_created_vote,
     monad_state_consensus_events_creating_proposal,
-    monad_state_consensus_events_local_timeout,
-    monad_state_vote_delay_ready_after_timer_start_p50_ms,
-    monad_state_vote_delay_ready_after_timer_start_p90_ms,
-    monad_state_vote_delay_ready_after_timer_start_p99_ms,
     monad_state_node_state_self_stake_bps,
-    monad_bft_txpool_pool_tracked_txs,
-    monad_bft_txpool_pool_drop_pool_full,
     monad_peer_disc_num_peers,
-    monad_peer_disc_num_upstream_validators,
-    monad_peer_disc_num_downstream_fullnodes,
     monad_bft_raptorcast_secondary_client_num_current_groups,
-    monad_bft_raptorcast_udp_primary_broadcast_latency_p99_ms,
-    monad_bft_raptorcast_udp_secondary_broadcast_latency_p99_ms,
-    monad_bft_raptorcast_udp_primary_broadcast_latency_count,
-    monad_bft_raptorcast_udp_secondary_broadcast_latency_count,
-    monad_dataplane_udp_total_receive_errors,
     monad_dataplane_udp_total_send_errors,
     monad_dataplane_udp_total_egress_messages_dropped,
     monad_triedb_disk_capacity_bytes,
@@ -59,7 +44,7 @@ pub const Metrics = struct {
     present: std.enums.EnumSet(Metric),
 
     comptime {
-        assert(@sizeOf(Metrics) == 272);
+        assert(@sizeOf(Metrics) == 152);
     }
 
     /// This has no metric.
@@ -77,6 +62,22 @@ pub const Metrics = struct {
         metrics.values.set(metric, value);
         metrics.present.insert(metric);
     }
+
+    /// This returns the rounds the node entered and did not vote in.
+    pub fn calculateVoteCountMissed(metrics: *const Metrics) ?u64 {
+        const qc_count = metrics.get(.monad_state_consensus_events_enter_new_round_qc) orelse
+            return null;
+        const tc_count = metrics.get(.monad_state_consensus_events_enter_new_round_tc) orelse
+            return null;
+        const vote_count = metrics.get(.monad_state_consensus_events_created_vote) orelse
+            return null;
+        // A node that syncs has entered no round (`monad-state/src/lib.rs`).
+        if (qc_count == 0 and tc_count == 0) return 0;
+        // Monad does not count the node's first round (`monad-consensus/src/pacemaker.rs`).
+        const round_count = @as(u128, qc_count) + tc_count + 1;
+        // Counters read one by one can show a vote before its round.
+        return std.math.cast(u64, round_count -| vote_count);
+    }
 };
 
 test "Metrics.get" {
@@ -93,8 +94,57 @@ test "Metrics.set" {
     try std.testing.expectEqual(1, metrics.present.count());
 }
 
+test "Metrics.calculateVoteCountMissed" {
+    const count_max = std.math.maxInt(u64);
+    const cases = [_]struct {
+        qc_count: ?u64,
+        tc_count: ?u64,
+        vote_count: ?u64,
+        vote_count_missed: ?u64,
+    }{
+        .{ .qc_count = 10, .tc_count = 2, .vote_count = 12, .vote_count_missed = 1 },
+        .{ .qc_count = 10, .tc_count = 2, .vote_count = 13, .vote_count_missed = 0 },
+        .{ .qc_count = 10, .tc_count = 2, .vote_count = 14, .vote_count_missed = 0 },
+        .{ .qc_count = 0, .tc_count = 0, .vote_count = 0, .vote_count_missed = 0 },
+        .{ .qc_count = 0, .tc_count = 0, .vote_count = 1, .vote_count_missed = 0 },
+        .{ .qc_count = 1, .tc_count = 0, .vote_count = 0, .vote_count_missed = 2 },
+        .{ .qc_count = 0, .tc_count = 1, .vote_count = 0, .vote_count_missed = 2 },
+        .{
+            .qc_count = count_max - 1,
+            .tc_count = 0,
+            .vote_count = 0,
+            .vote_count_missed = count_max,
+        },
+        .{ .qc_count = count_max, .tc_count = 0, .vote_count = 0, .vote_count_missed = null },
+        .{
+            .qc_count = count_max,
+            .tc_count = 0,
+            .vote_count = 1,
+            .vote_count_missed = count_max,
+        },
+        .{ .qc_count = null, .tc_count = 2, .vote_count = 12, .vote_count_missed = null },
+        .{ .qc_count = 10, .tc_count = null, .vote_count = 12, .vote_count_missed = null },
+        .{ .qc_count = 10, .tc_count = 2, .vote_count = null, .vote_count_missed = null },
+        .{
+            .qc_count = 1362166,
+            .tc_count = 1768,
+            .vote_count = 1358949,
+            .vote_count_missed = 1362166 + 1768 + 1 - 1358949,
+        },
+    };
+    for (cases) |case| {
+        const metrics = buildResponse(&.{
+            .{ .metric = .monad_state_consensus_events_enter_new_round_qc, .value = case.qc_count },
+            .{ .metric = .monad_state_consensus_events_enter_new_round_tc, .value = case.tc_count },
+            .{ .metric = .monad_state_consensus_events_created_vote, .value = case.vote_count },
+        }).metrics;
+        const vote_count_missed = metrics.calculateVoteCountMissed();
+        try std.testing.expectEqual(case.vote_count_missed, vote_count_missed);
+    }
+}
+
 /// This is the `network` label, set from `network_name` in `monad-node/src/main.rs`.
-pub const Chain = enum { mainnet, testnet };
+pub const ChainName = enum { mainnet, testnet };
 
 /// This is the start of a version string, like `0.16.5`.
 pub const Version = struct {
@@ -121,11 +171,11 @@ pub const Version = struct {
 /// This is copied, so nothing points into the read buffer.
 pub const Response = struct {
     metrics: Metrics,
-    chain: ?Chain,
+    chain_name: ?ChainName,
     service_version: ?Version,
 
     comptime {
-        assert(@sizeOf(Response) == 288);
+        assert(@sizeOf(Response) == 168);
     }
 };
 
@@ -191,7 +241,7 @@ pub fn parse(text: []const u8) ParseResult {
         parseLabel(.{ .labels = uptime_labels, .name = "service_version" }) orelse "";
     return .{ .complete = .{
         .metrics = metrics,
-        .chain = std.meta.stringToEnum(Chain, chain_text),
+        .chain_name = std.meta.stringToEnum(ChainName, chain_text),
         .service_version = Version.parse(service_version_text),
     } };
 }
@@ -265,7 +315,7 @@ pub fn buildResponse(values: []const MetricValue) Response {
     for (values) |metric_value| {
         metrics.set(metric_value.metric, metric_value.value orelse continue);
     }
-    return .{ .metrics = metrics, .chain = .mainnet, .service_version = null };
+    return .{ .metrics = metrics, .chain_name = .mainnet, .service_version = null };
 }
 
 /// This builds the text of a test response with a correct content length.
@@ -325,7 +375,7 @@ test "parse" {
     try std.testing.expectEqual(412328239137, result.metrics.get(.monad_total_uptime_us));
     try std.testing.expectEqual(126006777, result.metrics.get(.monad_execution_ledger_block_num));
     try std.testing.expectEqual(1365629614592, result.metrics.get(.monad_triedb_disk_used_bytes));
-    try std.testing.expectEqual(.mainnet, result.chain);
+    try std.testing.expectEqual(.mainnet, result.chain_name);
     const version: Version = .{ .major = 0, .minor = 16, .patch = 5 };
     try std.testing.expectEqual(version, result.service_version);
     try std.testing.expectEqual(result, parse(response ++ "monad_total_uptime_us 2\n").complete);
@@ -402,31 +452,35 @@ test "parse when a value is bad" {
 
 test "parse when the labels are unusual" {
     const version: Version = .{ .major = 0, .minor = 16, .patch = 5 };
-    const cases = [_]struct { labels: []const u8, chain: ?Chain, service_version: ?Version }{
+    const cases = [_]struct {
+        labels: []const u8,
+        chain_name: ?ChainName,
+        service_version: ?Version,
+    }{
         .{
             .labels = "{network=\"mainnet\",service_version=\"0.16.5\"}",
-            .chain = .mainnet,
+            .chain_name = .mainnet,
             .service_version = version,
         },
         .{
             .labels = "{network=\"testnet\"}",
-            .chain = .testnet,
+            .chain_name = .testnet,
             .service_version = null,
         },
         .{
             .labels = "{service_version=\"0.16.5-rc1\"}",
-            .chain = null,
+            .chain_name = null,
             .service_version = version,
         },
         .{
             .labels = "{service_version=\"65535.0.0\"}",
-            .chain = null,
+            .chain_name = null,
             .service_version = .{ .major = 65535, .minor = 0, .patch = 0 },
         },
     };
     inline for (cases) |case| {
         const result = parse(buildResponseText("monad_total_uptime_us" ++ case.labels ++ " 1\n"));
-        try std.testing.expectEqual(case.chain, result.complete.chain);
+        try std.testing.expectEqual(case.chain_name, result.complete.chain_name);
         try std.testing.expectEqual(case.service_version, result.complete.service_version);
     }
 
@@ -442,13 +496,13 @@ test "parse when the labels are unusual" {
         "",
     }) |labels| {
         const result = parse(buildResponseText("monad_total_uptime_us" ++ labels ++ " 1\n"));
-        try std.testing.expectEqual(null, result.complete.chain);
+        try std.testing.expectEqual(null, result.complete.chain_name);
         try std.testing.expectEqual(null, result.complete.service_version);
     }
 
     const body = "monad_total_uptime_us 1\n" ++
         "monad_execution_ledger_block_num{network=\"testnet\"} 7\n";
-    try std.testing.expectEqual(null, parse(buildResponseText(body)).complete.chain);
+    try std.testing.expectEqual(null, parse(buildResponseText(body)).complete.chain_name);
 }
 
 test "parse when the header never ends" {

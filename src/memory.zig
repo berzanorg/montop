@@ -1,11 +1,8 @@
-//! This reads the machine's memory from `/proc/meminfo` and the hugepage pools.
+//! This reads the machine's memory from `/proc/meminfo`.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const stdx = @import("stdx.zig");
-
-const page_size_2mib = 2 * stdx.MiB;
-const page_size_1gib = 1 * stdx.GiB;
 
 const value_kib_max = std.math.maxInt(u64) / stdx.KiB;
 
@@ -34,45 +31,34 @@ pub fn parseMeminfo(text: []const u8) ?Meminfo {
     return meminfo;
 }
 
-/// This splits `MemTotal` into four parts: used, hugepages, cache, and free.
+/// The kernel reads the counters at different times, so the parts can exceed the total.
 pub const Memory = struct {
     size_total: u64,
     size_used: u64,
+    size_huge: u64,
     size_cache: u64,
     size_free: u64,
-    hugepage_size_total: u64,
-    /// This counts a reserved hugepage as free until it is touched (`mm/hugetlb.c`).
-    hugepage_size_used: ?u64,
     swap_size_total: u64,
     swap_size_used: ?u64,
 
     comptime {
-        assert(@sizeOf(Memory) == 80);
+        assert(@sizeOf(Memory) == 64);
     }
 
-    pub fn fromMeminfo(meminfo: *const Meminfo, options: struct {
-        hugepage_count_free_2mib: ?u64,
-        hugepage_count_free_1gib: ?u64,
-    }) Memory {
+    pub fn fromMeminfo(meminfo: *const Meminfo) Memory {
         inline for (comptime std.meta.fieldNames(Meminfo)) |key| {
             assert(@field(meminfo, key) <= value_kib_max);
         }
 
         // Shared memory is in `Cached`, but it is in use (`Documentation/filesystems/proc.rst`).
         const cache_kib = meminfo.Buffers + meminfo.Cached + meminfo.SReclaimable -| meminfo.Shmem;
-        // The counters are read at different moments, so the parts can add up past `MemTotal`.
         const used_kib = meminfo.MemTotal -| meminfo.MemFree -| meminfo.Hugetlb -| cache_kib;
         const memory: Memory = .{
             .size_total = meminfo.MemTotal * stdx.KiB,
             .size_used = used_kib * stdx.KiB,
+            .size_huge = meminfo.Hugetlb * stdx.KiB,
             .size_cache = @min(cache_kib, meminfo.MemTotal) * stdx.KiB,
             .size_free = meminfo.MemFree * stdx.KiB,
-            .hugepage_size_total = meminfo.Hugetlb * stdx.KiB,
-            .hugepage_size_used = calculateHugepageSizeUsed(.{
-                .size_total = meminfo.Hugetlb * stdx.KiB,
-                .count_free_2mib = options.hugepage_count_free_2mib,
-                .count_free_1gib = options.hugepage_count_free_1gib,
-            }),
             .swap_size_total = meminfo.SwapTotal * stdx.KiB,
             .swap_size_used = if (meminfo.SwapFree > meminfo.SwapTotal)
                 null
@@ -80,25 +66,10 @@ pub const Memory = struct {
                 (meminfo.SwapTotal - meminfo.SwapFree) * stdx.KiB,
         };
         assert(memory.size_used + memory.size_cache <= memory.size_total);
-        if (memory.hugepage_size_used) |size| assert(size <= memory.hugepage_size_total);
         if (memory.swap_size_used) |size| assert(size <= memory.swap_size_total);
         return memory;
     }
 };
-
-fn calculateHugepageSizeUsed(options: struct {
-    size_total: u64,
-    count_free_2mib: ?u64,
-    count_free_1gib: ?u64,
-}) ?u64 {
-    const count_free_2mib = options.count_free_2mib orelse return null;
-    const count_free_1gib = options.count_free_1gib orelse return null;
-    const size_free_2mib = std.math.mul(u64, count_free_2mib, page_size_2mib) catch return null;
-    const size_free_1gib = std.math.mul(u64, count_free_1gib, page_size_1gib) catch return null;
-    const size_free = std.math.add(u64, size_free_2mib, size_free_1gib) catch return null;
-    // The free counts come from other files read later, so they can exceed `Hugetlb`.
-    return std.math.sub(u64, options.size_total, size_free) catch null;
-}
 
 /// These lines come from a node's `/proc/meminfo`.
 const meminfo_lines = [_][]const u8{
@@ -179,99 +150,39 @@ test "parseMeminfo when the text is damaged" {
 }
 
 test "Memory.fromMeminfo" {
-    const memory = Memory.fromMeminfo(&meminfo_node, .{
-        .hugepage_count_free_2mib = 1894,
-        .hugepage_count_free_1gib = 4,
-    });
+    const memory = Memory.fromMeminfo(&meminfo_node);
     try std.testing.expectEqual(Memory{
         .size_total = 32246988800,
         .size_used = 3152101376,
+        .size_huge = 8589934592,
         .size_cache = 20236771328,
         .size_free = 268181504,
-        .hugepage_size_total = 8589934592,
-        .hugepage_size_used = 322961408,
         .swap_size_total = 32933670912,
         .swap_size_used = 3830833152,
     }, memory);
     const size_parts =
-        memory.size_used + memory.hugepage_size_total + memory.size_cache + memory.size_free;
+        memory.size_used + memory.size_huge + memory.size_cache + memory.size_free;
     try std.testing.expectEqual(memory.size_total, size_parts);
 }
 
 test "Memory.fromMeminfo when the swap is free" {
     var meminfo = meminfo_node;
     meminfo.SwapFree = meminfo.SwapTotal;
-    const memory = Memory.fromMeminfo(&meminfo, .{
-        .hugepage_count_free_2mib = 1894,
-        .hugepage_count_free_1gib = 4,
-    });
+    const memory = Memory.fromMeminfo(&meminfo);
     try std.testing.expectEqual(0, memory.swap_size_used);
-}
-
-test "Memory.fromMeminfo when the hugepages are free" {
-    const memory = Memory.fromMeminfo(&meminfo_node, .{
-        .hugepage_count_free_2mib = 2048,
-        .hugepage_count_free_1gib = 4,
-    });
-    try std.testing.expectEqual(0, memory.hugepage_size_used);
 }
 
 test "Memory.fromMeminfo when the readings disagree" {
     var meminfo = meminfo_node;
     meminfo.Shmem = 100_000_000;
     meminfo.SwapFree = meminfo.SwapTotal + 1;
-    var memory = Memory.fromMeminfo(&meminfo, .{
-        .hugepage_count_free_2mib = 2049,
-        .hugepage_count_free_1gib = 4,
-    });
+    var memory = Memory.fromMeminfo(&meminfo);
     try std.testing.expectEqual(0, memory.size_cache);
     try std.testing.expectEqual(null, memory.swap_size_used);
-    try std.testing.expectEqual(null, memory.hugepage_size_used);
 
     meminfo = meminfo_node;
     meminfo.Buffers = meminfo.MemTotal;
-    memory = Memory.fromMeminfo(&meminfo, .{
-        .hugepage_count_free_2mib = 1894,
-        .hugepage_count_free_1gib = 4,
-    });
+    memory = Memory.fromMeminfo(&meminfo);
     try std.testing.expectEqual(meminfo.MemTotal * stdx.KiB, memory.size_cache);
     try std.testing.expectEqual(0, memory.size_used);
-}
-
-test "Memory.fromMeminfo when a hugepage count is unknown" {
-    var memory = Memory.fromMeminfo(&meminfo_node, .{
-        .hugepage_count_free_2mib = null,
-        .hugepage_count_free_1gib = 4,
-    });
-    try std.testing.expectEqual(null, memory.hugepage_size_used);
-
-    memory = Memory.fromMeminfo(&meminfo_node, .{
-        .hugepage_count_free_2mib = 1894,
-        .hugepage_count_free_1gib = null,
-    });
-    try std.testing.expectEqual(null, memory.hugepage_size_used);
-}
-
-test "Memory.fromMeminfo when a free hugepage size overflows" {
-    const count_max = std.math.maxInt(u64);
-    var memory = Memory.fromMeminfo(&meminfo_node, .{
-        .hugepage_count_free_2mib = count_max,
-        .hugepage_count_free_1gib = 0,
-    });
-    try std.testing.expectEqual(null, memory.hugepage_size_used);
-
-    memory = Memory.fromMeminfo(&meminfo_node, .{
-        .hugepage_count_free_2mib = 0,
-        .hugepage_count_free_1gib = count_max,
-    });
-    try std.testing.expectEqual(null, memory.hugepage_size_used);
-
-    const count_2mib = count_max / page_size_2mib;
-    const count_1gib = count_max / page_size_1gib;
-    comptime assert(count_2mib * page_size_2mib + count_1gib * page_size_1gib > count_max);
-    memory = Memory.fromMeminfo(&meminfo_node, .{
-        .hugepage_count_free_2mib = count_2mib,
-        .hugepage_count_free_1gib = count_1gib,
-    });
-    try std.testing.expectEqual(null, memory.hugepage_size_used);
 }

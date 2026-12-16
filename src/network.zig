@@ -126,16 +126,6 @@ pub const LinkStats = struct {
     }
 };
 
-fn countErrors(link_stats: ?LinkStats) ?u64 {
-    const stats = link_stats orelse return null;
-    return std.math.add(u64, stats.rx_errors, stats.tx_errors) catch null;
-}
-
-fn countDrops(link_stats: ?LinkStats) ?u64 {
-    const stats = link_stats orelse return null;
-    return std.math.add(u64, stats.rx_dropped, stats.tx_dropped) catch null;
-}
-
 fn countLostPackets(options: struct {
     link_stats: ?LinkStats,
     udp_in_error_count: ?u64,
@@ -207,31 +197,21 @@ pub const Network = struct {
     /// This is the default route's interface at startup.
     /// It is `null` when there is no default route or a byte is not printable.
     interface_name: ?[]const u8,
-    receive_bytes_per_second: ?u64,
-    send_bytes_per_second: ?u64,
-    /// This is `rx_errors` plus `tx_errors`.
-    error_count: ?u64,
-    /// This is the growth of `error_count` in this session, summed across resets.
-    error_count_increase: ?u64,
-    /// This is `rx_dropped` plus `tx_dropped`.
-    drop_count: ?u64,
-    /// This is the growth of `drop_count` in this session, summed across resets.
-    drop_count_increase: ?u64,
+    in_bytes_per_second: ?u64,
+    out_bytes_per_second: ?u64,
+    peer_count_known: ?u32,
     packet_count_lost: ?u64,
     packet_count_lost_increase: ?u64,
 
     comptime {
-        assert(@sizeOf(Network) == 144);
+        assert(@sizeOf(Network) == 88);
     }
 
     const unknown: Network = .{
         .interface_name = null,
-        .receive_bytes_per_second = null,
-        .send_bytes_per_second = null,
-        .error_count = null,
-        .error_count_increase = null,
-        .drop_count = null,
-        .drop_count_increase = null,
+        .in_bytes_per_second = null,
+        .out_bytes_per_second = null,
+        .peer_count_known = null,
         .packet_count_lost = null,
         .packet_count_lost_increase = null,
     };
@@ -239,6 +219,7 @@ pub const Network = struct {
     pub fn fromSamples(samples: []const NetworkSample, options: struct {
         /// A name may hold bytes that are not printable (`dev_valid_name` in `net/core/dev.c`).
         interface_name: ?[]const u8,
+        peer_count_known: ?u64,
         /// This holds each counter's growth, summed across resets.
         link_stats_increase: ?LinkStats,
         udp_in_error_count: ?u64,
@@ -252,23 +233,15 @@ pub const Network = struct {
             assert(isInterfaceName(name));
             if (isPrintable(name)) network.interface_name = name;
         }
+        if (options.peer_count_known) |count| network.peer_count_known = std.math.cast(u32, count);
         if (samples.len == 0) return network;
         for (samples[0 .. samples.len - 1], samples[1..]) |earlier, later| {
             assert(earlier.time_ms <= later.time_ms);
         }
         const link_stats = samples[samples.len - 1].link_stats orelse return network;
 
-        network.receive_bytes_per_second = calculateBytesPerSecond(samples, .rx_bytes);
-        network.send_bytes_per_second = calculateBytesPerSecond(samples, .tx_bytes);
-        network.error_count = countErrors(link_stats);
-        network.drop_count = countDrops(link_stats);
-        // An increase shows only beside its count.
-        if (network.error_count != null) {
-            network.error_count_increase = countErrors(options.link_stats_increase);
-        }
-        if (network.drop_count != null) {
-            network.drop_count_increase = countDrops(options.link_stats_increase);
-        }
+        network.in_bytes_per_second = calculateBytesPerSecond(samples, .rx_bytes);
+        network.out_bytes_per_second = calculateBytesPerSecond(samples, .tx_bytes);
         network.packet_count_lost = countLostPackets(.{
             .link_stats = link_stats,
             .udp_in_error_count = options.udp_in_error_count,
@@ -640,6 +613,7 @@ test "Network.fromSamples" {
     };
     const network = Network.fromSamples(&samples, .{
         .interface_name = "enp4s0",
+        .peer_count_known = 226,
         .link_stats_increase = buildLinkStats(.{
             .rx_errors = 8,
             .tx_errors = 1,
@@ -653,12 +627,9 @@ test "Network.fromSamples" {
     });
     try std.testing.expectEqualDeep(Network{
         .interface_name = "enp4s0",
-        .receive_bytes_per_second = 100_000_000,
-        .send_bytes_per_second = 10_000,
-        .error_count = 7,
-        .error_count_increase = 8 + 1,
-        .drop_count = 13,
-        .drop_count_increase = 10,
+        .in_bytes_per_second = 100_000_000,
+        .out_bytes_per_second = 10_000,
+        .peer_count_known = 226,
         .packet_count_lost = 5 + 2 + 10 + 3 + 300 + 1000,
         .packet_count_lost_increase = 8 + 1 + 6 + 4 + 60 + 500,
     }, network);
@@ -678,14 +649,15 @@ test "Network.fromSamples when the window is full" {
     }
     const network = Network.fromSamples(&samples, .{
         .interface_name = null,
+        .peer_count_known = null,
         .link_stats_increase = null,
         .udp_in_error_count = null,
         .udp_in_error_count_increase = null,
         .packet_count_lost_dataplane = null,
         .packet_count_lost_dataplane_increase = null,
     });
-    try std.testing.expectEqual(100_000_000, network.receive_bytes_per_second);
-    try std.testing.expectEqual(100_000_000, network.send_bytes_per_second);
+    try std.testing.expectEqual(100_000_000, network.in_bytes_per_second);
+    try std.testing.expectEqual(100_000_000, network.out_bytes_per_second);
 }
 
 test "Network.fromSamples when a rate is unknown" {
@@ -707,77 +679,52 @@ test "Network.fromSamples when a rate is unknown" {
     }) |samples| {
         const network = Network.fromSamples(samples, .{
             .interface_name = null,
+            .peer_count_known = null,
             .link_stats_increase = null,
             .udp_in_error_count = null,
             .udp_in_error_count_increase = null,
             .packet_count_lost_dataplane = null,
             .packet_count_lost_dataplane_increase = null,
         });
-        try std.testing.expectEqual(null, network.receive_bytes_per_second);
-        try std.testing.expectEqual(null, network.send_bytes_per_second);
+        try std.testing.expectEqual(null, network.in_bytes_per_second);
+        try std.testing.expectEqual(null, network.out_bytes_per_second);
     }
 }
 
-test "Network.fromSamples when a count or increase is unknown" {
-    const cases = [_]struct {
-        link_stats: ?LinkStats,
-        link_stats_increase: ?LinkStats,
-        error_count: ?u64,
-        error_count_increase: ?u64,
-        drop_count: ?u64,
-        drop_count_increase: ?u64,
-    }{
-        .{
-            .link_stats = null,
-            .link_stats_increase = buildLinkStats(.{}),
-            .error_count = null,
-            .error_count_increase = null,
-            .drop_count = null,
-            .drop_count_increase = null,
-        },
-        .{
-            .link_stats = buildLinkStats(.{ .rx_errors = 3, .tx_dropped = 4 }),
-            .link_stats_increase = null,
-            .error_count = 3,
-            .error_count_increase = null,
-            .drop_count = 4,
-            .drop_count_increase = null,
-        },
-        .{
-            .link_stats = buildLinkStats(.{
-                .rx_errors = std.math.maxInt(u64),
-                .tx_errors = 1,
-                .rx_dropped = 1,
-            }),
-            .link_stats_increase = buildLinkStats(.{ .rx_dropped = 2 }),
-            .error_count = null,
-            .error_count_increase = null,
-            .drop_count = 1,
-            .drop_count_increase = 2,
-        },
+test "Network.fromSamples when the peer count is at a limit" {
+    const cases = [_]struct { peer_count: u64, peer_count_expected: ?u32 }{
+        .{ .peer_count = std.math.maxInt(u32), .peer_count_expected = std.math.maxInt(u32) },
+        .{ .peer_count = 1 << 32, .peer_count_expected = null },
     };
     for (cases) |case| {
-        const samples = [_]NetworkSample{.{ .time_ms = 0, .link_stats = case.link_stats }};
-        const expected: Network = .{
-            .interface_name = "enp4s0",
-            .receive_bytes_per_second = null,
-            .send_bytes_per_second = null,
-            .error_count = case.error_count,
-            .error_count_increase = case.error_count_increase,
-            .drop_count = case.drop_count,
-            .drop_count_increase = case.drop_count_increase,
-            .packet_count_lost = null,
-            .packet_count_lost_increase = null,
-        };
-        try std.testing.expectEqualDeep(expected, Network.fromSamples(&samples, .{
-            .interface_name = "enp4s0",
-            .link_stats_increase = case.link_stats_increase,
+        const network = Network.fromSamples(&.{}, .{
+            .interface_name = null,
+            .peer_count_known = case.peer_count,
+            .link_stats_increase = null,
             .udp_in_error_count = null,
             .udp_in_error_count_increase = null,
             .packet_count_lost_dataplane = null,
             .packet_count_lost_dataplane_increase = null,
-        }));
+        });
+        try std.testing.expectEqual(case.peer_count_expected, network.peer_count_known);
     }
+}
+
+test "Network.fromSamples when the newest link stats are unknown" {
+    const samples = [_]NetworkSample{
+        buildBytesSample(.{ .time_ms = 0 }),
+        .{ .time_ms = 250, .link_stats = null },
+    };
+    const network = Network.fromSamples(&samples, .{
+        .interface_name = null,
+        .peer_count_known = 226,
+        .link_stats_increase = null,
+        .udp_in_error_count = null,
+        .udp_in_error_count_increase = null,
+        .packet_count_lost_dataplane = null,
+        .packet_count_lost_dataplane_increase = null,
+    });
+    try std.testing.expectEqual(226, network.peer_count_known);
 }
 
 test "Network.fromSamples when a lost packet source is unknown" {
@@ -795,6 +742,7 @@ test "Network.fromSamples when a lost packet source is unknown" {
         const samples = [_]NetworkSample{.{ .time_ms = 0, .link_stats = case.link_stats }};
         const network = Network.fromSamples(&samples, .{
             .interface_name = null,
+            .peer_count_known = null,
             .link_stats_increase = buildLinkStats(.{ .rx_errors = 8 }),
             .udp_in_error_count = case.udp_in_error_count,
             .udp_in_error_count_increase = 16,
@@ -835,6 +783,7 @@ test "Network.fromSamples when a lost packet increase is unknown" {
         };
         const network = Network.fromSamples(&samples, .{
             .interface_name = null,
+            .peer_count_known = null,
             .link_stats_increase = case.link_stats_increase,
             .udp_in_error_count = 2,
             .udp_in_error_count_increase = case.udp_in_error_count_increase,
@@ -885,6 +834,7 @@ test "Network.fromSamples when a lost packet sum overflows" {
     for (cases) |case| {
         const network = Network.fromSamples(&samples, .{
             .interface_name = null,
+            .peer_count_known = null,
             .link_stats_increase = buildLinkStats(.{ .rx_errors = 1 }),
             .udp_in_error_count = 0,
             .udp_in_error_count_increase = 0,
@@ -907,6 +857,7 @@ test "Network.fromSamples when the interface name is not printable" {
     for ([_][]const u8{ "eth!", "eth~" }) |interface_name| {
         const network = Network.fromSamples(&samples, .{
             .interface_name = interface_name,
+            .peer_count_known = null,
             .link_stats_increase = null,
             .udp_in_error_count = null,
             .udp_in_error_count_increase = null,
@@ -918,51 +869,24 @@ test "Network.fromSamples when the interface name is not printable" {
     for ([_][]const u8{ "eth\x1F", "\x1Beth", "eth\x7F", "eth\x80" }) |interface_name| {
         const network = Network.fromSamples(&samples, .{
             .interface_name = interface_name,
+            .peer_count_known = null,
             .link_stats_increase = null,
-            .udp_in_error_count = null,
+            .udp_in_error_count = 0,
             .udp_in_error_count_increase = null,
-            .packet_count_lost_dataplane = null,
+            .packet_count_lost_dataplane = 0,
             .packet_count_lost_dataplane_increase = null,
         });
         try std.testing.expectEqual(null, network.interface_name);
         // The name is only a label, so the counters stay known.
-        try std.testing.expectEqual(3, network.error_count);
-    }
-}
-
-test "Network.fromSamples when an increase sum overflows" {
-    const samples = [_]NetworkSample{
-        .{ .time_ms = 0, .link_stats = buildLinkStats(.{ .rx_errors = 3, .tx_dropped = 4 }) },
-    };
-    const count_max = std.math.maxInt(u64);
-    const cases = [_]struct { increase_rx: u64, count_increase: ?u64 }{
-        .{ .increase_rx = count_max - 1, .count_increase = (count_max - 1) + 1 },
-        .{ .increase_rx = count_max, .count_increase = null },
-    };
-    for (cases) |case| {
-        const network = Network.fromSamples(&samples, .{
-            .interface_name = null,
-            .link_stats_increase = buildLinkStats(.{
-                .rx_errors = case.increase_rx,
-                .tx_errors = 1,
-                .rx_dropped = case.increase_rx,
-                .tx_dropped = 1,
-            }),
-            .udp_in_error_count = null,
-            .udp_in_error_count_increase = null,
-            .packet_count_lost_dataplane = null,
-            .packet_count_lost_dataplane_increase = null,
-        });
-        try std.testing.expectEqual(case.count_increase, network.error_count_increase);
-        try std.testing.expectEqual(case.count_increase, network.drop_count_increase);
+        try std.testing.expectEqual(3, network.packet_count_lost);
     }
 }
 
 test "Network.fromSamples when a counter goes down" {
     const cases = [_]struct {
         samples: []const NetworkSample,
-        receive_bytes_per_second: ?u64,
-        send_bytes_per_second: ?u64,
+        in_bytes_per_second: ?u64,
+        out_bytes_per_second: ?u64,
     }{
         .{
             .samples = &.{
@@ -971,16 +895,16 @@ test "Network.fromSamples when a counter goes down" {
                 buildBytesSample(.{ .time_ms = 2000, .rx_bytes = 0, .tx_bytes = 2000 }),
                 buildBytesSample(.{ .time_ms = 3000, .rx_bytes = 1000, .tx_bytes = 3000 }),
             },
-            .receive_bytes_per_second = 1000,
-            .send_bytes_per_second = 1000,
+            .in_bytes_per_second = 1000,
+            .out_bytes_per_second = 1000,
         },
         .{
             .samples = &.{
                 buildBytesSample(.{ .time_ms = 0, .rx_bytes = 900 }),
                 buildBytesSample(.{ .time_ms = 1000, .rx_bytes = 0, .tx_bytes = 1000 }),
             },
-            .receive_bytes_per_second = null,
-            .send_bytes_per_second = 1000,
+            .in_bytes_per_second = null,
+            .out_bytes_per_second = 1000,
         },
         .{
             .samples = &.{
@@ -990,8 +914,8 @@ test "Network.fromSamples when a counter goes down" {
                 buildBytesSample(.{ .time_ms = 3000, .rx_bytes = 100 }),
                 buildBytesSample(.{ .time_ms = 4000, .rx_bytes = 300 }),
             },
-            .receive_bytes_per_second = 200,
-            .send_bytes_per_second = 0,
+            .in_bytes_per_second = 200,
+            .out_bytes_per_second = 0,
         },
         .{
             .samples = &.{
@@ -999,13 +923,14 @@ test "Network.fromSamples when a counter goes down" {
                 .{ .time_ms = 1000, .link_stats = null },
                 buildBytesSample(.{ .time_ms = 2000, .rx_bytes = 1000, .tx_bytes = 5 }),
             },
-            .receive_bytes_per_second = 50,
-            .send_bytes_per_second = 0,
+            .in_bytes_per_second = 50,
+            .out_bytes_per_second = 0,
         },
     };
     for (cases) |case| {
         const network = Network.fromSamples(case.samples, .{
             .interface_name = null,
+            .peer_count_known = null,
             .link_stats_increase = null,
             .udp_in_error_count = null,
             .udp_in_error_count_increase = null,
@@ -1013,9 +938,9 @@ test "Network.fromSamples when a counter goes down" {
             .packet_count_lost_dataplane_increase = null,
         });
         try std.testing.expectEqual(
-            case.receive_bytes_per_second,
-            network.receive_bytes_per_second,
+            case.in_bytes_per_second,
+            network.in_bytes_per_second,
         );
-        try std.testing.expectEqual(case.send_bytes_per_second, network.send_bytes_per_second);
+        try std.testing.expectEqual(case.out_bytes_per_second, network.out_bytes_per_second);
     }
 }

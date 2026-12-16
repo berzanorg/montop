@@ -246,16 +246,14 @@ pub const Cpu = struct {
     frequency_ghz: ?u32,
     /// This is the Tctl temperature, with `temperature_celsius_scale` decimals.
     temperature_celsius: ?u32,
-    thread_count: ?u32,
 
     comptime {
-        assert(@sizeOf(Cpu) == 64);
+        assert(@sizeOf(Cpu) == 56);
     }
 
     pub fn fromSamples(samples: []const ?CpuSample, options: struct {
         model: ?[]const u8,
         count: ?u32,
-        thread_count: ?u32,
         /// This is Tctl, the k10temp temperature of AMD node 0, as the sampler reads it.
         temperature_millicelsius: ?u32,
         pressure_samples: []const ?PressureSample,
@@ -267,7 +265,6 @@ pub const Cpu = struct {
             .pressure_percent = calculatePressurePercent(options.pressure_samples),
             .frequency_ghz = calculateFrequencyGhz(samples),
             .temperature_celsius = calculateTemperatureCelsius(options.temperature_millicelsius),
-            .thread_count = options.thread_count,
         };
     }
 };
@@ -613,7 +610,6 @@ test "parsePressure when the text is damaged" {
         const cpu = Cpu.fromSamples(&.{}, .{
             .model = null,
             .count = null,
-            .thread_count = null,
             .temperature_millicelsius = null,
             .pressure_samples = &.{
                 .{ .time_ms = 0, .stall_us = 0 },
@@ -852,7 +848,6 @@ test "Cpu.fromSamples" {
     const cpu = Cpu.fromSamples(&samples, .{
         .model = "Ryzen 9 9955HX",
         .count = 16,
-        .thread_count = 453,
         .temperature_millicelsius = 51000,
         .pressure_samples = &pressure_samples,
     });
@@ -864,7 +859,6 @@ test "Cpu.fromSamples" {
     try std.testing.expectEqual(123, cpu.pressure_percent);
     try std.testing.expectEqual(450, cpu.frequency_ghz);
     try std.testing.expectEqual(5100, cpu.temperature_celsius);
-    try std.testing.expectEqual(453, cpu.thread_count);
 }
 
 test "Cpu.fromSamples when a value is unknown" {
@@ -885,7 +879,6 @@ test "Cpu.fromSamples when a value is unknown" {
         const cpu = Cpu.fromSamples(samples, .{
             .model = null,
             .count = 2,
-            .thread_count = null,
             .temperature_millicelsius = null,
             .pressure_samples = &.{},
         });
@@ -900,7 +893,6 @@ test "Cpu.fromSamples when a value is unknown" {
     }, .{
         .model = null,
         .count = null,
-        .thread_count = null,
         .temperature_millicelsius = null,
         .pressure_samples = &.{},
     });
@@ -927,7 +919,6 @@ test "Cpu.fromSamples when the busy share is at a limit" {
         const cpu = Cpu.fromSamples(&.{ sample_oldest, sample_newest }, .{
             .model = null,
             .count = 2,
-            .thread_count = null,
             .temperature_millicelsius = null,
             .pressure_samples = &.{},
         });
@@ -943,7 +934,6 @@ fn calculatePressurePercentOverSecond(options: struct {
     const cpu = Cpu.fromSamples(&.{}, .{
         .model = null,
         .count = null,
-        .thread_count = null,
         .temperature_millicelsius = null,
         .pressure_samples = &.{
             .{ .time_ms = 0, .stall_us = options.stall_us_oldest },
@@ -986,7 +976,6 @@ test "Cpu.fromSamples when the pressure is unknown" {
         const cpu = Cpu.fromSamples(&.{}, .{
             .model = null,
             .count = null,
-            .thread_count = null,
             .temperature_millicelsius = null,
             .pressure_samples = pressure_samples,
         });
@@ -1047,7 +1036,6 @@ test "Cpu.fromSamples when the frequency is at a limit" {
         }, .{
             .model = null,
             .count = null,
-            .thread_count = null,
             .temperature_millicelsius = null,
             .pressure_samples = &.{},
         });
@@ -1065,7 +1053,6 @@ test "Cpu.fromSamples when the temperature is at a limit" {
         const cpu = Cpu.fromSamples(&.{}, .{
             .model = null,
             .count = null,
-            .thread_count = null,
             .temperature_millicelsius = case.temperature_millicelsius,
             .pressure_samples = &.{},
         });
@@ -1093,7 +1080,6 @@ test "Cpu.fromSamples when the window is full" {
     const cpu = Cpu.fromSamples(&samples, .{
         .model = null,
         .count = cpu_count_max,
-        .thread_count = null,
         .temperature_millicelsius = null,
         .pressure_samples = &.{},
     });

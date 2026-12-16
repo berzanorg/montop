@@ -307,9 +307,6 @@ fn buildMeminfoText(comptime mem_free_kib: u64) []const u8 {
 
 const meminfo_text = buildMeminfoText(261896);
 
-const free_hugepages_2mib_path = "/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages";
-const free_hugepages_1gib_path = "/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages";
-
 /// Its contents only show that the node exists.
 const triedb_device_file: FakeFile = .{
     .path = "/dev/triedb",
@@ -740,39 +737,6 @@ test "Sampler.init when the meminfo file is missing" {
     // The sampler opens files only at startup.
     files[1].contents = meminfo_text;
     try testing.expectEqual(null, harness.sample().meminfo);
-}
-
-test "Sampler.init when a free_hugepages file is missing" {
-    const cases = [_]struct {
-        text_2mib: ?[]const u8,
-        text_1gib: ?[]const u8,
-        count_2mib: ?u64,
-        count_1gib: ?u64,
-    }{
-        .{ .text_2mib = "0\n", .text_1gib = null, .count_2mib = 0, .count_1gib = null },
-        .{ .text_2mib = null, .text_1gib = null, .count_2mib = null, .count_1gib = null },
-        // A failed 2 MiB open does not skip the 1 GiB read.
-        .{ .text_2mib = null, .text_1gib = "4\n", .count_2mib = null, .count_1gib = 4 },
-    };
-    for (cases) |case| {
-        var files = [_]FakeFile{
-            .{ .path = free_hugepages_2mib_path, .contents = case.text_2mib },
-            .{ .path = free_hugepages_1gib_path, .contents = case.text_1gib },
-        };
-        var harness: SamplerHarness = undefined;
-        harness.init(&files, .{});
-        defer harness.deinit();
-
-        const first = harness.sample();
-        try testing.expectEqual(case.count_2mib, first.hugepage_count_free_2mib);
-        try testing.expectEqual(case.count_1gib, first.hugepage_count_free_1gib);
-        // The sampler opens files only at startup.
-        files[0].contents = "0\n";
-        files[1].contents = "4\n";
-        const second = harness.sample();
-        try testing.expectEqual(case.count_2mib, second.hugepage_count_free_2mib);
-        try testing.expectEqual(case.count_1gib, second.hugepage_count_free_1gib);
-    }
 }
 
 test "Sampler.init when the Triedb disk is missing" {
@@ -1415,8 +1379,6 @@ test "Sampler.sample" {
         .{ .path = "/proc/loadavg", .contents = "6.19 6.26 6.26 7/453 281372\n" },
         buildCpuTemperature(.{ .hwmon = 2, .contents = "45125\n" }),
         .{ .path = "/proc/meminfo", .contents = meminfo_text },
-        .{ .path = free_hugepages_2mib_path, .contents = "1894\n" },
-        .{ .path = free_hugepages_1gib_path, .contents = "4\n" },
         .{ .path = disk_stat_path, .contents = disk_stat_text },
         .{ .path = "/proc/net/dev", .contents = net_dev_text },
         .{ .path = "/proc/pressure/cpu", .contents = cpu_pressure_text },
@@ -1443,8 +1405,6 @@ test "Sampler.sample" {
     try testing.expectEqual(45125, first.cpu_temperature_millicelsius);
     try testing.expectEqual(1000, first.cpu_pressure_stall_us);
     try testing.expectEqual(261896, first.meminfo.?.MemFree);
-    try testing.expectEqual(1894, first.hugepage_count_free_2mib);
-    try testing.expectEqual(4, first.hugepage_count_free_1gib);
     try testing.expectEqual(disk_stat, first.disk_stat);
     try testing.expectEqualStrings("enp4s0", first.interface_name.?);
     try testing.expectEqual(link_stats, first.link_stats);
@@ -1459,23 +1419,19 @@ test "Sampler.sample" {
     files[1].contents = "6.20 6.26 6.26 3/455 281380\n";
     files[2].contents = "46250\n";
     files[3].contents = buildMeminfoText(259104);
-    files[4].contents = "1893\n";
-    files[5].contents = "3\n";
-    files[6].contents = disk_stat_text_later;
-    files[7].contents = net_dev_text_later;
-    files[8].contents = cpu_pressure_text_later;
-    files[9].contents = snmp_text_later;
+    files[4].contents = disk_stat_text_later;
+    files[5].contents = net_dev_text_later;
+    files[6].contents = cpu_pressure_text_later;
+    files[7].contents = snmp_text_later;
     // The sampler reads the minimums only at startup.
-    files[13].contents = "1500000\n";
-    files[15].contents = "4500000\n";
+    files[11].contents = "1500000\n";
+    files[13].contents = "4500000\n";
     const second = harness.sample();
     try testing.expectEqual(proc_stat_later, second.proc_stat);
     try testing.expectEqual(455, second.thread_count);
     try testing.expectEqual(46250, second.cpu_temperature_millicelsius);
     try testing.expectEqual(1500, second.cpu_pressure_stall_us);
     try testing.expectEqual(259104, second.meminfo.?.MemFree);
-    try testing.expectEqual(1893, second.hugepage_count_free_2mib);
-    try testing.expectEqual(3, second.hugepage_count_free_1gib);
     try testing.expectEqual(disk_stat_later, second.disk_stat);
     try testing.expectEqual(link_stats_later, second.link_stats);
     try testing.expectEqual(7, second.udp_in_error_count);
