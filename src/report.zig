@@ -42,7 +42,7 @@ pub const Report = struct {
     node: ?Node,
 
     comptime {
-        assert(@sizeOf(Report) == 1720);
+        assert(@sizeOf(Report) == 1752);
     }
 
     pub fn fromHistory(history: *const History) Report {
@@ -78,6 +78,8 @@ pub const Report = struct {
                 .increase = &history.metrics_increase,
                 .window_start = history.findMetricsWindowStart(),
                 .block_change_uptime_us = history.block_change_uptime_us,
+                .vote_count_missed = history.vote_count_missed,
+                .vote_count_missed_increase = history.vote_count_missed_increase,
             }) else null,
         };
         report.addServices(history, sample);
@@ -198,12 +200,20 @@ fn buildResponseKnown(tick: u64) metrics.Response {
     comptime assert(constants.sample_count_max == 11);
     // The jump after tick 0 shows if the block time starts at the first response.
     const commit_count: u64 = if (tick == 0) 0 else 100 + tick;
+    // The missed votes rise after tick 0, so the first full window gives 2 and the next gives 3.
+    const vote_count_missed: u64 = if (tick == 0) 2 else 3;
     return metrics.buildResponse(&.{
         .{ .metric = .monad_total_uptime_us, .value = 10_000_000 + 250_000 * tick },
         // The last block arrives one step before the end, so it is 250 ms old.
         .{ .metric = .monad_execution_ledger_block_num, .value = 100 + @as(u64, @min(tick, 10)) },
         .{ .metric = .monad_execution_ledger_num_commits, .value = commit_count },
         .{ .metric = .monad_state_consensus_events_local_timeout, .value = 3 + 2 * tick },
+        .{ .metric = .monad_state_consensus_events_enter_new_round_qc, .value = 100 + tick },
+        .{ .metric = .monad_state_consensus_events_enter_new_round_tc, .value = 0 },
+        .{
+            .metric = .monad_state_consensus_events_created_vote,
+            .value = 101 + tick - vote_count_missed,
+        },
         // The sizes grow, so an older response gives other values.
         .{ .metric = .monad_triedb_disk_capacity_bytes, .value = 1000 + tick },
         .{ .metric = .monad_triedb_disk_used_bytes, .value = 400 + tick },
@@ -296,6 +306,8 @@ test "Report.fromHistory when the node answers" {
     try std.testing.expectEqual(2500, node_report.block_time_ms);
     try std.testing.expectEqual(25, node_report.local_timeout_count);
     try std.testing.expectEqual(22, node_report.local_timeout_count_increase);
+    try std.testing.expectEqual(3, node_report.vote_count_missed);
+    try std.testing.expectEqual(1, node_report.vote_count_missed_increase);
 }
 
 test "Report.fromHistory when nothing is known" {

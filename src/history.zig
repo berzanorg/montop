@@ -7,6 +7,7 @@ const cpu = @import("cpu.zig");
 const memory = @import("memory.zig");
 const metrics = @import("metrics.zig");
 const network = @import("network.zig");
+const node = @import("node.zig");
 const service = @import("service.zig");
 const triedb = @import("triedb.zig");
 const Metric = metrics.Metric;
@@ -81,9 +82,16 @@ pub const History = struct {
     /// This holds the interface's growth in this session, summed across resets.
     /// It is `null` for the rest of the session once a sum overflows.
     link_stats_increase: ?network.LinkStats,
+    /// This never falls while the node runs.
+    /// It is `null` before the first full window.
+    /// It is 0 from a restart to the next full window.
+    vote_count_missed: ?u64,
+    /// This holds the missed votes' growth in this session, summed across restarts.
+    /// It is `null` for the rest of the session once a sum overflows.
+    vote_count_missed_increase: ?u64,
 
     comptime {
-        assert(@sizeOf(History) == 14368);
+        assert(@sizeOf(History) == 14400);
     }
 
     pub const empty: History = .{
@@ -104,6 +112,8 @@ pub const History = struct {
         .block_change_uptime_us = null,
         .link_stats_previous = null,
         .link_stats_increase = std.mem.zeroes(network.LinkStats),
+        .vote_count_missed = null,
+        .vote_count_missed_increase = 0,
     };
 
     pub fn cpuSamples(history: *const History) []const ?cpu.CpuSample {
@@ -252,6 +262,7 @@ pub const History = struct {
             history.block_number_previous = block_number;
         }
         history.pushIncrease(now);
+        history.pushVoteCountMissed();
         history.response_time_ms_previous = options.time_ms;
     }
 
@@ -262,6 +273,7 @@ pub const History = struct {
         history.metrics_previous = .zeroes;
         history.block_number_previous = null;
         history.block_change_uptime_us = null;
+        history.vote_count_missed = 0;
     }
 
     /// This adds each metric's growth to its increase and keeps its last known value.
@@ -282,6 +294,26 @@ pub const History = struct {
             };
             history.metrics_increase.set(metric, sum);
         }
+    }
+
+    /// This raises the missed votes to their smallest value in a full window of responses.
+    fn pushVoteCountMissed(history: *History) void {
+        // In a shorter window every response can be from before a vote.
+        if (history.sample_count < sample_count_max) return;
+        var vote_count_missed_min: u64 = std.math.maxInt(u64);
+        for (&history.metrics) |*slot| {
+            const slot_metrics = if (slot.*) |*slot_metrics| slot_metrics else return;
+            const slot_vote_count_missed =
+                node.calculateVoteCountMissed(slot_metrics) orelse return;
+            vote_count_missed_min = @min(vote_count_missed_min, slot_vote_count_missed);
+        }
+        // The first value gives an increase of 0.
+        const vote_count_missed_previous = history.vote_count_missed orelse vote_count_missed_min;
+        const vote_count_missed = @max(vote_count_missed_previous, vote_count_missed_min);
+        history.vote_count_missed = vote_count_missed;
+        const increase = history.vote_count_missed_increase orelse return;
+        const growth = vote_count_missed - vote_count_missed_previous;
+        history.vote_count_missed_increase = std.math.add(u64, increase, growth) catch null;
     }
 };
 
@@ -802,4 +834,260 @@ test "History.push when the response is missing" {
     try std.testing.expectEqual(10_500_000, history.block_change_uptime_us);
     const uptime_us = history.findMetricsWindowStart().?.get(.monad_total_uptime_us);
     try std.testing.expectEqual(10_000_000, uptime_us);
+}
+
+fn buildVoteCountMissedRepeated(
+    comptime response_count: u32,
+    vote_count_missed: ?u64,
+) [response_count]?u64 {
+    return @splat(vote_count_missed);
+}
+
+/// This pushes responses one tick apart, with no response for `null`.
+/// Each run is a new start of the node, whose counters rise from 0.
+fn pushVoteCountMissedRuns(history: *History, runs: []const []const ?u64) void {
+    for (runs) |run| {
+        var qc_count: u64 = 0;
+        var vote_count_missed_previous: u64 = 0;
+        for (run, 0..) |vote_count_missed_or_null, index| {
+            const time_ms = if (history.sample_newest) |*sample| sample.time_ms + 250 else 0;
+            const vote_count_missed = vote_count_missed_or_null orelse {
+                history.push(&buildSample(time_ms), .{ .response = null });
+                continue;
+            };
+            const uptime_us = (1_000 + index * 250) * 1000;
+            const uptime_us_previous = history.metrics_previous.get(.monad_total_uptime_us);
+            // The first response of a run lowers the uptime, so the node restarted.
+            if (qc_count == 0 and uptime_us_previous != null) {
+                assert(uptime_us < uptime_us_previous.?);
+            }
+            // A missed vote is a round entered without a vote.
+            qc_count += 1 + (vote_count_missed -| vote_count_missed_previous);
+            vote_count_missed_previous = vote_count_missed;
+            const response = metrics.buildResponse(&.{
+                .{ .metric = .monad_total_uptime_us, .value = uptime_us },
+                .{ .metric = .monad_state_consensus_events_enter_new_round_qc, .value = qc_count },
+                .{ .metric = .monad_state_consensus_events_enter_new_round_tc, .value = 0 },
+                .{
+                    .metric = .monad_state_consensus_events_created_vote,
+                    .value = qc_count + 1 - vote_count_missed,
+                },
+            });
+            history.push(&buildSample(time_ms), .{ .response = &response });
+        }
+    }
+}
+
+const VoteCountMissedCase = struct {
+    runs: []const []const ?u64,
+    vote_count_missed: ?u64,
+    increase: ?u64,
+};
+
+fn expectVoteCountMissed(cases: []const VoteCountMissedCase) !void {
+    comptime assert(sample_count_max == 11);
+    for (cases) |case| {
+        var history: History = .empty;
+        pushVoteCountMissedRuns(&history, case.runs);
+        try std.testing.expectEqual(case.vote_count_missed, history.vote_count_missed);
+        try std.testing.expectEqual(case.increase, history.vote_count_missed_increase);
+    }
+}
+
+test "History.push when the window of missed votes is not full" {
+    const cases = [_]VoteCountMissedCase{
+        .{
+            .runs = &.{&buildVoteCountMissedRepeated(10, 1)},
+            .vote_count_missed = null,
+            .increase = 0,
+        },
+        .{
+            .runs = &.{&buildVoteCountMissedRepeated(11, 1)},
+            .vote_count_missed = 1,
+            .increase = 0,
+        },
+    };
+    try expectVoteCountMissed(&cases);
+}
+
+test "History.push when a vote comes late" {
+    const cases = [_]VoteCountMissedCase{.{
+        .runs = &.{&.{ 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1 }},
+        .vote_count_missed = 0,
+        .increase = 0,
+    }};
+    try expectVoteCountMissed(&cases);
+}
+
+test "History.push when a vote is missed" {
+    const cases = [_]VoteCountMissedCase{
+        .{
+            .runs = &.{&(buildVoteCountMissedRepeated(5, 0) ++
+                buildVoteCountMissedRepeated(10, 1))},
+            .vote_count_missed = 0,
+            .increase = 0,
+        },
+        .{
+            .runs = &.{&(buildVoteCountMissedRepeated(5, 0) ++
+                buildVoteCountMissedRepeated(11, 1))},
+            .vote_count_missed = 1,
+            .increase = 1,
+        },
+    };
+    try expectVoteCountMissed(&cases);
+}
+
+test "History.push when the missed votes fall" {
+    const cases = [_]VoteCountMissedCase{
+        .{
+            .runs = &.{&(buildVoteCountMissedRepeated(11, 1) ++
+                buildVoteCountMissedRepeated(11, 0))},
+            .vote_count_missed = 1,
+            .increase = 0,
+        },
+        .{
+            .runs = &.{&(buildVoteCountMissedRepeated(11, 1) ++
+                buildVoteCountMissedRepeated(11, 0) ++
+                buildVoteCountMissedRepeated(11, 2))},
+            .vote_count_missed = 2,
+            .increase = 1,
+        },
+    };
+    try expectVoteCountMissed(&cases);
+}
+
+test "History.push when the window of missed votes has a missing response" {
+    const cases = [_]VoteCountMissedCase{
+        .{
+            .runs = &.{&(buildVoteCountMissedRepeated(1, null) ++
+                buildVoteCountMissedRepeated(10, 1))},
+            .vote_count_missed = null,
+            .increase = 0,
+        },
+        .{
+            .runs = &.{&(buildVoteCountMissedRepeated(1, null) ++
+                buildVoteCountMissedRepeated(11, 1))},
+            .vote_count_missed = 1,
+            .increase = 0,
+        },
+        .{
+            .runs = &.{&(buildVoteCountMissedRepeated(11, 1) ++
+                buildVoteCountMissedRepeated(1, null) ++
+                buildVoteCountMissedRepeated(10, 2))},
+            .vote_count_missed = 1,
+            .increase = 0,
+        },
+        .{
+            .runs = &.{&(buildVoteCountMissedRepeated(11, 1) ++
+                buildVoteCountMissedRepeated(1, null) ++
+                buildVoteCountMissedRepeated(11, 2))},
+            .vote_count_missed = 2,
+            .increase = 1,
+        },
+    };
+    try expectVoteCountMissed(&cases);
+}
+
+test "History.push when the vote counters are missing" {
+    var history: History = .empty;
+    for (0..sample_count_max) |tick| {
+        const response = buildResponseAt(10_000 + tick * 250);
+        history.push(&buildSample(tick * 250), .{ .response = &response });
+    }
+    try std.testing.expectEqual(null, history.vote_count_missed);
+    try std.testing.expectEqual(0, history.vote_count_missed_increase);
+}
+
+test "History.push when the vote counters are missing from an older response" {
+    comptime assert(sample_count_max == 11);
+    var history: History = .empty;
+    for (0..23) |tick| {
+        const vote_count_missed: u64 = if (tick < 11) 1 else 2;
+        const qc_count = 100 + tick;
+        const response = if (tick == 11)
+            buildResponseAt(10_000 + tick * 250)
+        else
+            metrics.buildResponse(&.{
+                .{ .metric = .monad_total_uptime_us, .value = (10_000 + tick * 250) * 1000 },
+                .{ .metric = .monad_state_consensus_events_enter_new_round_qc, .value = qc_count },
+                .{ .metric = .monad_state_consensus_events_enter_new_round_tc, .value = 0 },
+                .{
+                    .metric = .monad_state_consensus_events_created_vote,
+                    .value = qc_count + 1 - vote_count_missed,
+                },
+            });
+        history.push(&buildSample(tick * 250), .{ .response = &response });
+        // The response without counters stays in the window through tick 21.
+        if (tick == 21) {
+            try std.testing.expectEqual(1, history.vote_count_missed);
+            try std.testing.expectEqual(0, history.vote_count_missed_increase);
+        }
+    }
+    try std.testing.expectEqual(2, history.vote_count_missed);
+    try std.testing.expectEqual(1, history.vote_count_missed_increase);
+}
+
+test "History.push when the node restarts after a missed vote" {
+    // The restart forgets the slots before it, so the new node shows 0 until its window is full.
+    const run_before = buildVoteCountMissedRepeated(11, 1) ++ buildVoteCountMissedRepeated(11, 4);
+    const cases = [_]VoteCountMissedCase{
+        .{
+            .runs = &.{ &run_before, &buildVoteCountMissedRepeated(1, 2) },
+            .vote_count_missed = 0,
+            .increase = 3,
+        },
+        .{
+            .runs = &.{ &run_before, &buildVoteCountMissedRepeated(10, 2) },
+            .vote_count_missed = 0,
+            .increase = 3,
+        },
+        .{
+            .runs = &.{ &run_before, &buildVoteCountMissedRepeated(11, 2) },
+            .vote_count_missed = 2,
+            .increase = 3 + 2,
+        },
+        .{
+            .runs = &.{ &buildVoteCountMissedRepeated(2, 1), &buildVoteCountMissedRepeated(10, 2) },
+            .vote_count_missed = 0,
+            .increase = 0,
+        },
+        .{
+            .runs = &.{ &buildVoteCountMissedRepeated(2, 1), &buildVoteCountMissedRepeated(11, 2) },
+            .vote_count_missed = 2,
+            .increase = 2,
+        },
+    };
+    try expectVoteCountMissed(&cases);
+}
+
+test "History.push when the increase of missed votes overflows" {
+    comptime assert(sample_count_max == 11);
+    const count_max = std.math.maxInt(u64);
+    const cases = [_]VoteCountMissedCase{
+        .{
+            .runs = &.{&buildVoteCountMissedRepeated(11, 2)},
+            .vote_count_missed = 2,
+            .increase = count_max,
+        },
+        .{
+            .runs = &.{&buildVoteCountMissedRepeated(11, 3)},
+            .vote_count_missed = 3,
+            .increase = null,
+        },
+        .{
+            .runs = &.{&(buildVoteCountMissedRepeated(11, 3) ++
+                buildVoteCountMissedRepeated(11, 4))},
+            .vote_count_missed = 4,
+            .increase = null,
+        },
+    };
+    for (cases) |case| {
+        var history: History = .empty;
+        pushVoteCountMissedRuns(&history, &.{&buildVoteCountMissedRepeated(11, 0)});
+        // No node counts this high, so the test sets the increase.
+        history.vote_count_missed_increase = count_max - 2;
+        pushVoteCountMissedRuns(&history, case.runs);
+        try std.testing.expectEqual(case.vote_count_missed, history.vote_count_missed);
+        try std.testing.expectEqual(case.increase, history.vote_count_missed_increase);
+    }
 }

@@ -20,7 +20,7 @@ const Triedb = @import("triedb.zig").Triedb;
 const Unit = service.Unit;
 
 /// This is the longest line in bytes, which the test "write when every value is longest" checks.
-pub const json_size_max = 5247;
+pub const json_size_max = 5338;
 
 /// This writes the report into `json_buffer` as one line, ending in a newline.
 /// An unknown value is written as `null`, not left out.
@@ -275,6 +275,8 @@ const report_example: Report = .{
         .round_timeout_count_increase = 4,
         .local_timeout_count = 2033,
         .local_timeout_count_increase = 5,
+        .vote_count_missed = 1305,
+        .vote_count_missed_increase = 2,
         .vote_delay_ms_p50 = 76,
         .vote_delay_ms_p90 = 190,
         .vote_delay_ms_p99 = 295,
@@ -348,6 +350,8 @@ const line_example =
     \\"round_timeout_count":1768,"round_timeout_count_increase":4,
 ++
     \\"local_timeout_count":2033,"local_timeout_count_increase":5,
+++
+    \\"vote_count_missed":1305,"vote_count_missed_increase":2,
 ++
     \\"vote_delay_ms_p50":76,"vote_delay_ms_p90":190,"vote_delay_ms_p99":295,
 ++

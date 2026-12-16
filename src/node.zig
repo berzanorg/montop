@@ -39,6 +39,8 @@ pub const Node = struct {
     round_timeout_count_increase: ?u64,
     local_timeout_count: ?u64,
     local_timeout_count_increase: ?u64,
+    vote_count_missed: ?u64,
+    vote_count_missed_increase: ?u64,
     vote_delay_ms_p50: ?u64,
     vote_delay_ms_p90: ?u64,
     vote_delay_ms_p99: ?u64,
@@ -62,7 +64,7 @@ pub const Node = struct {
     const Status = enum { starting, statesync, live };
 
     comptime {
-        assert(@sizeOf(Node) == 528);
+        assert(@sizeOf(Node) == 560);
     }
 
     /// This compares the response with older ones for rates.
@@ -70,6 +72,8 @@ pub const Node = struct {
         increase: *const Metrics,
         window_start: ?*const Metrics,
         block_change_uptime_us: ?u64,
+        vote_count_missed: ?u64,
+        vote_count_missed_increase: ?u64,
     }) Node {
         const now = &response.metrics;
         // A response from `metrics.parse` always has an uptime.
@@ -82,6 +86,11 @@ pub const Node = struct {
             .values = options.increase.values,
             .present = options.increase.present.intersectWith(now.present),
         };
+        // The missed votes show only while the response has their counters.
+        const vote_count_missed = if (calculateVoteCountMissed(now) == null)
+            null
+        else
+            options.vote_count_missed;
         // Basis points are already hundredths of a percent, so `stake_percent` needs no scaling.
         comptime assert(constants.percent_scale == 2);
         var node: Node = .{
@@ -126,6 +135,11 @@ pub const Node = struct {
             .local_timeout_count_increase = increase.get(
                 .monad_state_consensus_events_local_timeout,
             ),
+            .vote_count_missed = vote_count_missed,
+            .vote_count_missed_increase = if (vote_count_missed == null)
+                null
+            else
+                options.vote_count_missed_increase,
             .vote_delay_ms_p50 = getVoteDelayMs(
                 now,
                 .monad_state_vote_delay_ready_after_timer_start_p50_ms,
@@ -275,6 +289,19 @@ fn calculateRoundPercent(now: *const Metrics, metric: Metric) ?u64 {
     return @intCast(percent);
 }
 
+/// This returns the rounds the node entered and did not vote in.
+pub fn calculateVoteCountMissed(now: *const Metrics) ?u64 {
+    const qc_count = now.get(.monad_state_consensus_events_enter_new_round_qc) orelse return null;
+    const tc_count = now.get(.monad_state_consensus_events_enter_new_round_tc) orelse return null;
+    const vote_count = now.get(.monad_state_consensus_events_created_vote) orelse return null;
+    // A node that syncs has entered no round (`monad-state/src/lib.rs`).
+    if (qc_count == 0 and tc_count == 0) return 0;
+    // Monad does not count the node's first round (`monad-consensus/src/pacemaker.rs`).
+    const round_count = @as(u128, qc_count) + tc_count + 1;
+    // Counters read one by one can show a vote before its round.
+    return std.math.cast(u64, round_count -| vote_count);
+}
+
 fn getVoteDelayMs(now: *const Metrics, metric: Metric) ?u64 {
     // Monad reports 0 with no recent samples (`monad-consensus-state/src/vote_delay_metrics.rs`).
     const delay_ms = now.get(metric) orelse return null;
@@ -346,6 +373,8 @@ fn buildNode(response: *const metrics.Response) Node {
         .increase = &.zeroes,
         .window_start = null,
         .block_change_uptime_us = null,
+        .vote_count_missed = null,
+        .vote_count_missed_increase = null,
     });
 }
 
@@ -363,6 +392,8 @@ test "Node.fromMetrics" {
         .increase = &increase,
         .window_start = &window_start,
         .block_change_uptime_us = 412328239137 - 120_000,
+        .vote_count_missed = 7,
+        .vote_count_missed_increase = 2,
     });
     try std.testing.expectEqual(Node{
         .role = .full_node,
@@ -386,6 +417,8 @@ test "Node.fromMetrics" {
         .round_timeout_count_increase = 0,
         .local_timeout_count = 2033,
         .local_timeout_count_increase = 5,
+        .vote_count_missed = 7,
+        .vote_count_missed_increase = 2,
         .vote_delay_ms_p50 = 76,
         .vote_delay_ms_p90 = 190,
         .vote_delay_ms_p99 = 295,
@@ -525,11 +558,58 @@ test "Node.fromMetrics when an increase is unknown" {
         .increase = &increase,
         .window_start = null,
         .block_change_uptime_us = null,
+        .vote_count_missed = null,
+        .vote_count_missed_increase = null,
     });
     try std.testing.expectEqual(null, node.execution_lagging_count);
     try std.testing.expectEqual(null, node.execution_lagging_count_increase);
     try std.testing.expectEqual(2033, node.local_timeout_count);
     try std.testing.expectEqual(null, node.local_timeout_count_increase);
+}
+
+test "Node.fromMetrics when the missed votes are unknown" {
+    const response_counted = metrics.buildResponse(&.{
+        .{ .metric = .monad_state_consensus_events_enter_new_round_qc, .value = 10 },
+        .{ .metric = .monad_state_consensus_events_enter_new_round_tc, .value = 2 },
+        .{ .metric = .monad_state_consensus_events_created_vote, .value = 13 },
+    });
+    const response_uncounted = metrics.buildResponse(&.{});
+    const cases = [_]struct {
+        response: *const metrics.Response,
+        vote_count_missed_option: ?u64,
+        vote_count_missed: ?u64,
+        increase: ?u64,
+    }{
+        .{
+            .response = &response_uncounted,
+            .vote_count_missed_option = 0,
+            .vote_count_missed = null,
+            .increase = null,
+        },
+        .{
+            .response = &response_counted,
+            .vote_count_missed_option = null,
+            .vote_count_missed = null,
+            .increase = null,
+        },
+        .{
+            .response = &response_counted,
+            .vote_count_missed_option = 0,
+            .vote_count_missed = 0,
+            .increase = 4,
+        },
+    };
+    for (cases) |case| {
+        const node = Node.fromMetrics(case.response, .{
+            .increase = &.zeroes,
+            .window_start = null,
+            .block_change_uptime_us = null,
+            .vote_count_missed = case.vote_count_missed_option,
+            .vote_count_missed_increase = 4,
+        });
+        try std.testing.expectEqual(case.vote_count_missed, node.vote_count_missed);
+        try std.testing.expectEqual(case.increase, node.vote_count_missed_increase);
+    }
 }
 
 test "Node.fromMetrics when the window is missing" {
@@ -549,6 +629,8 @@ test "Node.fromMetrics when no time has passed" {
         .increase = &.zeroes,
         .window_start = &window_start,
         .block_change_uptime_us = 412328239137,
+        .vote_count_missed = null,
+        .vote_count_missed_increase = null,
     });
     try std.testing.expectEqual(null, node.block_time_ms);
     try std.testing.expectEqual(null, node.transactions_per_second);
@@ -563,6 +645,8 @@ test "Node.fromMetrics when no block was committed" {
         .increase = &.zeroes,
         .window_start = &window_start,
         .block_change_uptime_us = null,
+        .vote_count_missed = null,
+        .vote_count_missed_increase = null,
     });
     try std.testing.expectEqual(null, node.block_time_ms);
     try std.testing.expectEqual(0, node.transactions_per_second);
@@ -648,6 +732,8 @@ test "Node.fromMetrics when the metrics are random" {
                 random.uintAtMost(u64, all[0].get(.monad_total_uptime_us).?)
             else
                 null,
+            .vote_count_missed = null,
+            .vote_count_missed_increase = null,
         });
         if (node.role != .validator) {
             try std.testing.expectEqual(null, node.round_percent_leader);
@@ -666,4 +752,50 @@ test "Node.fromMetrics when the metrics are random" {
         }
         if (node.role == null) try std.testing.expectEqual(null, node.broadcast_latency_ms_p99);
     }
+}
+
+test "calculateVoteCountMissed" {
+    const count_max = std.math.maxInt(u64);
+    const cases = [_]struct {
+        qc_count: ?u64,
+        tc_count: ?u64,
+        vote_count: ?u64,
+        vote_count_missed: ?u64,
+    }{
+        .{ .qc_count = 10, .tc_count = 2, .vote_count = 12, .vote_count_missed = 1 },
+        .{ .qc_count = 10, .tc_count = 2, .vote_count = 13, .vote_count_missed = 0 },
+        .{ .qc_count = 10, .tc_count = 2, .vote_count = 14, .vote_count_missed = 0 },
+        .{ .qc_count = 0, .tc_count = 0, .vote_count = 0, .vote_count_missed = 0 },
+        .{ .qc_count = 0, .tc_count = 0, .vote_count = 1, .vote_count_missed = 0 },
+        .{ .qc_count = 1, .tc_count = 0, .vote_count = 0, .vote_count_missed = 2 },
+        .{ .qc_count = 0, .tc_count = 1, .vote_count = 0, .vote_count_missed = 2 },
+        .{
+            .qc_count = count_max - 1,
+            .tc_count = 0,
+            .vote_count = 0,
+            .vote_count_missed = count_max,
+        },
+        .{ .qc_count = count_max, .tc_count = 0, .vote_count = 0, .vote_count_missed = null },
+        .{
+            .qc_count = count_max,
+            .tc_count = 0,
+            .vote_count = 1,
+            .vote_count_missed = count_max,
+        },
+        .{ .qc_count = null, .tc_count = 2, .vote_count = 12, .vote_count_missed = null },
+        .{ .qc_count = 10, .tc_count = null, .vote_count = 12, .vote_count_missed = null },
+        .{ .qc_count = 10, .tc_count = 2, .vote_count = null, .vote_count_missed = null },
+    };
+    for (cases) |case| {
+        const response = metrics.buildResponse(&.{
+            .{ .metric = .monad_state_consensus_events_enter_new_round_qc, .value = case.qc_count },
+            .{ .metric = .monad_state_consensus_events_enter_new_round_tc, .value = case.tc_count },
+            .{ .metric = .monad_state_consensus_events_created_vote, .value = case.vote_count },
+        });
+        const vote_count_missed = calculateVoteCountMissed(&response.metrics);
+        try std.testing.expectEqual(case.vote_count_missed, vote_count_missed);
+    }
+    const response = metrics.buildResponse(&full_node_values);
+    const vote_count_missed = calculateVoteCountMissed(&response.metrics);
+    try std.testing.expectEqual(1362166 + 1768 + 1 - 1358949, vote_count_missed);
 }
