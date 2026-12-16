@@ -6,9 +6,21 @@ const assert = std.debug.assert;
 const stdx = @import("stdx.zig");
 const Dimensions = @import("io.zig").Dimensions;
 
+/// These are the fewest rows and columns the screen is laid out for, a classic terminal size.
+const area_row_count_min = 24;
+const area_column_count_min = 80;
+
 /// These are the most rows and columns drawn, about a full 4K screen in a small font.
 const area_row_count_max = 128;
 const area_column_count_max = 512;
+
+/// This shows dimensions as columns by rows, like `80 x 24`.
+const dimensions_format = "{d} x {d}";
+
+const dimensions_text_size_max = std.fmt.count(dimensions_format, .{
+    std.math.maxInt(@FieldType(Dimensions, "column_count")),
+    std.math.maxInt(@FieldType(Dimensions, "row_count")),
+});
 
 const Style = enum(u3) {
     plain,
@@ -70,10 +82,12 @@ pub const Screen = struct {
     cells_next: Grid,
     /// This is the size of the terminal cut to the grids, so a larger one is drawn at its top left.
     area: Dimensions,
+    /// This is the size of the terminal, which the size message shows.
+    dimensions: Dimensions,
     is_clear_needed: bool,
 
     comptime {
-        assert(@sizeOf(Screen) == 524_296);
+        assert(@sizeOf(Screen) == 524_300);
     }
 
     /// This blanks the cells and makes the next frame clear first.
@@ -83,12 +97,97 @@ pub const Screen = struct {
             .row_count = @min(dimensions.row_count, area_row_count_max),
             .column_count = @min(dimensions.column_count, area_column_count_max),
         };
+        screen.dimensions = dimensions;
         screen.is_clear_needed = true;
         const column_count = screen.area.column_count;
         // Only the area turns blank, as the whole grids would make 512 KiB resident.
         for (0..screen.area.row_count) |row_index| {
             @memset(screen.cells_sent[row_index][0..column_count], .blank);
             @memset(screen.cells_next[row_index][0..column_count], .blank);
+        }
+    }
+
+    /// This draws the size message when the terminal is too small or too large for the screen.
+    /// The caller draws nothing else when this returns true.
+    pub fn drawSizeMessage(screen: *Screen) bool {
+        const dimensions = screen.dimensions;
+        assert(screen.area.row_count == @min(dimensions.row_count, area_row_count_max));
+        assert(screen.area.column_count == @min(dimensions.column_count, area_column_count_max));
+        const is_too_small = dimensions.row_count < area_row_count_min or
+            dimensions.column_count < area_column_count_min;
+        const is_too_large = dimensions.row_count > area_row_count_max or
+            dimensions.column_count > area_column_count_max;
+        if (!is_too_small and !is_too_large) return false;
+
+        var dimensions_buffer: [dimensions_text_size_max]u8 = undefined;
+        // The text fits, as `dimensions_text_size_max` counts the largest dimensions.
+        const dimensions_text = std.fmt.bufPrint(&dimensions_buffer, dimensions_format, .{
+            dimensions.column_count,
+            dimensions.row_count,
+        }) catch unreachable;
+        const dimensions_label = if (is_too_small)
+            "Terminal too small: "
+        else
+            "Terminal too large: ";
+        const limit_line: []const u8 = if (is_too_small)
+            std.fmt.comptimePrint("Needs at least " ++ dimensions_format, .{
+                area_column_count_min,
+                area_row_count_min,
+            })
+        else
+            std.fmt.comptimePrint("Needs at most " ++ dimensions_format, .{
+                area_column_count_max,
+                area_row_count_max,
+            });
+        const dimensions_line_column_count = dimensions_label.len + dimensions_text.len;
+        const line_count = 2;
+        const area = screen.area;
+        // A too large terminal shows the message at its top left, as the area is at its top left.
+        const row_index = if (is_too_small) (area.row_count -| line_count) / 2 else 0;
+        const dimensions_line_column_index = if (is_too_small)
+            (area.column_count -| dimensions_line_column_count) / 2
+        else
+            0;
+        const limit_line_column_index = if (is_too_small)
+            (area.column_count -| limit_line.len) / 2
+        else
+            0;
+        screen.drawText(.{
+            .row_index = row_index,
+            .column_index = dimensions_line_column_index,
+            .text = dimensions_label,
+            .style = .plain,
+        });
+        screen.drawText(.{
+            .row_index = row_index,
+            .column_index = dimensions_line_column_index + dimensions_label.len,
+            .text = dimensions_text,
+            .style = .cyan,
+        });
+        screen.drawText(.{
+            .row_index = row_index + 1,
+            .column_index = limit_line_column_index,
+            .text = limit_line,
+            .style = .plain,
+        });
+        return true;
+    }
+
+    /// This draws text from a cell to the right, cut at the edges of the area.
+    fn drawText(screen: *Screen, options: struct {
+        row_index: usize,
+        column_index: usize,
+        text: []const u8,
+        style: Style,
+    }) void {
+        for (options.text) |character| assert(std.ascii.isPrint(character));
+        const area = screen.area;
+        if (options.row_index >= area.row_count) return;
+        if (options.column_index >= area.column_count) return;
+        const cells = screen.cells_next[options.row_index][options.column_index..area.column_count];
+        const cell_count = @min(options.text.len, cells.len);
+        for (cells[0..cell_count], options.text[0..cell_count]) |*cell, character| {
+            cell.* = .{ .character = character, .style = options.style };
         }
     }
 
@@ -343,6 +442,277 @@ test "Screen.redraw when the area is cut to the grids" {
         screen.redraw(case.dimensions);
         try testing.expectEqual(case.area, screen.area);
     }
+}
+
+/// This is the frame of the size message at 78 x 20.
+/// A plain space is not sent, as it equals a blank cell.
+const size_message_frame_example = buildFrame(clear_bytes ++
+    "\x1b[10;26H\x1b[0mTerminal\x1b[10;35Htoo\x1b[10;39Hsmall:\x1b[10;46H\x1b[0;96m78 x 20" ++
+    "\x1b[11;29H\x1b[0mNeeds\x1b[11;35Hat\x1b[11;38Hleast\x1b[11;44H80\x1b[11;47Hx\x1b[11;49H24");
+
+test "Screen.drawSizeMessage" {
+    var screen: Screen = undefined;
+    var frame_buffer: [frame_size_max]u8 = undefined;
+    screen.redraw(.{ .row_count = 20, .column_count = 78 });
+
+    try testing.expect(screen.drawSizeMessage());
+    try testing.expectEqualStrings(size_message_frame_example, screen.writeFrame(&frame_buffer));
+}
+
+test "Screen.drawSizeMessage when the terminal fits" {
+    var screen: Screen = undefined;
+    var frame_buffer: [frame_size_max]u8 = undefined;
+    for ([_]Dimensions{
+        .{ .row_count = area_row_count_min, .column_count = area_column_count_min },
+        .{ .row_count = area_row_count_max, .column_count = area_column_count_max },
+    }) |dimensions| {
+        screen.redraw(dimensions);
+
+        try testing.expect(!screen.drawSizeMessage());
+        try testing.expectEqualStrings(buildFrame(clear_bytes), screen.writeFrame(&frame_buffer));
+    }
+}
+
+fn testDrawSizeMessage(
+    screen: *Screen,
+    frame_buffer: *[frame_size_max]u8,
+    model: *TerminalModel,
+    dimensions: Dimensions,
+) !void {
+    screen.redraw(dimensions);
+    try testing.expect(screen.drawSizeMessage());
+    model.init();
+    try model.apply(screen.writeFrame(frame_buffer), screen.area);
+}
+
+/// This fails the test unless the model shows `text` in `style` from a cell to the right.
+fn expectText(model: *const TerminalModel, options: struct {
+    row_index: usize,
+    column_index: usize,
+    text: []const u8,
+    style: Style,
+}) !void {
+    const cells = model.cells[options.row_index][options.column_index..][0..options.text.len];
+    for (cells, options.text) |cell, character| {
+        const cell_expected: Cell = .{ .character = character, .style = options.style };
+        try testing.expectEqual(cell_expected, cell);
+    }
+}
+
+test "Screen.drawSizeMessage when the terminal is too small" {
+    const cases = [_]struct {
+        dimensions: Dimensions,
+        dimensions_text: []const u8,
+        row_index: usize,
+        dimensions_line_column_index: usize,
+        limit_line_column_index: usize,
+    }{
+        .{
+            .dimensions = .{ .row_count = 24, .column_count = 79 },
+            .dimensions_text = "79 x 24",
+            .row_index = 11,
+            .dimensions_line_column_index = 26,
+            .limit_line_column_index = 28,
+        },
+        .{
+            .dimensions = .{ .row_count = 23, .column_count = 80 },
+            .dimensions_text = "80 x 23",
+            .row_index = 10,
+            .dimensions_line_column_index = 26,
+            .limit_line_column_index = 29,
+        },
+    };
+    const dimensions_label = "Terminal too small: ";
+    var screen: Screen = undefined;
+    var frame_buffer: [frame_size_max]u8 = undefined;
+    var model: TerminalModel = undefined;
+    for (cases) |case| {
+        try testDrawSizeMessage(&screen, &frame_buffer, &model, case.dimensions);
+
+        try expectText(&model, .{
+            .row_index = case.row_index,
+            .column_index = case.dimensions_line_column_index,
+            .text = dimensions_label,
+            .style = .plain,
+        });
+        try expectText(&model, .{
+            .row_index = case.row_index,
+            .column_index = case.dimensions_line_column_index + dimensions_label.len,
+            .text = case.dimensions_text,
+            .style = .cyan,
+        });
+        try expectText(&model, .{
+            .row_index = case.row_index + 1,
+            .column_index = case.limit_line_column_index,
+            .text = "Needs at least 80 x 24",
+            .style = .plain,
+        });
+    }
+}
+
+test "Screen.drawSizeMessage when the terminal is too large" {
+    const cases = [_]struct { dimensions: Dimensions, dimensions_text: []const u8 }{
+        .{
+            .dimensions = .{ .row_count = 128, .column_count = 513 },
+            .dimensions_text = "513 x 128",
+        },
+        .{
+            .dimensions = .{ .row_count = 129, .column_count = 512 },
+            .dimensions_text = "512 x 129",
+        },
+    };
+    const dimensions_label = "Terminal too large: ";
+    var screen: Screen = undefined;
+    var frame_buffer: [frame_size_max]u8 = undefined;
+    var model: TerminalModel = undefined;
+    for (cases) |case| {
+        try testDrawSizeMessage(&screen, &frame_buffer, &model, case.dimensions);
+
+        try expectText(&model, .{
+            .row_index = 0,
+            .column_index = 0,
+            .text = dimensions_label,
+            .style = .plain,
+        });
+        try expectText(&model, .{
+            .row_index = 0,
+            .column_index = dimensions_label.len,
+            .text = case.dimensions_text,
+            .style = .cyan,
+        });
+        try expectText(&model, .{
+            .row_index = 1,
+            .column_index = 0,
+            .text = "Needs at most 512 x 128",
+            .style = .plain,
+        });
+    }
+}
+
+test "Screen.drawSizeMessage when one axis is too small and the other too large" {
+    const cases = [_]struct {
+        dimensions: Dimensions,
+        dimensions_text: []const u8,
+        row_index: usize,
+        dimensions_line_column_index: usize,
+        limit_line_column_index: usize,
+    }{
+        .{
+            .dimensions = .{ .row_count = 20, .column_count = 600 },
+            .dimensions_text = "600 x 20",
+            .row_index = 9,
+            .dimensions_line_column_index = 242,
+            .limit_line_column_index = 245,
+        },
+        .{
+            .dimensions = .{ .row_count = 129, .column_count = 79 },
+            .dimensions_text = "79 x 129",
+            .row_index = 63,
+            .dimensions_line_column_index = 25,
+            .limit_line_column_index = 28,
+        },
+    };
+    const dimensions_label = "Terminal too small: ";
+    var screen: Screen = undefined;
+    var frame_buffer: [frame_size_max]u8 = undefined;
+    var model: TerminalModel = undefined;
+    for (cases) |case| {
+        try testDrawSizeMessage(&screen, &frame_buffer, &model, case.dimensions);
+
+        try expectText(&model, .{
+            .row_index = case.row_index,
+            .column_index = case.dimensions_line_column_index,
+            .text = dimensions_label,
+            .style = .plain,
+        });
+        try expectText(&model, .{
+            .row_index = case.row_index,
+            .column_index = case.dimensions_line_column_index + dimensions_label.len,
+            .text = case.dimensions_text,
+            .style = .cyan,
+        });
+        try expectText(&model, .{
+            .row_index = case.row_index + 1,
+            .column_index = case.limit_line_column_index,
+            .text = "Needs at least 80 x 24",
+            .style = .plain,
+        });
+    }
+}
+
+test "Screen.drawSizeMessage when the message is cut" {
+    const cases = [_]struct { dimensions: Dimensions, frame: []const u8 }{
+        .{
+            .dimensions = .{ .row_count = 2, .column_count = 24 },
+            .frame = buildFrame(clear_bytes ++
+                "\x1b[1;1H\x1b[0mTerminal\x1b[1;10Htoo\x1b[1;14Hsmall:\x1b[1;21H\x1b[0;96m24 x" ++
+                "\x1b[2;2H\x1b[0mNeeds\x1b[2;8Hat\x1b[2;11Hleast\x1b[2;17H80\x1b[2;20Hx" ++
+                "\x1b[2;22H24"),
+        },
+        .{
+            .dimensions = .{ .row_count = 2, .column_count = 10 },
+            .frame = buildFrame(clear_bytes ++
+                "\x1b[1;1H\x1b[0mTerminal\x1b[1;10Ht\x1b[2;1HNeeds\x1b[2;7Hat\x1b[2;10Hl"),
+        },
+        .{
+            .dimensions = .{ .row_count = 1, .column_count = 30 },
+            .frame = buildFrame(clear_bytes ++
+                "\x1b[1;3H\x1b[0mTerminal\x1b[1;12Htoo\x1b[1;16Hsmall:\x1b[1;23H\x1b[0;96m30 x 1"),
+        },
+        .{
+            .dimensions = .{ .row_count = 0, .column_count = 0 },
+            .frame = buildFrame(clear_bytes),
+        },
+    };
+    var screen: Screen = undefined;
+    var frame_buffer: [frame_size_max]u8 = undefined;
+    for (cases) |case| {
+        screen.redraw(case.dimensions);
+
+        try testing.expect(screen.drawSizeMessage());
+        try testing.expectEqualStrings(case.frame, screen.writeFrame(&frame_buffer));
+    }
+}
+
+test "Screen.drawSizeMessage when the area is one cell" {
+    const cell_outside: Cell = .{ .character = 'x', .style = .cyan };
+    var screen: Screen = undefined;
+    screen.redraw(.{ .row_count = 1, .column_count = 1 });
+    screen.cells_next[0][1] = cell_outside;
+    screen.cells_next[1][0] = cell_outside;
+
+    try testing.expect(screen.drawSizeMessage());
+    try testing.expectEqual(cell_outside, screen.cells_next[0][1]);
+    try testing.expectEqual(cell_outside, screen.cells_next[1][0]);
+}
+
+test "Screen.drawSizeMessage when the terminal is resized" {
+    var screen: Screen = undefined;
+    var frame_buffer: [frame_size_max]u8 = undefined;
+    screen.redraw(.{ .row_count = 10, .column_count = 70 });
+    _ = screen.drawSizeMessage();
+    _ = screen.writeFrame(&frame_buffer);
+    screen.redraw(.{ .row_count = 20, .column_count = 78 });
+
+    try testing.expect(screen.drawSizeMessage());
+    try testing.expectEqualStrings(size_message_frame_example, screen.writeFrame(&frame_buffer));
+}
+
+test "Screen.drawSizeMessage when the dimensions are largest" {
+    var screen: Screen = undefined;
+    var frame_buffer: [frame_size_max]u8 = undefined;
+    var model: TerminalModel = undefined;
+
+    try testDrawSizeMessage(&screen, &frame_buffer, &model, .{
+        .row_count = std.math.maxInt(u16),
+        .column_count = std.math.maxInt(u16),
+    });
+    try expectText(&model, .{
+        .row_index = 0,
+        .column_index = "Terminal too large: ".len,
+        .text = "65535 x 65535",
+        .style = .cyan,
+    });
 }
 
 test "Screen.writeFrame" {
