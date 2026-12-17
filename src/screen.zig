@@ -156,7 +156,13 @@ const clear_bytes = style_bytes.get(.plain) ++ "\x1b[2J";
 /// This moves the cursor to a row and a column, both counted from 1.
 const move_format = "\x1b[{d};{d}H";
 
+const move_forward_format = "\x1b[{d}C";
+
 const move_size_max = std.fmt.count(move_format, .{ area_row_count_max, area_column_count_max });
+
+comptime {
+    assert(std.fmt.count(move_forward_format, .{area_column_count_max}) <= move_size_max);
+}
 
 /// This is the longest character in UTF-8 (RFC 3629).
 const character_size_max = 4;
@@ -887,27 +893,41 @@ fn writeRowChanges(writer: *std.Io.Writer, options: struct {
 }) std.Io.Writer.Error!?Style {
     assert(options.cells_sent.len == options.cells_next.len);
     var pen = options.pen;
-    // A row starts with a move, as the cursor is on another row or waits to wrap.
-    var is_cursor_here = false;
+    // The cursor is not on this row yet, so the first move is absolute.
+    var cursor_column_index: ?usize = null;
     for (options.cells_sent, options.cells_next, 0..) |*cell_sent, cell_next, column_index| {
-        if (cell_sent.* == cell_next) {
-            is_cursor_here = false;
-            continue;
-        }
+        if (cell_sent.* == cell_next) continue;
         assert(std.unicode.utf8ValidCodepoint(cell_next.character));
         assert(!isControlCharacter(cell_next.character));
-        if (!is_cursor_here) {
-            try writer.print(move_format, .{ options.row_index + 1, column_index + 1 });
-        }
+        try writeRowMove(writer, .{
+            .row_index = options.row_index,
+            .column_index = column_index,
+            .cursor_column_index = cursor_column_index,
+        });
         if (pen != cell_next.style) {
             try writer.writeAll(style_bytes.get(cell_next.style));
             pen = cell_next.style;
         }
         try writer.printUnicodeCodepoint(cell_next.character);
         cell_sent.* = cell_next;
-        is_cursor_here = true;
+        // Each character is one cell wide, so the cursor is now on the next cell.
+        cursor_column_index = column_index + 1;
     }
     return pen;
+}
+
+fn writeRowMove(writer: *std.Io.Writer, options: struct {
+    row_index: usize,
+    column_index: usize,
+    cursor_column_index: ?usize,
+}) std.Io.Writer.Error!void {
+    if (options.cursor_column_index) |cursor_column_index| {
+        assert(cursor_column_index <= options.column_index);
+        const column_count = options.column_index - cursor_column_index;
+        if (column_count > 0) try writer.print(move_forward_format, .{column_count});
+    } else {
+        try writer.print(move_format, .{ options.row_index + 1, options.column_index + 1 });
+    }
 }
 
 /// This is true for a C0 or C1 control character or `DEL`.
@@ -1282,6 +1302,19 @@ pub const TerminalModel = struct {
                 if (column < 1 or column > area.column_count) return error.TestUnexpectedResult;
                 model.cursor = .{ .row_index = row - 1, .column_index = column - 1 };
             },
+            'C' => {
+                const cursor = model.cursor orelse return error.TestUnexpectedResult;
+                assert(cursor.column_index < area.column_count);
+                const column_count_parsed = stdx.parseDecimal(parameters);
+                const column_count = column_count_parsed orelse return error.TestUnexpectedResult;
+                if (column_count == 0) return error.TestUnexpectedResult;
+                const column_count_right = area.column_count - 1 - cursor.column_index;
+                if (column_count > column_count_right) return error.TestUnexpectedResult;
+                model.cursor = .{
+                    .row_index = cursor.row_index,
+                    .column_index = cursor.column_index + column_count,
+                };
+            },
             else => return error.TestUnexpectedResult,
         }
         return sequence.len;
@@ -1515,8 +1548,8 @@ test "Screen.redraw when the area is cut to the grids" {
 /// This is the frame of the size message at 78 x 20.
 /// A plain space is not sent, as it equals a blank cell.
 const size_message_frame_example = buildFrame(clear_bytes ++
-    "\x1b[10;26H\x1b[0mTerminal\x1b[10;35Htoo\x1b[10;39Hsmall:\x1b[10;46H\x1b[0;96m78 x 20" ++
-    "\x1b[11;29H\x1b[0mNeeds\x1b[11;35Hat\x1b[11;38Hleast\x1b[11;44H80\x1b[11;47Hx\x1b[11;49H24");
+    "\x1b[10;26H\x1b[0mTerminal\x1b[1Ctoo\x1b[1Csmall:\x1b[1C\x1b[0;96m78 x 20" ++
+    "\x1b[11;29H\x1b[0mNeeds\x1b[1Cat\x1b[1Cleast\x1b[1C80\x1b[1Cx\x1b[1C24");
 
 test "Screen.drawSizeMessage" {
     var screen: Screen = undefined;
@@ -1713,19 +1746,18 @@ test "Screen.drawSizeMessage when the message is cut" {
         .{
             .dimensions = .{ .row_count = 2, .column_count = 24 },
             .frame = buildFrame(clear_bytes ++
-                "\x1b[1;1H\x1b[0mTerminal\x1b[1;10Htoo\x1b[1;14Hsmall:\x1b[1;21H\x1b[0;96m24 x" ++
-                "\x1b[2;2H\x1b[0mNeeds\x1b[2;8Hat\x1b[2;11Hleast\x1b[2;17H80\x1b[2;20Hx" ++
-                "\x1b[2;22H24"),
+                "\x1b[1;1H\x1b[0mTerminal\x1b[1Ctoo\x1b[1Csmall:\x1b[1C\x1b[0;96m24 x" ++
+                "\x1b[2;2H\x1b[0mNeeds\x1b[1Cat\x1b[1Cleast\x1b[1C80\x1b[1Cx\x1b[1C24"),
         },
         .{
             .dimensions = .{ .row_count = 2, .column_count = 10 },
             .frame = buildFrame(clear_bytes ++
-                "\x1b[1;1H\x1b[0mTerminal\x1b[1;10Ht\x1b[2;1HNeeds\x1b[2;7Hat\x1b[2;10Hl"),
+                "\x1b[1;1H\x1b[0mTerminal\x1b[1Ct\x1b[2;1HNeeds\x1b[1Cat\x1b[1Cl"),
         },
         .{
             .dimensions = .{ .row_count = 1, .column_count = 30 },
             .frame = buildFrame(clear_bytes ++
-                "\x1b[1;3H\x1b[0mTerminal\x1b[1;12Htoo\x1b[1;16Hsmall:\x1b[1;23H\x1b[0;96m30 x 1"),
+                "\x1b[1;3H\x1b[0mTerminal\x1b[1Ctoo\x1b[1Csmall:\x1b[1C\x1b[0;96m30 x 1"),
         },
         .{
             .dimensions = .{ .row_count = 0, .column_count = 0 },
@@ -2179,13 +2211,13 @@ test "Screen.drawBoxes when a value changes" {
     }{
         .{
             .dimensions = dimensions_min,
-            .frame_first_size = 5456,
-            .frame_next = buildFrame("\x1b[4;35H\x1b[0;96m3\x1b[4;38H1"),
+            .frame_first_size = 4910,
+            .frame_next = buildFrame("\x1b[4;35H\x1b[0;96m3\x1b[2C1"),
         },
         .{
             .dimensions = .{ .row_count = 128, .column_count = 512 },
-            .frame_first_size = 28_684,
-            .frame_next = buildFrame("\x1b[4;251H\x1b[0;96m3\x1b[4;254H1"),
+            .frame_first_size = 27_683,
+            .frame_next = buildFrame("\x1b[4;251H\x1b[0;96m3\x1b[2C1"),
         },
     };
     var screen: Screen = undefined;
@@ -2811,7 +2843,41 @@ test "Screen.writeFrame when one unchanged cell is between changed cells" {
     screen.cells_next[1][2] = .{ .character = 'y', .style = .cyan };
 
     const frame = screen.writeFrame(&frame_buffer);
-    try testing.expectEqualStrings(buildFrame("\x1b[2;1H\x1b[0;96mx\x1b[2;3Hy"), frame);
+    try testing.expectEqualStrings(buildFrame("\x1b[2;1H\x1b[0;96mx\x1b[1Cy"), frame);
+}
+
+test "Screen.writeFrame when many unchanged cells are between changed cells" {
+    var screen: Screen = undefined;
+    var frame_buffer: [frame_size_max]u8 = undefined;
+    testRedraw(&screen, &frame_buffer, .{ .row_count = 1, .column_count = 12 });
+    screen.cells_next[0][0] = .{ .character = 'x', .style = .cyan };
+    screen.cells_next[0][11] = .{ .character = 'y', .style = .cyan };
+
+    const frame = screen.writeFrame(&frame_buffer);
+    try testing.expectEqualStrings(buildFrame("\x1b[1;1H\x1b[0;96mx\x1b[10Cy"), frame);
+}
+
+test "Screen.writeFrame when a move ends on the last column" {
+    var screen: Screen = undefined;
+    var frame_buffer: [frame_size_max]u8 = undefined;
+    testRedraw(&screen, &frame_buffer, dimensions_example);
+    screen.cells_next[1][0] = .{ .character = 'x', .style = .cyan };
+    screen.cells_next[1][3] = .{ .character = 'y', .style = .cyan };
+
+    const frame = screen.writeFrame(&frame_buffer);
+    try testing.expectEqualStrings(buildFrame("\x1b[2;1H\x1b[0;96mx\x1b[2Cy"), frame);
+}
+
+test "Screen.writeFrame when the last frame wrote the cell to the left" {
+    var screen: Screen = undefined;
+    var frame_buffer: [frame_size_max]u8 = undefined;
+    testRedraw(&screen, &frame_buffer, dimensions_example);
+    screen.cells_next[1][0] = .{ .character = 'x', .style = .cyan };
+    _ = screen.writeFrame(&frame_buffer);
+    screen.cells_next[1][1] = .{ .character = 'y', .style = .cyan };
+
+    const frame = screen.writeFrame(&frame_buffer);
+    try testing.expectEqualStrings(buildFrame("\x1b[2;2H\x1b[0;96my"), frame);
 }
 
 test "Screen.writeFrame when a row ends" {
@@ -2894,7 +2960,7 @@ test "Screen.writeFrame when the screen is redrawn" {
     screen.cells_next[1][2] = .{ .character = 'z', .style = .cyan };
 
     const frame = screen.writeFrame(&frame_buffer);
-    const cell_changes = "\x1b[2;1H\x1b[0;96my\x1b[2;3Hz";
+    const cell_changes = "\x1b[2;1H\x1b[0;96my\x1b[1Cz";
     try testing.expectEqualStrings(buildFrame(clear_bytes ++ cell_changes), frame);
 }
 
@@ -2942,6 +3008,18 @@ test "Screen.writeFrame when a character is longer than one byte" {
 
     const frame = screen.writeFrame(&frame_buffer);
     const characters = "\xe2\x96\xa0" ++ "\xe2\xa3\xbf";
+    try testing.expectEqualStrings(buildFrame("\x1b[1;1H\x1b[0;96m" ++ characters), frame);
+}
+
+test "Screen.writeFrame when a move follows a character longer than one byte" {
+    var screen: Screen = undefined;
+    var frame_buffer: [frame_size_max]u8 = undefined;
+    testRedraw(&screen, &frame_buffer, dimensions_example);
+    screen.cells_next[0][0] = .{ .character = '■', .style = .cyan };
+    screen.cells_next[0][2] = .{ .character = '\u{28FF}', .style = .cyan };
+
+    const frame = screen.writeFrame(&frame_buffer);
+    const characters = "\xe2\x96\xa0" ++ "\x1b[1C" ++ "\xe2\xa3\xbf";
     try testing.expectEqualStrings(buildFrame("\x1b[1;1H\x1b[0;96m" ++ characters), frame);
 }
 
@@ -3000,7 +3078,7 @@ test "Screen.writeFrame when every other cell changes in alternating styles" {
     }
 
     const frame = screen.writeFrame(&frame_buffer);
-    try testing.expectStringEndsWith(frame, "\x1b[128;512H\x1b[0;90m\u{1D400}\x1b[?2026l");
+    try testing.expectStringEndsWith(frame, "\x1b[1C\x1b[0;90m\u{1D400}\x1b[?2026l");
 }
 
 test "Screen.writeFrame when the cells are random" {
@@ -3055,6 +3133,8 @@ test "TerminalModel.apply" {
         .{ .frame = buildFrame("\x1b[1;1H\x1b[0;96mx"), .row_index = 0, .column_index = 0 },
         .{ .frame = buildFrame("\x1b[3;4H\x1b[0;96mx"), .row_index = 2, .column_index = 3 },
         .{ .frame = buildFrame("\x1b[3;3H\x1b[0;96myx"), .row_index = 2, .column_index = 3 },
+        .{ .frame = buildFrame("\x1b[1;1H\x1b[0;96m\x1b[1Cx"), .row_index = 0, .column_index = 1 },
+        .{ .frame = buildFrame("\x1b[3;1H\x1b[0;96my\x1b[2Cx"), .row_index = 2, .column_index = 3 },
         .{
             .frame = buildFrame("\x1b[0m\x1b[2J\x1b[2;2H\x1b[0;96mx"),
             .row_index = 1,
@@ -3090,7 +3170,11 @@ test "TerminalModel.apply when the frame is not one a screen writes" {
         buildFrame("\x1b[0m\x1b[J"),
         buildFrame("\x1b[0m\x1b[3J"),
         buildFrame("\x1b[1;1H\x1b[0;31mx"),
-        buildFrame("\x1b[1;1H\x1b[0;96m\x1b[1Cx"),
+        buildFrame("\x1b[0;96m\x1b[1Cx"),
+        buildFrame("\x1b[3;1H\x1b[0;96my\x1b[3Cx"),
+        buildFrame("\x1b[1;1H\x1b[0;96m\x1b[0Cx"),
+        buildFrame("\x1b[1;1H\x1b[0;96m\x1b[Cx"),
+        buildFrame("\x1b[1;1H\x1b[0;96m\x1b[1;1Cx"),
         buildFrame("\x1b[1;1H\x1b[0;96m\x1b[?2026hx"),
         buildFrame("\x1b[1;1H\x1b[0;96m\x1bx"),
         buildFrame("\x1b[1;1H\x1b[0;96m\x1b[12"),
