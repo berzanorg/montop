@@ -22,7 +22,9 @@ echo "$hash  $file" | sha256sum -c && sudo apt install ./$file
 rm $file
 ```
 
-Run it with `montop` and remove it with `sudo apt remove montop`.
+Run it with `montop`.
+
+> You can remove it with `sudo apt remove montop`.
 
 ## Documentation
 
