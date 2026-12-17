@@ -892,6 +892,7 @@ fn writeRowChanges(writer: *std.Io.Writer, options: struct {
     pen: ?Style,
 }) std.Io.Writer.Error!?Style {
     assert(options.cells_sent.len == options.cells_next.len);
+    if (std.mem.eql(Cell, options.cells_sent, options.cells_next)) return options.pen;
     var pen = options.pen;
     // The cursor is not on this row yet, so the first move is absolute.
     var cursor_column_index: ?usize = null;
