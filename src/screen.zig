@@ -574,9 +574,10 @@ pub const Screen = struct {
         const rows = screen.getValueRows(box);
         var value_buffer: [value_size_max]u8 = undefined;
         const busy_count: ?u64 = if (cpu.busy_count) |count| count else null;
+        const busy_count_max = if (cpu.count) |count| count * busy_count_per_cpu else null;
         drawBarRow(rows[0], .{
             .used = busy_count,
-            .total = if (cpu.count) |count| count * busy_count_per_cpu else null,
+            .total = busy_count_max,
             .value = formatBusyCount(&value_buffer, cpu.busy_count),
             .value_field_cell_count = bar_value_field_cell_count,
         });
@@ -604,7 +605,7 @@ pub const Screen = struct {
             .decimal_count = 1,
             .unit = " °C",
         }));
-        drawChart(rows[3], options.chart);
+        drawChart(rows[3], .{ .chart = options.chart, .point_max_min = busy_count_max orelse 0 });
     }
 
     fn drawMemory(screen: *Screen, box: Box, memory: ?Memory) void {
@@ -1028,7 +1029,10 @@ fn drawChartRow(cells: []Cell, options: struct {
 }) void {
     const value_cell_index = cells.len - rate_field_cell_count;
     drawKey(cells, options.key);
-    drawChart(cells[options.key.len + 1 .. value_cell_index - 1], options.chart);
+    drawChart(cells[options.key.len + 1 .. value_cell_index - 1], .{
+        .chart = options.chart,
+        .point_max_min = 0,
+    });
     drawValue(cells[value_cell_index..], options.value);
 }
 
@@ -1081,11 +1085,12 @@ fn drawBar(cells: []Cell, options: struct { used: ?u64, total: ?u64 }) void {
     @memset(cells[0..@intCast(used_cell_count)], .{ .character = '■', .style = .cyan });
 }
 
-fn drawChart(cells: []Cell, chart: *const Chart) void {
+fn drawChart(cells: []Cell, options: struct { chart: *const Chart, point_max_min: u64 }) void {
     const dot_column_count = braille_column_count * cells.len;
     assert(dot_column_count <= chart_point_count_max);
-    const window = chart.points[chart_point_count_max - dot_column_count ..];
-    const point_max = calculatePointMax(window);
+    const window = options.chart.points[chart_point_count_max - dot_column_count ..];
+    // A point from before a CPU went offline can be above `point_max_min`, so the scale grows.
+    const point_max = @max(options.point_max_min, calculatePointMax(window));
     @memset(cells, .{ .character = '\u{2800}', .style = .cyan });
     for (window, 0..) |point, dot_column_index| {
         const cell = &cells[dot_column_index / braille_column_count];
@@ -1967,7 +1972,7 @@ fn expectCells(model: *const TerminalModel, options: struct {
 
 test "Screen.drawBoxes" {
     const chart_tx = comptime buildBlankChart(21) ++ "\u{28B8}";
-    const chart_cpu = comptime buildBlankChart(35) ++ "\u{28FE}";
+    const chart_cpu = comptime buildBlankChart(35) ++ "\u{28E4}";
     const chart_in = comptime buildBlankChart(20) ++ "\u{28F8}";
     const chart_out = comptime buildBlankChart(20) ++ "\u{28FC}";
     const rows = comptime [_][]const u8{
@@ -2604,23 +2609,23 @@ test "Screen.drawBoxes when the swap units differ" {
 test "Screen.drawBoxes when a chart has few points" {
     var charts: Charts = .empty;
     var report = buildReport();
-    for ([_]u32{ 10, 20, 40 }) |busy_count| {
-        report.cpu.busy_count = busy_count;
+    for ([_]u64{ 10, 20, 40 }) |transactions_per_second| {
+        report.chain.?.transactions_per_second = transactions_per_second;
         charts.push(&report);
     }
     var model: TerminalModel = undefined;
 
     try testDrawBoxes(&model, dimensions_min, &report, &charts);
     try expectCells(&model, .{
-        .row_index = 10,
-        .column_index = 2,
-        .text = comptime buildBlankChart(34) ++ "\u{2880}\u{28FC}",
-        .styles = "cccccccccccccccccccccccccccccccccccc",
+        .row_index = 4,
+        .column_index = 5,
+        .text = comptime buildBlankChart(20) ++ "\u{2880}\u{28FC}",
+        .styles = "cccccccccccccccccccccc",
     });
 }
 
 test "Screen.drawBoxes when the points are scaled to dots" {
-    const cases = [_]struct { points: [2]?u32, character: []const u8 }{
+    const cases = [_]struct { points: [2]?u64, character: []const u8 }{
         .{ .points = .{ 100, null }, .character = "\u{2847}" },
         .{ .points = .{ 100, 0 }, .character = "\u{28C7}" },
         .{ .points = .{ 100, 25 }, .character = "\u{28C7}" },
@@ -2637,15 +2642,15 @@ test "Screen.drawBoxes when the points are scaled to dots" {
     var model: TerminalModel = undefined;
     for (cases) |case| {
         var charts: Charts = .empty;
-        report.cpu.busy_count = case.points[0];
+        report.chain.?.transactions_per_second = case.points[0];
         charts.push(&report);
-        report.cpu.busy_count = case.points[1];
+        report.chain.?.transactions_per_second = case.points[1];
         charts.push(&report);
 
         try testDrawBoxes(&model, dimensions_min, &report, &charts);
         try expectCells(&model, .{
-            .row_index = 10,
-            .column_index = 37,
+            .row_index = 4,
+            .column_index = 26,
             .text = case.character,
             .styles = "c",
         });
@@ -2657,7 +2662,7 @@ test "Screen.drawBoxes when the chart is widest" {
     var report = buildReport();
     report.cpu.busy_count = 0;
     charts.push(&report);
-    report.cpu.busy_count = 1;
+    report.cpu.busy_count = 16 * busy_count_per_cpu;
     charts.push(&report);
     report.cpu.busy_count = 0;
     for (2..chart_point_count_max) |_| charts.push(&report);
@@ -2689,17 +2694,68 @@ test "Screen.drawBoxes when the chart is widest" {
 }
 
 test "Screen.drawBoxes when the chart max leaves the window" {
+    const chart_cell_count = 22;
     var charts: Charts = .empty;
     var report = buildReport();
     charts.push(&report);
-    report.cpu.busy_count = 10;
-    for (0..braille_column_count * value_row_cell_count_min) |_| charts.push(&report);
+    report.chain.?.transactions_per_second = 10;
+    for (0..braille_column_count * chart_cell_count) |_| charts.push(&report);
     var model: TerminalModel = undefined;
 
     try testDrawBoxes(&model, dimensions_min, &report, &charts);
     const text = "\u{28FF}";
-    try expectCells(&model, .{ .row_index = 10, .column_index = 2, .text = text, .styles = "c" });
-    try expectCells(&model, .{ .row_index = 10, .column_index = 37, .text = text, .styles = "c" });
+    try expectCells(&model, .{ .row_index = 4, .column_index = 5, .text = text, .styles = "c" });
+    try expectCells(&model, .{ .row_index = 4, .column_index = 26, .text = text, .styles = "c" });
+}
+
+test "Screen.drawBoxes when the cpu chart is at a steady load" {
+    var charts: Charts = .empty;
+    var report = buildReport();
+    for (0..value_row_cell_count_min) |_| {
+        report.cpu.busy_count = 6240;
+        charts.push(&report);
+        report.cpu.busy_count = 6720;
+        charts.push(&report);
+    }
+    var model: TerminalModel = undefined;
+
+    try testDrawBoxes(&model, dimensions_min, &report, &charts);
+    const text: [value_row_cell_count_min][3]u8 = @splat("\u{28E4}".*);
+    const styles: [value_row_cell_count_min]u8 = @splat('c');
+    try expectCells(&model, .{
+        .row_index = 10,
+        .column_index = 2,
+        .text = std.mem.sliceAsBytes(&text),
+        .styles = &styles,
+    });
+}
+
+test "Screen.drawBoxes when the cpu chart scales to all CPUs" {
+    const cases = [_]struct { count: ?u32, points: [2]?u32, character: []const u8 }{
+        .{ .count = 16, .points = .{ 0, 0 }, .character = "\u{28C0}" },
+        .{ .count = 16, .points = .{ 4000, 4001 }, .character = "\u{28E0}" },
+        .{ .count = 16, .points = .{ 16000, 16000 }, .character = "\u{28FF}" },
+        .{ .count = 8, .points = .{ 16000, 8000 }, .character = "\u{28E7}" },
+        .{ .count = null, .points = .{ 6400, null }, .character = "\u{2847}" },
+    };
+    var report = buildReport();
+    var model: TerminalModel = undefined;
+    for (cases) |case| {
+        var charts: Charts = .empty;
+        report.cpu.busy_count = case.points[0];
+        charts.push(&report);
+        report.cpu.busy_count = case.points[1];
+        charts.push(&report);
+        report.cpu.count = case.count;
+
+        try testDrawBoxes(&model, dimensions_min, &report, &charts);
+        try expectCells(&model, .{
+            .row_index = 10,
+            .column_index = 37,
+            .text = case.character,
+            .styles = "c",
+        });
+    }
 }
 
 test "Screen.drawBoxes when the services do not fit" {
