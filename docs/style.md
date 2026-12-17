@@ -100,3 +100,19 @@ Start with the first verb below that fits.
 - Batch work, like all IO of a tick in one `io_uring_enter`.
 - Search bytes with `std.mem`, like `std.mem.splitScalar` in `tidyFile`.
 - Put a hot loop in its own function with plain values as parameters.
+
+## Tests
+
+- Put tests at the end of the file they test, in the order of the functions.
+- Put the one short test of a small function right under it.
+- Name a test after the function or `Type.method` it calls, like `test "Charts.push"`.
+- Name an integration test after its command line, like `test "montop --json"`.
+- Give each function one general test, then one test per case, named `when <case>`.
+- Write the case as a short clause in the present tense, like `when the text is cut`.
+- Start a test helper with `build` for a value, `expect` for a check, or `test` for a step that
+  the test does its own way, like `buildResponse`, `expectRoute`, and `testInit`.
+- Seed random input with `42`, like `test "History.push when the samples are random"`.
+- Name a table `cases` and give its rows named fields, without defaults, for only what changes.
+- Name a value that many rows share above the table, like `const ok = "HTTP/1.1 200 OK\r\n";`.
+- Loop over inputs with the same result in an unnamed list, like `for ([_]u64{ 10, 20, 40 })`.
+- Skip a test with `error.SkipZigTest` when the host lacks what it needs, like `io_uring`.
