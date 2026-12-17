@@ -11,6 +11,7 @@ const service = @import("service.zig");
 const triedb = @import("triedb.zig");
 const Metric = metrics.Metric;
 const Metrics = metrics.Metrics;
+const counters = metrics.counters;
 const Unit = service.Unit;
 
 const sample_count_max = constants.sample_count_max;
@@ -67,8 +68,8 @@ pub const History = struct {
     frequency_sums: cpu.FrequencySums,
     /// This is the time of the last good response, of any age.
     response_time_ms_previous: ?u64,
-    /// This holds each metric's growth in this session, summed across resets.
-    /// A metric whose sum overflowed is unknown for the rest of the session.
+    /// This holds each counter's growth in this session, summed across resets.
+    /// A counter whose sum overflowed is unknown for the rest of the session.
     metrics_increase: Metrics,
     /// This holds each metric's last known value, kept when a response lacks it.
     metrics_previous: Metrics,
@@ -107,7 +108,7 @@ pub const History = struct {
         .response_newest = null,
         .frequency_sums = .{ .time_ticks = 0, .khz_time_ticks = 0 },
         .response_time_ms_previous = null,
-        .metrics_increase = .zeroes,
+        .metrics_increase = .{ .values = .initFill(0), .present = counters },
         .metrics_previous = .empty,
         .block_number_previous = null,
         .block_change_uptime_us = null,
@@ -296,13 +297,14 @@ pub const History = struct {
         history.vote_count_missed = 0;
     }
 
-    /// This adds each metric's growth to its increase and keeps its last known value.
+    /// This adds each counter's growth to its increase and keeps each metric's last known value.
     fn pushIncrease(history: *History, now: *const Metrics) void {
-        const increase_unknown = history.metrics_increase.present.complement();
-        assert(increase_unknown.subsetOf(history.metrics_previous.present));
+        assert(history.metrics_increase.present.subsetOf(counters));
+        const counters_overflowed = counters.differenceWith(history.metrics_increase.present);
+        assert(counters_overflowed.subsetOf(history.metrics_previous.present));
         for (std.enums.values(Metric)) |metric| {
             const value = now.get(metric) orelse continue;
-            // A metric's first value gives an increase of 0.
+            // A counter's first value gives an increase of 0.
             const value_previous = history.metrics_previous.get(metric) orelse value;
             history.metrics_previous.set(metric, value);
             const increase = history.metrics_increase.get(metric) orelse continue;
@@ -748,6 +750,17 @@ test "History.push when a metric first appears" {
     }
 }
 
+test "History.push when a metric is not a counter" {
+    const cases = [_]struct { metric: Metric, increase: ?u64 }{
+        .{ .metric = .monad_state_consensus_events_enter_new_round_tc, .increase = 9 - 5 },
+        .{ .metric = .monad_peer_disc_num_peers, .increase = null },
+    };
+    for (cases) |case| {
+        const history = buildHistoryOfMetric(case.metric, &.{ 5, 9 });
+        try std.testing.expectEqual(case.increase, history.metrics_increase.get(case.metric));
+    }
+}
+
 test "History.push when a metric increase overflows" {
     const metric: Metric = .monad_state_consensus_events_enter_new_round_tc;
     // The largest value stands in for about 18 000 resets of values below 10^15.
@@ -846,9 +859,6 @@ test "History.push when the node restarts after an increase overflows" {
     history.push(&buildSample(750), .{ .response = &response });
     try std.testing.expectEqual(response.metrics, history.findMetricsWindowStart().?.*);
     try std.testing.expectEqual(null, history.metrics_increase.get(metric));
-    // Another metric keeps its increase.
-    const uptime_increase = history.metrics_increase.get(.monad_total_uptime_us);
-    try std.testing.expectEqual(500_000 + 1_000_000, uptime_increase);
 }
 
 test "History.push when the block number changes" {

@@ -37,6 +37,38 @@ pub const Metric = enum {
     monad_dataplane_udp_total_egress_messages_dropped,
     monad_triedb_disk_capacity_bytes,
     monad_triedb_disk_used_bytes,
+
+    /// monad-bft only raises a counter from 0 with `inc` or `add`, so its growth can be summed.
+    fn isCounter(metric: Metric) bool {
+        return switch (metric) {
+            .monad_execution_ledger_num_commits,
+            .monad_execution_ledger_num_tx_commits,
+            .monad_state_consensus_events_enter_new_round_qc,
+            .monad_state_consensus_events_enter_new_round_tc,
+            .monad_state_consensus_events_created_vote,
+            .monad_state_consensus_events_creating_proposal,
+            .monad_dataplane_udp_total_send_errors,
+            .monad_dataplane_udp_total_egress_messages_dropped,
+            => true,
+            .monad_total_uptime_us,
+            .monad_execution_ledger_block_num,
+            .monad_statesync_syncing,
+            .monad_statesync_last_target,
+            .monad_statesync_progress_estimate,
+            .monad_state_node_state_self_stake_bps,
+            .monad_peer_disc_num_peers,
+            .monad_bft_raptorcast_secondary_client_num_current_groups,
+            .monad_triedb_disk_capacity_bytes,
+            .monad_triedb_disk_used_bytes,
+            => false,
+        };
+    }
+};
+
+pub const counters: std.enums.EnumSet(Metric) = counters: {
+    var set: std.enums.EnumSet(Metric) = .empty;
+    for (std.enums.values(Metric)) |metric| set.setPresent(metric, metric.isCounter());
+    break :counters set;
 };
 
 pub const Metrics = struct {
