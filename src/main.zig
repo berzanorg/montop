@@ -45,7 +45,8 @@ pub fn main(init: std.process.Init.Minimal) void {
 
 fn writeJson(port: u16) void {
     const io = IO.init() catch fatal(.io_uring_unavailable, "io_uring is unavailable");
-    monitor.init(io, port);
+    // Only the screen opens the terminal, so this cannot fail.
+    monitor.init(io, port, .json) catch unreachable;
     const exit = while (true) {
         if (monitor.tick()) |exit| break exit;
         if (monitor.wait()) |exit| break exit;
@@ -53,6 +54,8 @@ fn writeJson(port: u16) void {
     switch (exit) {
         .line_written => {},
         .write_failed => fatal(.write_failed, "write failed"),
+        // Only the screen can exit through the terminal.
+        .quit, .not_foreground, .terminal_lost => unreachable,
     }
 }
 

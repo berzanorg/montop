@@ -48,7 +48,7 @@ pub const Report = struct {
     }
 
     pub fn fromHistory(history: *const History) Report {
-        // Every tick pushes its sample before it builds its report.
+        // A report is built only after the first sample is pushed.
         const sample = &history.sample_newest.?;
         const response_newest = if (history.response_newest) |*response| response else null;
         const metrics_newest = if (response_newest) |now| &now.metrics else &Metrics.empty;

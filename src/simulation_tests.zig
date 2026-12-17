@@ -31,6 +31,9 @@ const metrics = @import("metrics.zig");
 const json = @import("json.zig");
 const Report = @import("report.zig").Report;
 const Exit = @import("monitor.zig").Exit;
+const Monitor = @import("monitor.zig").MonitorType(IO);
+const Screen = @import("screen.zig").Screen;
+const frame_size_max = @import("screen.zig").frame_size_max;
 const Sampler = @import("sampler.zig").SamplerType(IO);
 const Connection = @import("connection.zig").ConnectionType(IO);
 const receive_count_max = @import("connection.zig").receive_count_max;
@@ -98,6 +101,27 @@ fn testFillHistory(harness: *MonitorHarness) !void {
     try testing.expectEqualStrings("", harness.stdout.buffered());
 }
 
+const dimensions_min: Dimensions = .{
+    .row_count = constants.area_row_count_min,
+    .column_count = constants.area_column_count_min,
+};
+
+fn testInitScreen(
+    harness: *MonitorHarness,
+    dimensions: Dimensions,
+    options: io_simulated.Options,
+) !void {
+    const terminal: FakeTerminal = .{ .termios = termios_cooked, .dimensions = dimensions };
+    try harness.initScreen(&.{}, terminal, options);
+    harness.terminal_output.end = 0;
+}
+
+fn takeTerminalOutput(harness: *MonitorHarness) []const u8 {
+    const output = harness.terminal_output.buffered();
+    harness.terminal_output.end = 0;
+    return output;
+}
+
 test "MonitorHarness.deinit when requests are queued" {
     var harness: MonitorHarness = undefined;
     harness.init(&.{}, .{ .seed = 1 });
@@ -105,6 +129,19 @@ test "MonitorHarness.deinit when requests are queued" {
 
     // The last tick connects, so the send and the line wait in the queue for the deinit.
     try testFillHistory(&harness);
+}
+
+test "MonitorHarness.deinit when a frame is writing" {
+    var harness: MonitorHarness = undefined;
+    try testInitScreen(&harness, dimensions_min, .{ .seed = 1, .terminal_write_slow = .always });
+    defer harness.deinit();
+    const monitor = &harness.monitor;
+    monitor.io.options.write_short = .always;
+
+    try testing.expectEqual(null, monitor.tick());
+    try testing.expectEqual(null, monitor.wait());
+    try testing.expectEqual(null, monitor.tick());
+    try testing.expect(monitor.terminal.frame == .writing);
 }
 
 test "Command.fromArguments" {
@@ -2840,6 +2877,30 @@ test "Monitor.init" {
     try testing.expectEqual(harness.monitor.io.readClockMs(), harness.monitor.deadline_ms);
 }
 
+test "Monitor.init when the mode is screen" {
+    const dimensions: Dimensions = .{ .row_count = 50, .column_count = 132 };
+    var harness: MonitorHarness = undefined;
+    const terminal: FakeTerminal = .{ .termios = termios_cooked, .dimensions = dimensions };
+    try harness.initScreen(&.{}, terminal, .{ .seed = 1 });
+    defer harness.deinit();
+    const monitor = &harness.monitor;
+
+    try testing.expectEqual(termios_raw, monitor.io.terminal.?.termios);
+    try testing.expectEqualStrings(enter_bytes, harness.terminal_output.buffered());
+    try testing.expectEqual(dimensions, monitor.screen.dimensions);
+}
+
+test "Monitor.init when the terminal cannot start" {
+    const files = [_]FakeFile{.{ .path = "/proc/stat", .contents = proc_stat_text }};
+    const terminal: FakeTerminal = .{ .termios = termios_cooked, .is_foreground = false };
+    var harness: MonitorHarness = undefined;
+
+    const result = harness.initScreen(&files, terminal, .{ .seed = 1 });
+    try testing.expectError(error.NotForeground, result);
+    // The terminal opens first, so no machine file is open yet.
+    harness.monitor.io.deinit();
+}
+
 test "Monitor.tick" {
     var harness: MonitorHarness = undefined;
     harness.init(&.{}, .{ .seed = 1 });
@@ -2907,6 +2968,124 @@ test "Monitor.tick when the process is late" {
         try testing.expectEqual(case.tick_exit, monitor.tick());
         try testing.expect(monitor.line == .finished);
     }
+}
+
+fn buildExpectedFrame(
+    monitor: *const Monitor,
+    screen: *Screen,
+    frame_buffer: *[frame_size_max]u8,
+) []const u8 {
+    const report: Report = .fromHistory(&monitor.history);
+    var charts = monitor.charts;
+    charts.push(&report);
+    screen.redraw(monitor.terminal.dimensions);
+    screen.drawBoxes(&report, &charts);
+    return screen.writeFrame(frame_buffer);
+}
+
+test "Monitor.tick when the mode is screen" {
+    var harness: MonitorHarness = undefined;
+    try testInitScreen(&harness, dimensions_min, .{ .seed = 1 });
+    defer harness.deinit();
+    const monitor = &harness.monitor;
+    var screen: Screen = undefined;
+    var frame_buffer: [frame_size_max]u8 = undefined;
+
+    // The first tick has nothing to draw yet.
+    try testing.expectEqual(null, monitor.tick());
+    try testing.expect(monitor.terminal.is_terminal_read_in_flight);
+    try testing.expect(monitor.terminal.is_signalfd_read_in_flight);
+    try testing.expectEqual(null, monitor.wait());
+    try testing.expectEqualStrings("", takeTerminalOutput(&harness));
+    // The second tick sends the whole screen before any wait.
+    const frame = buildExpectedFrame(monitor, &screen, &frame_buffer);
+    try testing.expectEqual(null, monitor.tick());
+    try testing.expectEqualStrings(frame, takeTerminalOutput(&harness));
+}
+
+test "Monitor.tick when the terminal is too small or too large" {
+    var screen: Screen = undefined;
+    var frame_buffer: [frame_size_max]u8 = undefined;
+    for ([_]Dimensions{
+        .{
+            .row_count = constants.area_row_count_min,
+            .column_count = constants.area_column_count_min - 1,
+        },
+        .{
+            .row_count = constants.area_row_count_max + 1,
+            .column_count = constants.area_column_count_max,
+        },
+    }) |dimensions| {
+        var harness: MonitorHarness = undefined;
+        try testInitScreen(&harness, dimensions, .{ .seed = 1 });
+        defer harness.deinit();
+        const monitor = &harness.monitor;
+        screen.redraw(dimensions);
+        try testing.expect(screen.drawSizeMessage());
+        const frame = screen.writeFrame(&frame_buffer);
+
+        try testing.expectEqual(null, monitor.tick());
+        try testing.expectEqual(null, monitor.wait());
+        try testing.expectEqual(null, monitor.tick());
+        try testing.expectEqualStrings(frame, takeTerminalOutput(&harness));
+    }
+}
+
+test "Monitor.tick when nothing changes" {
+    // A terminal that is too small shows only the size message, which never changes.
+    const dimensions_too_small: Dimensions = .{
+        .row_count = constants.area_row_count_min,
+        .column_count = constants.area_column_count_min - 1,
+    };
+    var harness: MonitorHarness = undefined;
+    try testInitScreen(&harness, dimensions_too_small, .{ .seed = 1 });
+    defer harness.deinit();
+    const monitor = &harness.monitor;
+    for (0..2) |_| {
+        try testing.expectEqual(null, monitor.tick());
+        try testing.expectEqual(null, monitor.wait());
+    }
+    try testing.expect(takeTerminalOutput(&harness).len > 0);
+
+    try testing.expectEqual(null, monitor.tick());
+    try testing.expect(monitor.terminal.frame == .idle);
+    try testing.expectEqualStrings("", takeTerminalOutput(&harness));
+}
+
+test "Monitor.tick when a frame is writing" {
+    var harness: MonitorHarness = undefined;
+    try testInitScreen(&harness, dimensions_min, .{ .seed = 1, .terminal_write_slow = .always });
+    defer harness.deinit();
+    const monitor = &harness.monitor;
+    var screen: Screen = undefined;
+    var frame_buffer: [frame_size_max]u8 = undefined;
+    try testing.expectEqual(null, monitor.tick());
+    try testing.expectEqual(null, monitor.wait());
+    const frame = buildExpectedFrame(monitor, &screen, &frame_buffer);
+    try testing.expectEqual(null, monitor.tick());
+    // The deadline has passed, so the wait returns with the frame still writing.
+    monitor.io.clock_ms += constants.tick_ms;
+    try testing.expectEqual(null, monitor.wait());
+    try testing.expect(monitor.terminal.frame == .writing);
+    // A push moves the marked point one step back.
+    const points = &monitor.charts.busy_count.points;
+    points[points.len - 1] = 1;
+
+    try testing.expectEqual(null, monitor.tick());
+    for (0..2) |_| try testing.expectEqual(null, monitor.wait());
+    try testing.expectEqualStrings(frame, takeTerminalOutput(&harness));
+    try testing.expectEqual(1, points[points.len - 2]);
+}
+
+test "Monitor.tick when a key quits" {
+    var harness: MonitorHarness = undefined;
+    try testInitScreen(&harness, dimensions_min, .{ .seed = 1 });
+    defer harness.deinit();
+    const monitor = &harness.monitor;
+    monitor.io.terminal.?.input = "q";
+
+    try testing.expectEqual(.quit, monitor.tick());
+    try testing.expectEqual(termios_cooked, monitor.io.terminal.?.termios);
 }
 
 test "Monitor.wait" {
@@ -3011,4 +3190,67 @@ test "Monitor.wait when the write fails" {
     // A failed line is not written again.
     try testing.expectEqual(null, monitor.tick());
     try testing.expectEqual(null, monitor.wait());
+}
+
+test "Monitor.wait when the window is resized while a frame is writing" {
+    var harness: MonitorHarness = undefined;
+    try testInitScreen(&harness, dimensions_min, .{ .seed = 1, .terminal_write_slow = .always });
+    defer harness.deinit();
+    const monitor = &harness.monitor;
+    var screen: Screen = undefined;
+    var frame_buffer: [frame_size_max]u8 = undefined;
+    try testing.expectEqual(null, monitor.tick());
+    try testing.expectEqual(null, monitor.wait());
+    const frame_first = buildExpectedFrame(monitor, &screen, &frame_buffer);
+    try testing.expectEqual(null, monitor.tick());
+    try testing.expect(monitor.terminal.frame == .writing);
+    monitor.io.terminal.?.dimensions = .{
+        .row_count = constants.area_row_count_min + 1,
+        .column_count = constants.area_column_count_min + 1,
+    };
+    linux.sigaddset(&monitor.io.signals_pending, .WINCH);
+
+    // A slow write ends within 2 ticks, so two waits finish it.
+    try testing.expectEqual(null, monitor.wait());
+    try testing.expectEqual(null, monitor.wait());
+    try testing.expect(monitor.terminal.frame == .idle);
+    try testing.expectEqualStrings(frame_first, takeTerminalOutput(&harness));
+    const frame = buildExpectedFrame(monitor, &screen, &frame_buffer);
+    try testing.expectEqual(null, monitor.tick());
+    try testing.expectEqual(null, monitor.wait());
+    try testing.expectEqual(null, monitor.wait());
+    try testing.expectEqualStrings(frame, takeTerminalOutput(&harness));
+}
+
+test "Monitor.wait when the terminal exits" {
+    const cases = [_]struct {
+        input: []const u8,
+        is_foreground: bool,
+        is_hung_up: bool,
+        exit: Exit,
+    }{
+        .{ .input = "q", .is_foreground = true, .is_hung_up = false, .exit = .quit },
+        // A background read fails only once a key is typed.
+        .{ .input = "x", .is_foreground = false, .is_hung_up = false, .exit = .not_foreground },
+        .{ .input = "", .is_foreground = true, .is_hung_up = true, .exit = .terminal_lost },
+    };
+    for (cases) |case| {
+        var harness: MonitorHarness = undefined;
+        try testInitScreen(&harness, dimensions_min, .{ .seed = 1 });
+        defer harness.deinit();
+        const monitor = &harness.monitor;
+        try testing.expectEqual(null, monitor.tick());
+        const terminal = &monitor.io.terminal.?;
+        terminal.input = case.input;
+        terminal.is_foreground = case.is_foreground;
+        terminal.is_hung_up = case.is_hung_up;
+
+        try testing.expectEqual(case.exit, monitor.wait());
+        try testing.expect(monitor.terminal.state == .normal);
+        // A hung up terminal gets no restore.
+        if (case.is_hung_up) continue;
+        try testing.expectEqual(termios_cooked, terminal.termios);
+        // The first tick drew nothing, so only the restore is written.
+        try testing.expectEqualStrings(restore_bytes, takeTerminalOutput(&harness));
+    }
 }

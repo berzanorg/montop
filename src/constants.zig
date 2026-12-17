@@ -52,3 +52,11 @@ pub const percent_scale = 2;
 
 /// This is 100 % with `percent_scale` decimals.
 pub const hundred_percent = 100 * std.math.pow(u64, 10, percent_scale);
+
+/// These are the fewest rows and columns the screen is laid out for, a classic terminal size.
+pub const area_row_count_min = 24;
+pub const area_column_count_min = 80;
+
+/// These are the most rows and columns drawn, about a full 4K screen in a small font.
+pub const area_row_count_max = 128;
+pub const area_column_count_max = 512;

@@ -24,13 +24,10 @@ const Report = @import("report.zig").Report;
 const Service = @import("service.zig").Service;
 const Triedb = @import("triedb.zig").Triedb;
 
-/// These are the fewest rows and columns the screen is laid out for, a classic terminal size.
-const area_row_count_min = 24;
-const area_column_count_min = 80;
-
-/// These are the most rows and columns drawn, about a full 4K screen in a small font.
-const area_row_count_max = 128;
-const area_column_count_max = 512;
+const area_row_count_min = constants.area_row_count_min;
+const area_column_count_min = constants.area_column_count_min;
+const area_row_count_max = constants.area_row_count_max;
+const area_column_count_max = constants.area_column_count_max;
 
 /// This shows dimensions as columns by rows, like `80 x 24`.
 const dimensions_format = "{d} x {d}";

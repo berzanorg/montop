@@ -4,10 +4,12 @@
 //! The node's server changes now and then.
 //! The node's uptime stands still, so a gap in its responses looks like a restart.
 //! After each tick, the sample must match the machine.
+//! Odd seeds run the screen, whose frames must draw exactly the cells marked sent.
 //! Run it with `zig build simulator -- --ticks=N --seed=N`.
 
 const std = @import("std");
 const assert = std.debug.assert;
+const linux = std.os.linux;
 const constants = @import("constants.zig");
 const cpu = @import("cpu.zig");
 const io_simulated = @import("io_simulated.zig");
@@ -19,18 +21,24 @@ const stdx = @import("stdx.zig");
 const cgroup_cpuset_cpus_size_max = @import("sampler.zig").cgroup_cpuset_cpus_size_max;
 const cgroup_open_try_count_max = @import("sampler.zig").cgroup_open_try_count_max;
 const cgroup_system_slice_path = @import("sampler.zig").cgroup_system_slice_path;
+const frame_size_max = @import("screen.zig").frame_size_max;
 const proc_stat_line_size_max = @import("sampler.zig").proc_stat_line_size_max;
 const proc_stat_size_max = @import("sampler.zig").proc_stat_size_max;
 const CgroupFileKind = @import("sampler.zig").CgroupFileKind;
 const Chance = io_simulated.Chance;
+const Dimensions = @import("io.zig").Dimensions;
 const Exit = @import("monitor.zig").Exit;
 const FakeFile = io_simulated.FakeFile;
 const FakeServer = io_simulated.FakeServer;
+const FakeTerminal = io_simulated.FakeTerminal;
+const InitError = @import("terminal.zig").InitError;
 const IO = io_simulated.IO;
+const Mode = @import("monitor.zig").Mode;
 const Monitor = @import("monitor.zig").MonitorType(IO);
 const Report = @import("report.zig").Report;
 const Sample = @import("history.zig").Sample;
 const Sampler = @import("sampler.zig").SamplerType(IO);
+const TerminalModel = @import("screen.zig").TerminalModel;
 const Unit = service.Unit;
 
 /// This is the number of fields in a `cpu` line (`man 5 proc`).
@@ -51,6 +59,8 @@ const unit_missing_file_chance: Chance = .{ .numerator = 1, .denominator = 8 };
 const unit_cpuset_missing_chance: Chance = .{ .numerator = 1, .denominator = 4 };
 const foreign_start_chance: Chance = .{ .numerator = 1, .denominator = 16 };
 const server_change_chance: Chance = .{ .numerator = 1, .denominator = 16 };
+const terminal_redraw_chance: Chance = .{ .numerator = 1, .denominator = 16 };
+const terminal_exit_chance: Chance = .{ .numerator = 1, .denominator = 128 };
 
 /// This is the most ticks after a start at which a missing file appears.
 /// Twice the tries lets some files come after the last try.
@@ -212,6 +222,13 @@ pub const Coverage = struct {
     vote_count_missed_rise_count: u64 = 0,
     packet_count_lost_value_count: u64 = 0,
     line_written_count: u64 = 0,
+    frame_written_count: u64 = 0,
+    /// A step that ends with a frame still writing makes the next tick skip its frame.
+    frame_skipped_count: u64 = 0,
+    redraw_count: u64 = 0,
+    quit_count: u64 = 0,
+    not_foreground_count: u64 = 0,
+    terminal_lost_count: u64 = 0,
 };
 
 const tick_count_default = std.time.ms_per_day / constants.tick_ms;
@@ -242,6 +259,8 @@ pub const Simulator = struct {
     harness: MonitorHarness,
     /// This is the version of the file that the sampler opened.
     replace_count_opened: u32,
+    model: TerminalModel,
+    exit_expected: ?Exit,
 
     /// This fills the run in place, as the fake kernel and the sampler point into it.
     pub fn init(simulator: *Simulator, seed: u64) void {
@@ -265,6 +284,19 @@ pub const Simulator = struct {
         simulator.files[cgroup_system_slice_row].contents = "";
         simulator.files[foreign_row].contents = "";
         simulator.units = .initUndefined();
+        simulator.coverage = .{};
+        for (std.enums.values(Unit)) |unit| {
+            if (random.boolean()) simulator.startUnit(unit, false);
+        }
+        simulator.startHarness(if (seed % 2 == 1) .screen else .json);
+    }
+
+    pub fn deinit(simulator: *Simulator) void {
+        simulator.harness.deinit();
+    }
+
+    fn startHarness(simulator: *Simulator, mode: Mode) void {
+        const random = simulator.generator.random();
         simulator.node_expected = .{
             .response_time_ms_previous = null,
             .response_count_consecutive = 0,
@@ -272,22 +304,37 @@ pub const Simulator = struct {
             .vote_count_missed_increase = 0,
             .packet_count_lost_increase = 0,
         };
-        simulator.coverage = .{};
-        for (std.enums.values(Unit)) |unit| {
-            if (random.boolean()) simulator.startUnit(unit, false);
+        var options = drawFaultOptions(random);
+        switch (mode) {
+            .json => simulator.harness.init(&simulator.files, options),
+            .screen => {
+                options.terminal_write_slow = drawFaultChance(random);
+                options.terminal_again = drawFaultChance(random);
+                const write_short = options.write_short;
+                // A short enter write would fail the start, so short writes begin after it.
+                options.write_short = .never;
+                const terminal: FakeTerminal = .{
+                    .dimensions = drawDimensions(random),
+                    .is_foreground = true,
+                    .is_hung_up = false,
+                };
+                // A foreground terminal that is not hung up always starts.
+                simulator.harness.initScreen(&simulator.files, terminal, options) catch unreachable;
+                simulator.harness.monitor.io.options.write_short = write_short;
+                // The enter bytes are not a frame, so the model never sees them.
+                simulator.harness.terminal_output.end = 0;
+                simulator.model.init();
+                simulator.exit_expected = null;
+            },
         }
-        simulator.harness.init(&simulator.files, drawFaultOptions(random));
         simulator.replace_count_opened = simulator.files[proc_stat_row].replace_count;
-    }
-
-    pub fn deinit(simulator: *Simulator) void {
-        simulator.harness.deinit();
     }
 
     /// This runs one tick and its wait, then checks the tick against the machine and the node.
     pub fn step(simulator: *Simulator) !void {
         const monitor = &simulator.harness.monitor;
         const io = &monitor.io;
+        if (monitor.mode == .screen) simulator.changeTerminal();
         simulator.changeProcStat();
         simulator.changeUnits();
         const random = simulator.generator.random();
@@ -311,9 +358,10 @@ pub const Simulator = struct {
         if (sample.proc_stat != null) simulator.coverage.proc_stat_value_count += 1;
         try simulator.expectUnits(sample, &slots_pending_before);
         try simulator.expectResponse(sample);
-        if (exit) |value| try simulator.expectLine(value);
+        if (exit) |value| try simulator.expectExit(value);
 
         try simulator.wait();
+        if (monitor.mode == .screen) try simulator.expectScreen();
         if (io.inotify == null) simulator.coverage.inotify_closed_tick_count += 1;
     }
 
@@ -388,13 +436,94 @@ pub const Simulator = struct {
         simulator.coverage.line_written_count += 1;
     }
 
+    fn expectExit(simulator: *Simulator, exit: Exit) !void {
+        switch (simulator.harness.monitor.mode) {
+            .json => try simulator.expectLine(exit),
+            .screen => try simulator.expectTerminalExit(exit),
+        }
+    }
+
+    fn expectTerminalExit(simulator: *Simulator, exit: Exit) !void {
+        const monitor = &simulator.harness.monitor;
+        try std.testing.expectEqual(simulator.exit_expected, exit);
+        simulator.exit_expected = null;
+        try std.testing.expect(monitor.terminal.state == .normal);
+        switch (exit) {
+            // The exit equals the expected one, which only `sendTerminalExit` sets.
+            .line_written, .write_failed => unreachable,
+            .quit => simulator.coverage.quit_count += 1,
+            .not_foreground => simulator.coverage.not_foreground_count += 1,
+            .terminal_lost => {
+                simulator.coverage.terminal_lost_count += 1;
+                return;
+            },
+        }
+        const terminal_start: FakeTerminal = .{};
+        try std.testing.expectEqual(terminal_start.termios, monitor.io.terminal.?.termios);
+    }
+
+    /// This restarts the screen after an exit, or else sometimes sends a redraw or an exit.
+    fn changeTerminal(simulator: *Simulator) void {
+        if (simulator.harness.monitor.terminal.state == .normal) {
+            simulator.harness.deinit();
+            simulator.startHarness(.screen);
+            return;
+        }
+        const random = simulator.generator.random();
+        const io = &simulator.harness.monitor.io;
+        if (draw(random, terminal_exit_chance)) {
+            simulator.exit_expected = sendTerminalExit(random, io);
+            return;
+        }
+        if (!draw(random, terminal_redraw_chance)) return;
+        simulator.coverage.redraw_count += 1;
+        switch (random.enumValue(enum { key, resize })) {
+            .key => io.terminal.?.input = "\x0c",
+            .resize => {
+                io.terminal.?.dimensions = drawDimensions(random);
+                linux.sigaddset(&io.signals_pending, .WINCH);
+            },
+        }
+    }
+
+    fn expectScreen(simulator: *Simulator) !void {
+        // An exit must arrive in the step that caused it.
+        try std.testing.expectEqual(null, simulator.exit_expected);
+        const monitor = &simulator.harness.monitor;
+        if (monitor.terminal.state == .normal) return;
+        try std.testing.expectEqual(monitor.io.terminal.?.dimensions, monitor.screen.dimensions);
+        if (monitor.terminal.frame != .idle) {
+            simulator.coverage.frame_skipped_count += 1;
+            return;
+        }
+        const output = &simulator.harness.terminal_output;
+        defer output.end = 0;
+        // After a redraw the next frame clears the screen, so earlier output is dropped.
+        if (monitor.screen.is_clear_needed) return;
+        const area = monitor.screen.area;
+        if (output.end > 0) {
+            try simulator.model.apply(output.buffered(), area);
+            simulator.coverage.frame_written_count += 1;
+        }
+        const rows_model = simulator.model.cells[0..area.row_count];
+        const rows_sent = monitor.screen.cells_sent[0..area.row_count];
+        const Cell = @TypeOf(rows_sent[0][0]);
+        for (rows_model, rows_sent) |*cells_model, *cells_sent| {
+            try std.testing.expectEqualSlices(
+                Cell,
+                cells_model[0..area.column_count],
+                cells_sent[0..area.column_count],
+            );
+        }
+    }
+
     /// A wait moves the deadline by whole ticks, so a late one skips to the last it missed.
     fn wait(simulator: *Simulator) !void {
         const monitor = &simulator.harness.monitor;
         const deadline_ms_before = monitor.deadline_ms;
         if (monitor.wait()) |exit| {
-            try simulator.expectLine(exit);
-            // The simulator runs on after the line, so it waits for the deadline too.
+            try simulator.expectExit(exit);
+            // The run goes on after an exit, so it still waits for the deadline.
             try std.testing.expectEqual(null, monitor.wait());
         }
         const deadline_change_ms = monitor.deadline_ms - deadline_ms_before;
@@ -736,11 +865,53 @@ fn drawFaultChance(random: std.Random) Chance {
     return .{ .numerator = random.uintAtMost(u32, 4), .denominator = 16 };
 }
 
-/// This runs the monitor on the fake kernel, with a writer for its line.
+fn drawDimensions(random: std.Random) Dimensions {
+    return switch (random.uintLessThan(u32, 8)) {
+        0 => .{
+            .row_count = random.intRangeAtMost(u16, 1, constants.area_row_count_min - 1),
+            .column_count = random.intRangeAtMost(u16, 1, constants.area_column_count_min - 1),
+        },
+        1 => .{
+            .row_count = random.intRangeAtMost(u16, constants.area_row_count_max + 1, 1000),
+            .column_count = random.intRangeAtMost(u16, constants.area_column_count_max + 1, 1000),
+        },
+        else => .{
+            .row_count = random.intRangeAtMost(u16, constants.area_row_count_min, 60),
+            .column_count = random.intRangeAtMost(u16, constants.area_column_count_min, 200),
+        },
+    };
+}
+
+fn sendTerminalExit(random: std.Random, io: *IO) Exit {
+    const terminal = &io.terminal.?;
+    switch (random.enumValue(enum { key, signal, background, hang_up })) {
+        .key => {
+            terminal.input = "q";
+            return .quit;
+        },
+        .signal => {
+            linux.sigaddset(&io.signals_pending, .TERM);
+            return .quit;
+        },
+        .background => {
+            // A background read fails only once a key is typed.
+            terminal.input = "x";
+            terminal.is_foreground = false;
+            return .not_foreground;
+        },
+        .hang_up => {
+            terminal.is_hung_up = true;
+            return .terminal_lost;
+        },
+    }
+}
+
 pub const MonitorHarness = struct {
     monitor: Monitor,
     stdout: std.Io.Writer,
     stdout_buffer: [json.json_size_max]u8,
+    terminal_output: std.Io.Writer,
+    terminal_output_buffer: [frame_size_max]u8,
 
     /// This fills the harness in place, as the fake kernel points to its writer.
     pub fn init(
@@ -751,10 +922,24 @@ pub const MonitorHarness = struct {
         harness.stdout = .fixed(&harness.stdout_buffer);
         var io: IO = .init(files, options);
         io.stdout = &harness.stdout;
-        harness.monitor.init(io, io.server.port);
+        // Only the screen opens the terminal, so this cannot fail.
+        harness.monitor.init(io, io.server.port, .json) catch unreachable;
     }
 
-    /// This ends each operation in flight but the inotify read, so every file can close.
+    pub fn initScreen(
+        harness: *MonitorHarness,
+        files: []const FakeFile,
+        terminal: FakeTerminal,
+        options: io_simulated.Options,
+    ) InitError!void {
+        harness.terminal_output = .fixed(&harness.terminal_output_buffer);
+        var io: IO = .init(files, options);
+        io.terminal = terminal;
+        io.terminal.?.output = &harness.terminal_output;
+        return harness.monitor.init(io, io.server.port, .screen);
+    }
+
+    /// This ends every operation in flight except the inotify, terminal and signalfd reads.
     pub fn deinit(harness: *MonitorHarness) void {
         const monitor = &harness.monitor;
         const io = &monitor.io;
@@ -762,6 +947,7 @@ pub const MonitorHarness = struct {
         io.options.read_slow = .never;
         io.options.submit_partial = .never;
         io.options.wait_early = .never;
+        io.options.terminal_write_slow = .never;
         // The submit runs every queued request, so the cancel finds the socket's request.
         io.submit();
         switch (monitor.connection.state) {
@@ -771,8 +957,8 @@ pub const MonitorHarness = struct {
                 monitor.connection.queue(io, io.readClockMs());
             },
         }
-        // A slow read ends within 2 ticks of the submit, so 3 waits that reach a deadline cover it.
-        // One more wait may end early at the line's write.
+        // A slow read or write ends within 2 ticks, so 3 waits outlast it.
+        // A wait that ends early at an exit needs one more.
         for (0..4) |_| _ = monitor.wait();
         monitor.deinit();
     }
