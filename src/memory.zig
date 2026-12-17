@@ -22,11 +22,9 @@ pub const Meminfo = struct {
 
 /// This is `null` when a key is missing or repeated, or a value is bad or above `value_kib_max`.
 pub fn parseMeminfo(text: []const u8) ?Meminfo {
-    var meminfo: Meminfo = undefined;
+    const meminfo = stdx.parseKeyValues(Meminfo, text) orelse return null;
     inline for (comptime std.meta.fieldNames(Meminfo)) |key| {
-        const value_kib = stdx.parseKeyValue(.{ .text = text, .key = key }) orelse return null;
-        if (value_kib > value_kib_max) return null;
-        @field(meminfo, key) = value_kib;
+        if (@field(meminfo, key) > value_kib_max) return null;
     }
     return meminfo;
 }

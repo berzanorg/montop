@@ -67,7 +67,8 @@ const directory_name_size_max = size: {
 /// It is `null` when the line is missing, repeated, or bad.
 /// The other lines vary by kernel, so they are skipped.
 pub fn parseCpuStat(text: []const u8) ?u64 {
-    return stdx.parseKeyValue(.{ .text = text, .key = "usage_usec" });
+    const cpu_stat = stdx.parseKeyValues(struct { usage_usec: u64 }, text) orelse return null;
+    return cpu_stat.usage_usec;
 }
 
 /// This holds values from `memory.stat` under the kernel's names, in bytes (`mm/memcontrol.c`).
@@ -86,12 +87,7 @@ pub const MemoryStat = struct {
 
 /// This returns `null` when a key is missing or repeated, or a value is bad.
 pub fn parseMemoryStat(text: []const u8) ?MemoryStat {
-    var memory_stat: MemoryStat = undefined;
-    inline for (comptime std.meta.fieldNames(MemoryStat)) |key| {
-        const value = stdx.parseKeyValue(.{ .text = text, .key = key }) orelse return null;
-        @field(memory_stat, key) = value;
-    }
-    return memory_stat;
+    return stdx.parseKeyValues(MemoryStat, text);
 }
 
 /// This returns the task count of `pids.current` (`kernel/cgroup/pids.c`).
