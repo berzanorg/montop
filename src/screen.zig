@@ -13,6 +13,7 @@ const busy_count_scale = @import("cpu.zig").busy_count_scale;
 const cpu_count_max = @import("cpu.zig").cpu_count_max;
 const frequency_ghz_scale = @import("cpu.zig").frequency_ghz_scale;
 const temperature_celsius_scale = @import("cpu.zig").temperature_celsius_scale;
+const service_count = @import("service.zig").service_count;
 const Chain = @import("node.zig").Chain;
 const Cpu = @import("cpu.zig").Cpu;
 const Dimensions = @import("io.zig").Dimensions;
@@ -20,6 +21,7 @@ const Memory = @import("memory.zig").Memory;
 const Network = @import("network.zig").Network;
 const Node = @import("node.zig").Node;
 const Report = @import("report.zig").Report;
+const Service = @import("service.zig").Service;
 const Triedb = @import("triedb.zig").Triedb;
 
 /// These are the fewest rows and columns the screen is laid out for, a classic terminal size.
@@ -47,9 +49,10 @@ const value_row_cell_count_min = area_column_count_min / 2 - 2 * box_padding;
 const value_row_cell_count_max = area_column_count_max / 2 - 2 * box_padding;
 
 comptime {
-    assert(boxes_row_count <= area_row_count_min);
+    assert(boxes_row_count + box_row_count <= area_row_count_min);
 }
 
+const busy_count_per_cpu = std.math.pow(u64, 10, busy_count_scale);
 const bar_value_field_cell_count = std.fmt.count("{d}.0 %", .{cpu_count_max * 100});
 const rate_field_cell_count = format.size_text_size_max + "/s".len;
 const swap_field_cell_count = "swap ".len + " / ".len + 2 * format.size_text_size_max;
@@ -73,6 +76,43 @@ comptime {
         std.math.maxInt(u16),
         std.math.maxInt(u16),
     }) <= note_size_max);
+}
+
+const ServicesField = enum { cpu, pins, used, cache, threads };
+
+const services_field_cell_counts: std.EnumArray(ServicesField, usize) = .init(.{
+    .cpu = bar_value_field_cell_count,
+    .pins = countCells(" ── pins"),
+    .used = "  ".len + format.size_text_size_max,
+    .cache = "  ".len + format.size_text_size_max,
+    .threads = countCells(" ── threads"),
+});
+
+const services_field_end_offsets: std.EnumArray(ServicesField, usize) = offsets: {
+    var offsets: std.EnumArray(ServicesField, usize) = undefined;
+    var offset = countCells(" ─╮");
+    var fields = std.mem.reverseIterator(std.enums.values(ServicesField));
+    while (fields.next()) |field| {
+        offsets.set(field, offset);
+        offset += services_field_cell_counts.get(field);
+    }
+    break :offsets offsets;
+};
+
+const services_others_name = "others";
+const services_title_format = "services {d} of {d}";
+const services_title_size_max = std.fmt.count(services_title_format, .{
+    service_count,
+    service_count,
+});
+
+const bar_cell_count_min = 10;
+
+comptime {
+    const cpu_field_end_min = area_column_count_min - services_field_end_offsets.get(.cpu);
+    const bar_column_index_end_min = cpu_field_end_min - "  ".len - bar_value_field_cell_count;
+    const bar_column_index_min = box_padding + services_others_name.len + 1;
+    assert(bar_column_index_min + bar_cell_count_min <= bar_column_index_end_min);
 }
 
 const Style = enum(u3) {
@@ -181,7 +221,7 @@ pub const Charts = struct {
     }
 };
 
-const Box = struct { row_index: usize, column_index: usize, column_count: usize };
+const Box = struct { row_index: usize, column_index: usize, row_count: usize, column_count: usize };
 
 /// Only the cells in `area` are used.
 pub const Screen = struct {
@@ -301,7 +341,7 @@ pub const Screen = struct {
         }
     }
 
-    /// This draws the six boxes in the first `boxes_row_count` rows.
+    /// This draws the boxes at the top and the services box below them.
     pub fn drawBoxes(screen: *Screen, report: *const Report, charts: *const Charts) void {
         const area = screen.area;
         assert(area.row_count == screen.dimensions.row_count);
@@ -311,10 +351,16 @@ pub const Screen = struct {
         assert(area.column_count >= area_column_count_min);
         assert(area.column_count <= area_column_count_max);
         const left_column_count = area.column_count / 2;
-        var left: Box = .{ .row_index = 0, .column_index = 0, .column_count = left_column_count };
+        var left: Box = .{
+            .row_index = 0,
+            .column_index = 0,
+            .row_count = box_row_count,
+            .column_count = left_column_count,
+        };
         var right: Box = .{
             .row_index = 0,
             .column_index = left_column_count,
+            .row_count = box_row_count,
             .column_count = area.column_count - left_column_count,
         };
         screen.drawChain(left, .{
@@ -334,6 +380,7 @@ pub const Screen = struct {
             .chart_in_bytes_per_second = &charts.in_bytes_per_second,
             .chart_out_bytes_per_second = &charts.out_bytes_per_second,
         });
+        screen.drawServices(report);
     }
 
     fn drawBox(screen: *Screen, box: Box, options: struct {
@@ -341,7 +388,7 @@ pub const Screen = struct {
         note: ?[]const u8,
     }) void {
         assert(options.title.len <= note_size_max);
-        const row_index_last = box.row_index + box_row_count - 1;
+        const row_index_last = box.row_index + box.row_count - 1;
         const border: Cell = .{ .character = '─', .style = .gray };
         const top = screen.cells_next[box.row_index][box.column_index..][0..box.column_count];
         const bottom = screen.cells_next[row_index_last][box.column_index..][0..box.column_count];
@@ -386,6 +433,7 @@ pub const Screen = struct {
     }
 
     fn getValueRows(screen: *Screen, box: Box) [box_value_row_count][]Cell {
+        assert(box.row_count == box_row_count);
         var rows: [box_value_row_count][]Cell = undefined;
         const grid_rows = screen.cells_next[box.row_index + 1 ..][0..box_value_row_count];
         for (&rows, grid_rows) |*row, *grid_row| {
@@ -508,17 +556,10 @@ pub const Screen = struct {
         const rows = screen.getValueRows(box);
         var value_buffer: [value_size_max]u8 = undefined;
         const busy_count: ?u64 = if (cpu.busy_count) |count| count else null;
-        const busy_count_per_cpu = comptime std.math.pow(u64, 10, busy_count_scale);
         drawBarRow(rows[0], .{
             .used = busy_count,
             .total = if (cpu.count) |count| count * busy_count_per_cpu else null,
-            .value = formatQuantity(&value_buffer, .{
-                .value = busy_count,
-                // One busy CPU is 100 percent.
-                .scale = busy_count_scale - 2,
-                .decimal_count = 1,
-                .unit = " %",
-            }),
+            .value = formatBusyCount(&value_buffer, cpu.busy_count),
             .value_field_cell_count = bar_value_field_cell_count,
         });
         drawRow(rows[1], .{
@@ -663,6 +704,148 @@ pub const Screen = struct {
                 .increase = network.packet_count_lost_increase,
             }),
         });
+    }
+
+    fn drawServices(screen: *Screen, report: *const Report) void {
+        const area = screen.area;
+        const box: Box = .{
+            .row_index = boxes_row_count,
+            .column_index = 0,
+            .row_count = area.row_count - boxes_row_count,
+            .column_count = area.column_count,
+        };
+        const services = report.servicesRunning();
+        const value_row_count = box.row_count - 2;
+        const services_shown = services[0..@min(services.len, value_row_count - 1)];
+        var title_buffer: [services_title_size_max]u8 = undefined;
+        const title = formatServicesTitle(&title_buffer, .{
+            .shown_count = services_shown.len,
+            .running_count = services.len,
+        });
+        screen.drawBox(box, .{ .title = title, .note = null });
+        screen.drawServicesLabels(box.row_index);
+        const others = report.others;
+        const cpu_text_cell_count_max = calculateServicesCpuTextCellCountMax(
+            services_shown,
+            others.cpu_busy_count,
+        );
+        assert(cpu_text_cell_count_max <= bar_value_field_cell_count);
+        const cpu_field_end = area.column_count - services_field_end_offsets.get(.cpu);
+        const cpu_field_start = cpu_field_end - bar_value_field_cell_count;
+        const cpu_text_start = cpu_field_end - cpu_text_cell_count_max;
+        const bar_column_index_end = @min(cpu_field_start, cpu_text_start - "  ".len);
+        const bar_column_index_max = bar_column_index_end - bar_cell_count_min;
+        const name_field_cell_count = @min(
+            calculateServicesNameFieldCellCount(services_shown),
+            bar_column_index_max - " ".len - box_padding,
+        );
+        for (services_shown, box.row_index + 1..) |service, row_index| {
+            screen.drawServicesRow(.{
+                .row_index = row_index,
+                .name = service.unit.name(),
+                .name_style = .plain,
+                .name_field_cell_count = name_field_cell_count,
+                .bar_column_index_end = bar_column_index_end,
+                .cpu_count = report.cpu.count,
+                .cpu_busy_count = service.cpu_busy_count,
+                .pin_count = service.pin_count,
+                .memory_size_used = service.memory_size_used,
+                .memory_size_cache = service.memory_size_cache,
+                .thread_count = service.thread_count,
+            });
+        }
+        screen.drawServicesRow(.{
+            .row_index = box.row_index + 1 + services_shown.len,
+            .name = services_others_name,
+            .name_style = .gray,
+            .name_field_cell_count = name_field_cell_count,
+            .bar_column_index_end = bar_column_index_end,
+            .cpu_count = report.cpu.count,
+            .cpu_busy_count = others.cpu_busy_count,
+            .pin_count = null,
+            .memory_size_used = others.memory_size_used,
+            .memory_size_cache = null,
+            .thread_count = others.thread_count,
+        });
+    }
+
+    fn drawServicesLabels(screen: *Screen, row_index: usize) void {
+        inline for (comptime std.enums.values(ServicesField)) |field| {
+            const label = " " ++ @tagName(field) ++ " ";
+            const field_end = screen.area.column_count - services_field_end_offsets.get(field);
+            screen.drawText(.{
+                .row_index = row_index,
+                .column_index = field_end + " ".len - label.len,
+                .text = label,
+                .style = .cyan,
+            });
+        }
+    }
+
+    fn drawServicesRow(screen: *Screen, options: struct {
+        row_index: usize,
+        name: []const u8,
+        name_style: Style,
+        name_field_cell_count: usize,
+        bar_column_index_end: usize,
+        cpu_count: ?u32,
+        cpu_busy_count: ?u32,
+        pin_count: ?u32,
+        memory_size_used: ?u64,
+        memory_size_cache: ?u64,
+        thread_count: ?u32,
+    }) void {
+        const name_field_cell_count = options.name_field_cell_count;
+        assert(name_field_cell_count >= services_others_name.len);
+        const is_cut = options.name.len > name_field_cell_count;
+        const name_cell_count = if (is_cut) name_field_cell_count - 1 else options.name.len;
+        const name_shown = cutCells(options.name, name_cell_count);
+        const name_end = if (is_cut) "…" else "";
+        screen.drawText(.{
+            .row_index = options.row_index,
+            .column_index = box_padding,
+            .text = name_shown,
+            .style = options.name_style,
+        });
+        screen.drawText(.{
+            .row_index = options.row_index,
+            .column_index = box_padding + name_cell_count,
+            .text = name_end,
+            .style = options.name_style,
+        });
+        const row = screen.cells_next[options.row_index][0..screen.area.column_count];
+        const busy_count: ?u64 = if (options.cpu_busy_count) |count| count else null;
+        const cpu_count_usable = options.pin_count orelse options.cpu_count;
+        const busy_count_max = if (cpu_count_usable) |count| count * busy_count_per_cpu else null;
+        const bar_column_index = box_padding + name_field_cell_count + 1;
+        assert(bar_column_index + bar_cell_count_min <= options.bar_column_index_end);
+        // A unit can look busier than its CPUs when a read comes late, so the bar stops at full.
+        drawBar(row[bar_column_index..options.bar_column_index_end], .{
+            .used = if (busy_count) |count| @min(count, busy_count_max orelse count) else null,
+            .total = busy_count_max,
+        });
+        var value_buffer: [value_size_max]u8 = undefined;
+        const cpu_text = formatBusyCount(&value_buffer, options.cpu_busy_count);
+        drawValue(getServicesField(row, .cpu), cpu_text);
+        drawValue(getServicesField(row, .pins), formatQuantity(&value_buffer, .{
+            .value = if (options.pin_count) |count| count else null,
+            .scale = 0,
+            .decimal_count = 0,
+            .unit = "",
+        }));
+        var size_buffer: [format.size_text_size_max]u8 = undefined;
+        const used = options.memory_size_used;
+        const used_text = if (used) |size| format.formatMemorySize(&size_buffer, size) else null;
+        drawValue(getServicesField(row, .used), used_text);
+        const cache = options.memory_size_cache;
+        const cache_text = if (cache) |size| format.formatMemorySize(&size_buffer, size) else null;
+        drawValue(getServicesField(row, .cache), cache_text);
+        drawValue(getServicesField(row, .threads), formatQuantity(&value_buffer, .{
+            .value = if (options.thread_count) |count| count else null,
+            .scale = 0,
+            .decimal_count = 0,
+            .unit = "",
+        }));
     }
 
     /// This writes the frame into `frame_buffer` and marks its cells sent.
@@ -891,6 +1074,30 @@ fn drawLegendEntry(cells: []Cell, options: struct {
     drawValue(cells[countCells("■ cache")..], value);
 }
 
+fn calculateServicesNameFieldCellCount(services: []const Service) usize {
+    var cell_count: usize = services_others_name.len;
+    for (services) |service| cell_count = @max(cell_count, service.unit.name().len);
+    return cell_count;
+}
+
+fn calculateServicesCpuTextCellCountMax(
+    services: []const Service,
+    others_cpu_busy_count: ?u32,
+) usize {
+    var value_buffer: [value_size_max]u8 = undefined;
+    var cell_count = countCells(formatBusyCount(&value_buffer, others_cpu_busy_count) orelse "—");
+    for (services) |service| {
+        const text = formatBusyCount(&value_buffer, service.cpu_busy_count) orelse "—";
+        cell_count = @max(cell_count, countCells(text));
+    }
+    return cell_count;
+}
+
+fn getServicesField(row: []Cell, field: ServicesField) []Cell {
+    const field_end = row.len - services_field_end_offsets.get(field);
+    return row[field_end - services_field_cell_counts.get(field) .. field_end];
+}
+
 fn formatQuantity(value_buffer: *[value_size_max]u8, options: struct {
     value: ?u64,
     scale: u8,
@@ -906,6 +1113,29 @@ fn formatQuantity(value_buffer: *[value_size_max]u8, options: struct {
         .scale = options.decimal_count,
     });
     return std.fmt.bufPrint(value_buffer, "{s}{s}", .{ decimal, options.unit }) catch unreachable;
+}
+
+fn formatBusyCount(value_buffer: *[value_size_max]u8, busy_count: ?u32) ?[]const u8 {
+    return formatQuantity(value_buffer, .{
+        .value = if (busy_count) |count| count else null,
+        // One busy CPU is 100 percent.
+        .scale = busy_count_scale - 2,
+        .decimal_count = 1,
+        .unit = " %",
+    });
+}
+
+fn formatServicesTitle(title_buffer: *[services_title_size_max]u8, options: struct {
+    shown_count: usize,
+    running_count: usize,
+}) []const u8 {
+    assert(options.shown_count <= options.running_count);
+    assert(options.running_count <= service_count);
+    if (options.shown_count == options.running_count) return "services";
+    return std.fmt.bufPrint(title_buffer, services_title_format, .{
+        options.shown_count,
+        options.running_count,
+    }) catch unreachable;
 }
 
 fn formatCounter(value_buffer: *[value_size_max]u8, options: struct {
@@ -1168,6 +1398,38 @@ fn buildReport() Report {
         .peer_count_known = 260,
         .packet_count_lost = 1206,
         .packet_count_lost_increase = 0,
+    };
+    report.services[0..3].* = .{
+        .{
+            .unit = .monad_execution,
+            .cpu_busy_count = 6150,
+            .pin_count = 7,
+            .memory_size_used = 3 * stdx.GiB / 2,
+            .memory_size_cache = 27 * stdx.GiB / 2,
+            .thread_count = 14,
+        },
+        .{
+            .unit = .monad_rpc,
+            .cpu_busy_count = 85,
+            .pin_count = 4,
+            .memory_size_used = stdx.GiB / 4,
+            .memory_size_cache = 9 * stdx.MiB / 2,
+            .thread_count = 19,
+        },
+        .{
+            .unit = .monad_bft,
+            .cpu_busy_count = 60,
+            .pin_count = 4,
+            .memory_size_used = stdx.GiB / 4,
+            .memory_size_cache = stdx.GiB,
+            .thread_count = 29,
+        },
+    };
+    report.service_count_running = 3;
+    report.others = .{
+        .cpu_busy_count = 0,
+        .memory_size_used = 3 * stdx.GiB / 4,
+        .thread_count = 399,
     };
     return report;
 }
@@ -1587,6 +1849,12 @@ test "Screen.drawBoxes" {
         "│ read latency                  121 µs ││ known peers                      260 │",
         "│ write throughput               0 B/s ││ lost packets                 1206 +0 │",
         "╰──────────────────────────────────────╯╰──────────────────────────────────────╯",
+        "╭─ services ────────────────────── cpu ── pins ──── used ─── cache ── threads ─╮",
+        "│ monad-execution ■■■■■■■■■■■  615.0 %       7  1.50 GiB  13.5 GiB         14  │",
+        "│ monad-rpc       ■■■■■■■■■■■    8.5 %       4  0.25 GiB  4.50 MiB         19  │",
+        "│ monad-bft       ■■■■■■■■■■■    6.0 %       4  0.25 GiB  1.00 GiB         29  │",
+        "│ others          ■■■■■■■■■■■    0.0 %       —  0.75 GiB         —        399  │",
+        "╰──────────────────────────────────────────────────────────────────────────────╯",
     };
     const rows_styles = [_][]const u8{
         "ggcccccccggggggggggggggggggggcccccccccggggcccccccccccggggggggggcccccccccccccccgg",
@@ -1607,9 +1875,15 @@ test "Screen.drawBoxes" {
         "gpppppppppppppppppppppppppppppppcccppppggppppppppppppppppppppppppppppppppppcccpg",
         "gppppppppppppppppppppppppppppppppcpppppggppppppppppppppppppppppppppppppccccppcpg",
         "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg",
+        "ggccccccccccggggggggggggggggggggggcccccggccccccggggccccccgggcccccccggcccccccccgg",
+        "gpppppppppppppppppccccccccccgppcccccpppppppppcppccccppppppccccpppppppppppppccppg",
+        "gpppppppppppppppppgggggggggggppppcccpppppppppcppccccppppppccccpppppppppppppccppg",
+        "gpppppppppppppppppgggggggggggppppcccpppppppppcppccccppppppccccpppppppppppppccppg",
+        "gpggggggppppppppppgggggggggggppppcccpppppppppgppccccpppppppppppppgppppppppcccppg",
+        "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg",
     };
-    comptime assert(rows.len == boxes_row_count);
-    comptime assert(rows_styles.len == boxes_row_count);
+    comptime assert(rows.len == area_row_count_min);
+    comptime assert(rows_styles.len == area_row_count_min);
     const report = buildReport();
     var report_first = buildReport();
     report_first.chain.?.transactions_per_second = null;
@@ -1632,16 +1906,6 @@ test "Screen.drawBoxes" {
     }
 }
 
-test "Screen.drawBoxes when the row below holds a cell" {
-    var screen: Screen = undefined;
-    screen.redraw(dimensions_min);
-    const cell: Cell = .{ .character = 'x', .style = .cyan };
-    screen.cells_next[boxes_row_count][0] = cell;
-
-    screen.drawBoxes(&buildReport(), &.empty);
-    try testing.expectEqual(cell, screen.cells_next[boxes_row_count][0]);
-}
-
 test "Screen.drawBoxes when the area is one column wider" {
     var model: TerminalModel = undefined;
 
@@ -1649,6 +1913,31 @@ test "Screen.drawBoxes when the area is one column wider" {
     try expectCells(&model, .{ .row_index = 0, .column_index = 39, .text = "╮╭", .styles = "gg" });
     try expectCells(&model, .{ .row_index = 0, .column_index = 80, .text = "╮", .styles = "g" });
     try expectCells(&model, .{ .row_index = 1, .column_index = 80, .text = "│", .styles = "g" });
+    try expectCells(&model, .{
+        .row_index = 19,
+        .column_index = 18,
+        .text = "■■■■■■■■■■■■  615.0 %",
+        .styles = "cccccccccccgppcccccpp",
+    });
+}
+
+test "Screen.drawBoxes when the area is one row taller" {
+    const rows = [_][]const u8{
+        "│ others          ■■■■■■■■■■■    0.0 %       —  0.75 GiB         —        399  │",
+        "│                                                                              │",
+        "╰──────────────────────────────────────────────────────────────────────────────╯",
+    };
+    var model: TerminalModel = undefined;
+
+    try testDrawBoxes(&model, .{ .row_count = 25, .column_count = 80 }, &buildReport(), &.empty);
+    for (rows, 22..) |row_text, row_index| {
+        try expectCells(&model, .{
+            .row_index = row_index,
+            .column_index = 0,
+            .text = row_text,
+            .styles = null,
+        });
+    }
 }
 
 test "Screen.drawBoxes when the area is largest" {
@@ -1658,6 +1947,24 @@ test "Screen.drawBoxes when the area is largest" {
     try expectCells(&model, .{ .row_index = 0, .column_index = 255, .text = "╮╭", .styles = "gg" });
     try expectCells(&model, .{ .row_index = 0, .column_index = 511, .text = "╮", .styles = "g" });
     try expectCells(&model, .{ .row_index = 17, .column_index = 511, .text = "╯", .styles = "g" });
+    try expectCells(&model, .{
+        .row_index = 18,
+        .column_index = 499,
+        .text = "── threads ─╮",
+        .styles = "ggcccccccccgg",
+    });
+    try expectCells(&model, .{
+        .row_index = 19,
+        .column_index = 505,
+        .text = "  14  │",
+        .styles = "ppccppg",
+    });
+    try expectCells(&model, .{
+        .row_index = 127,
+        .column_index = 510,
+        .text = "─╯",
+        .styles = "gg",
+    });
 }
 
 test "Screen.drawBoxes when the role is validator" {
@@ -1752,6 +2059,12 @@ test "Screen.drawBoxes when nothing is known" {
         "│ read latency                       — ││ known peers                        — │",
         "│ write throughput                   — ││ lost packets                       — │",
         "╰──────────────────────────────────────╯╰──────────────────────────────────────╯",
+        "╭─ services ────────────────────── cpu ── pins ──── used ─── cache ── threads ─╮",
+        "│ others ■■■■■■■■■■■■■■■■■■■■        —       —         —         —          —  │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "╰──────────────────────────────────────────────────────────────────────────────╯",
     };
     const rows_styles = [_][]const u8{
         "ggcccccccgggggggggggggggggggggggggggggggggccccccgggggggggggggggggggggggggggggggg",
@@ -1772,7 +2085,15 @@ test "Screen.drawBoxes when nothing is known" {
         "gppppppppppppppppppppppppppppppppppppgpggppppppppppppppppppppppppppppppppppppgpg",
         "gppppppppppppppppppppppppppppppppppppgpggppppppppppppppppppppppppppppppppppppgpg",
         "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg",
+        "ggccccccccccggggggggggggggggggggggcccccggccccccggggccccccgggcccccccggcccccccccgg",
+        "gpggggggpggggggggggggggggggggppppppppgpppppppgpppppppppgpppppppppgppppppppppgppg",
+        "gppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppg",
+        "gppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppg",
+        "gppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppg",
+        "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg",
     };
+    comptime assert(rows.len == area_row_count_min);
+    comptime assert(rows_styles.len == area_row_count_min);
     var model: TerminalModel = undefined;
 
     try testDrawBoxes(&model, dimensions_min, &std.mem.zeroes(Report), &.empty);
@@ -1861,12 +2182,12 @@ test "Screen.drawBoxes when a value changes" {
     }{
         .{
             .dimensions = dimensions_min,
-            .frame_first_size = 4085,
+            .frame_first_size = 5456,
             .frame_next = buildFrame("\x1b[4;35H\x1b[0;96m3\x1b[4;38H1"),
         },
         .{
             .dimensions = .{ .row_count = 128, .column_count = 512 },
-            .frame_first_size = 17_143,
+            .frame_first_size = 28_684,
             .frame_next = buildFrame("\x1b[4;251H\x1b[0;96m3\x1b[4;254H1"),
         },
     };
@@ -2239,6 +2560,205 @@ test "Screen.drawBoxes when the chart max leaves the window" {
     const text = "\u{28FF}";
     try expectCells(&model, .{ .row_index = 10, .column_index = 2, .text = text, .styles = "c" });
     try expectCells(&model, .{ .row_index = 10, .column_index = 37, .text = text, .styles = "c" });
+}
+
+test "Screen.drawBoxes when the services do not fit" {
+    var report = buildReport();
+    report.services[3] = .{
+        .unit = .monad_txgen,
+        .cpu_busy_count = 50,
+        .pin_count = null,
+        .memory_size_used = stdx.GiB / 4,
+        .memory_size_cache = stdx.GiB,
+        .thread_count = 6,
+    };
+    report.service_count_running = 4;
+    var model: TerminalModel = undefined;
+
+    try testDrawBoxes(&model, dimensions_min, &report, &.empty);
+    try expectCells(&model, .{
+        .row_index = 18,
+        .column_index = 0,
+        .text = "╭─ services 3 of 4 ──",
+        .styles = "ggcccccccccccccccccgg",
+    });
+    try expectCells(&model, .{
+        .row_index = 22,
+        .column_index = 0,
+        .text = "│ others          ■■■■■■■■■■■    0.0 %       —  0.75 GiB         —        399  │",
+        .styles = null,
+    });
+}
+
+test "Screen.drawBoxes when the longest name is shown" {
+    const cases = [_]struct { dimensions: Dimensions, text: []const u8, styles: []const u8 }{
+        .{
+            .dimensions = .{ .row_count = 24, .column_count = 90 },
+            .text = "│ monad-exec-events-uploader ■■■■■■■■■■  615.0 %",
+            .styles = "gppppppppppppppppppppppppppppcccccccccgppcccccpp",
+        },
+        .{
+            .dimensions = .{ .row_count = 24, .column_count = 89 },
+            .text = "│ monad-exec-events-upload… ■■■■■■■■■■  615.0 %",
+            .styles = "gpppppppppppppppppppppppppppcccccccccgppcccccpp",
+        },
+    };
+    var report = buildReport();
+    report.services[0].unit = .monad_exec_events_uploader;
+    var model: TerminalModel = undefined;
+    for (cases) |case| {
+        try testDrawBoxes(&model, case.dimensions, &report, &.empty);
+        try expectCells(&model, .{
+            .row_index = 19,
+            .column_index = 0,
+            .text = case.text,
+            .styles = case.styles,
+        });
+    }
+}
+
+test "Screen.drawBoxes when the longest name is folded" {
+    var report = buildReport();
+    report.services[3] = .{
+        .unit = .monad_exec_events_uploader,
+        .cpu_busy_count = 0,
+        .pin_count = null,
+        .memory_size_used = stdx.GiB / 4,
+        .memory_size_cache = null,
+        .thread_count = 6,
+    };
+    report.service_count_running = 4;
+    var model: TerminalModel = undefined;
+
+    try testDrawBoxes(&model, dimensions_min, &report, &.empty);
+    try expectCells(&model, .{
+        .row_index = 19,
+        .column_index = 0,
+        .text = "│ monad-execution ■■■■■■■■■■■  615.0 %",
+        .styles = null,
+    });
+}
+
+test "Screen.drawBoxes when a service bar is full at its pins or all CPUs" {
+    const cases = [_]struct { pin_count: ?u32, cpu_count: ?u32, styles: []const u8 }{
+        .{ .pin_count = 4, .cpu_count = 16, .styles = "ccccccccccc" },
+        .{ .pin_count = null, .cpu_count = 16, .styles = "cccgggggggg" },
+        .{ .pin_count = null, .cpu_count = null, .styles = "ggggggggggg" },
+    };
+    var report = buildReport();
+    report.services[0].cpu_busy_count = 4000;
+    var model: TerminalModel = undefined;
+    for (cases) |case| {
+        report.services[0].pin_count = case.pin_count;
+        report.cpu.count = case.cpu_count;
+
+        try testDrawBoxes(&model, dimensions_min, &report, &.empty);
+        try expectCells(&model, .{
+            .row_index = 19,
+            .column_index = 18,
+            .text = "■■■■■■■■■■■",
+            .styles = case.styles,
+        });
+    }
+}
+
+test "Screen.drawBoxes when a service is busier than its pins" {
+    var report = buildReport();
+    report.services[0].cpu_busy_count = 4001;
+    report.services[0].pin_count = 4;
+    var model: TerminalModel = undefined;
+
+    try testDrawBoxes(&model, dimensions_min, &report, &.empty);
+    try expectCells(&model, .{
+        .row_index = 19,
+        .column_index = 18,
+        .text = "■■■■■■■■■■■  400.1 %",
+        .styles = "cccccccccccppcccccpp",
+    });
+}
+
+test "Screen.drawBoxes when every bar makes room for the widest cpu text" {
+    const cases = [_]struct { busy_count: u32, service_text: []const u8, others_text: []const u8 }{
+        .{
+            .busy_count = 9999,
+            .service_text = "■■■■■■■■■■■  615.0 %",
+            .others_text = "■■■■■■■■■■■  999.9 %",
+        },
+        .{
+            .busy_count = 10_000,
+            .service_text = "■■■■■■■■■■   615.0 %",
+            .others_text = "■■■■■■■■■■  1000.0 %",
+        },
+    };
+    var report = buildReport();
+    var model: TerminalModel = undefined;
+    for (cases) |case| {
+        report.others.cpu_busy_count = case.busy_count;
+
+        try testDrawBoxes(&model, dimensions_min, &report, &.empty);
+        try expectCells(&model, .{
+            .row_index = 19,
+            .column_index = 18,
+            .text = case.service_text,
+            .styles = null,
+        });
+        try expectCells(&model, .{
+            .row_index = 22,
+            .column_index = 18,
+            .text = case.others_text,
+            .styles = null,
+        });
+    }
+}
+
+test "Screen.drawBoxes when every service value is longest" {
+    var report = buildReport();
+    report.cpu.count = cpu_count_max;
+    report.services[0] = .{
+        .unit = .monad_execution,
+        .cpu_busy_count = cpu_count_max * busy_count_per_cpu,
+        .pin_count = cpu_count_max,
+        .memory_size_used = 9999 * stdx.GiB,
+        .memory_size_cache = 9999 * stdx.GiB,
+        .thread_count = std.math.maxInt(u32),
+    };
+    var model: TerminalModel = undefined;
+
+    try testDrawBoxes(&model, dimensions_min, &report, &.empty);
+    try expectCells(&model, .{
+        .row_index = 19,
+        .column_index = 2,
+        .text = "monad-executi… ■■■■■■■■■■  12800.0 %     128  9999 GiB  9999 GiB 4294967295",
+        .styles = "pppppppppppppppccccccccccppcccccccpppppppcccppccccppppppccccpppppcccccccccc",
+    });
+}
+
+test "Screen.drawBoxes when fewer services run" {
+    const rows = [_][]const u8{
+        "│ others          ■■■■■■■■■■■    0.0 %       —  0.75 GiB         —        399  │",
+        "│                                                                              │",
+        "│                                                                              │",
+    };
+    var report = buildReport();
+    var screen: Screen = undefined;
+    var frame_buffer: [frame_size_max]u8 = undefined;
+    var model: TerminalModel = undefined;
+    model.init();
+    screen.redraw(dimensions_min);
+    screen.drawBoxes(&report, &.empty);
+    try model.apply(screen.writeFrame(&frame_buffer), screen.area);
+
+    report.service_count_running = 1;
+    screen.drawBoxes(&report, &.empty);
+    try model.apply(screen.writeFrame(&frame_buffer), screen.area);
+    for (rows, 20..) |row_text, row_index| {
+        try expectCells(&model, .{
+            .row_index = row_index,
+            .column_index = 0,
+            .text = row_text,
+            .styles = null,
+        });
+    }
 }
 
 test "Screen.writeFrame" {
