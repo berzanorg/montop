@@ -8,6 +8,7 @@ const memory = @import("memory.zig");
 const metrics = @import("metrics.zig");
 const network = @import("network.zig");
 const service = @import("service.zig");
+const stdx = @import("stdx.zig");
 const triedb = @import("triedb.zig");
 const Metric = metrics.Metric;
 const Metrics = metrics.Metrics;
@@ -79,11 +80,11 @@ pub const History = struct {
     block_change_uptime_us: ?u64,
     /// This is the last known reading of the default route's interface.
     link_stats_previous: ?network.LinkStats,
-    /// This holds the interface's growth in this session, summed across resets.
-    /// It is `null` for the rest of the session once a sum overflows.
-    link_stats_increase: ?network.LinkStats,
+    /// This counts the packets the interface lost since montop started, across counter resets.
+    /// It is `null` for the rest of the session once the sum overflows.
+    link_packet_count_lost_increase: ?u64,
     udp_in_error_count_previous: ?u64,
-    udp_in_error_count_increase: ?u64,
+    udp_in_error_count_increase: u64,
     /// This never falls while the node runs.
     /// It is `null` before the first full window.
     /// It is 0 from a restart to the next full window.
@@ -93,7 +94,7 @@ pub const History = struct {
     vote_count_missed_increase: ?u64,
 
     comptime {
-        assert(@sizeOf(History) == 12752);
+        assert(@sizeOf(History) == 12704);
     }
 
     pub const empty: History = .{
@@ -113,7 +114,7 @@ pub const History = struct {
         .block_number_previous = null,
         .block_change_uptime_us = null,
         .link_stats_previous = null,
-        .link_stats_increase = std.mem.zeroes(network.LinkStats),
+        .link_packet_count_lost_increase = 0,
         .udp_in_error_count_previous = null,
         .udp_in_error_count_increase = 0,
         .vote_count_missed = null,
@@ -220,35 +221,30 @@ pub const History = struct {
     }
 
     fn pushNetwork(history: *History, sample: *const Sample, index: u32) void {
-        if (history.link_stats_increase == null) assert(history.link_stats_previous != null);
+        const is_overflowed = history.link_packet_count_lost_increase == null;
+        if (is_overflowed) assert(history.link_stats_previous != null);
         history.network[index] = .{ .time_ms = sample.time_ms, .link_stats = sample.link_stats };
 
         const link_stats = sample.link_stats orelse return;
         // The first reading gives an increase of 0.
         const link_stats_previous = history.link_stats_previous orelse link_stats;
         history.link_stats_previous = link_stats;
-        const increase = history.link_stats_increase orelse return;
-        history.link_stats_increase = calculateLinkStatsIncrease(.{
-            .increase = increase,
+        const increase = history.link_packet_count_lost_increase orelse return;
+        const growth = calculateLinkStatsGrowth(.{
             .earlier = link_stats_previous,
             .later = link_stats,
         });
+        const packet_count_lost = network.countLinkPacketsLost(growth);
+        const sum = stdx.calculateSum(&.{ increase, packet_count_lost });
+        history.link_packet_count_lost_increase = sum;
     }
 
     fn pushUdpInErrorCount(history: *History, sample: *const Sample) void {
-        if (history.udp_in_error_count_increase == null) {
-            assert(history.udp_in_error_count_previous != null);
-        }
-        const udp_in_error_count = sample.udp_in_error_count orelse return;
-        const udp_in_error_count_previous =
-            history.udp_in_error_count_previous orelse udp_in_error_count;
-        history.udp_in_error_count_previous = udp_in_error_count;
-        const increase = history.udp_in_error_count_increase orelse return;
-        assert(increase <= udp_in_error_count_previous);
-        history.udp_in_error_count_increase = if (udp_in_error_count < udp_in_error_count_previous)
-            null
-        else
-            increase + (udp_in_error_count - udp_in_error_count_previous);
+        const count = sample.udp_in_error_count orelse return;
+        const count_previous = history.udp_in_error_count_previous orelse count;
+        history.udp_in_error_count_previous = count;
+        // The kernel never lowers this count (`snmp_seq_show_tcp_udp` in `net/ipv4/proc.c`).
+        history.udp_in_error_count_increase += count - count_previous;
     }
 
     fn pushMetrics(history: *History, options: struct {
@@ -343,23 +339,17 @@ fn shiftColumn(comptime T: type, column: *[sample_count_max]T) void {
     @memmove(column[0 .. sample_count_max - 1], column[1..]);
 }
 
-/// This adds each counter's growth to the increase, `null` when a sum overflows.
-fn calculateLinkStatsIncrease(options: struct {
-    increase: network.LinkStats,
+fn calculateLinkStatsGrowth(options: struct {
     earlier: network.LinkStats,
     later: network.LinkStats,
-}) ?network.LinkStats {
+}) network.LinkStats {
     // A drop means the counters were reset to 0.
-    const is_reset = isDrop(.{ .earlier = options.earlier, .later = options.later });
-    var increase = options.increase;
+    if (isDrop(.{ .earlier = options.earlier, .later = options.later })) return options.later;
+    var growth: network.LinkStats = undefined;
     inline for (comptime std.meta.fieldNames(network.LinkStats)) |name| {
-        const earlier = @field(options.earlier, name);
-        const later = @field(options.later, name);
-        const growth = if (is_reset) later else later - earlier;
-        const counter_increase = &@field(increase, name);
-        counter_increase.* = std.math.add(u64, counter_increase.*, growth) catch return null;
+        @field(growth, name) = @field(options.later, name) - @field(options.earlier, name);
     }
-    return increase;
+    return growth;
 }
 
 /// This is true when any counter went down.
@@ -519,7 +509,7 @@ test "History.push" {
         .{ .time_ms = 0, .link_stats = buildLinkStats(1000) },
         .{ .time_ms = 250, .link_stats = buildLinkStats(2000) },
     }, history.networkSamples());
-    try std.testing.expectEqual(buildLinkStats(1000), history.link_stats_increase);
+    try std.testing.expectEqual(4 * (2000 - 1000), history.link_packet_count_lost_increase);
     try std.testing.expectEqual(43, history.udp_in_error_count_previous);
     try std.testing.expectEqual(43 - 40, history.udp_in_error_count_increase);
     try std.testing.expectEqual(2, history.diskStatSamples().len);
@@ -621,53 +611,59 @@ test "History.push when the CPU reading is missing" {
     }, cpu_samples[3].?.frequency_sums);
 }
 
+/// This pushes one link reading each tick.
+fn buildHistoryOfLinkStats(values: []const ?network.LinkStats) History {
+    var history: History = .empty;
+    for (values, 0..) |value, tick| {
+        var sample = buildSample(tick * 250);
+        sample.link_stats = value;
+        history.push(&sample, .{ .response = null });
+    }
+    return history;
+}
+
+fn buildHistoryOfRxErrors(values: []const u64) History {
+    var history: History = .empty;
+    for (values, 0..) |value, tick| {
+        var sample = buildSample(tick * 250);
+        sample.link_stats = buildLinkStats(0);
+        sample.link_stats.?.rx_errors = value;
+        history.push(&sample, .{ .response = null });
+    }
+    return history;
+}
+
 test "History.push when a link counter goes down" {
-    inline for (comptime std.meta.fieldNames(network.LinkStats)) |name| {
-        for ([_]u64{ 1999, 2000 }) |value| {
-            var history: History = .empty;
-            var sample = buildSample(0);
-            for ([_]u64{ 1000, 2000 }, 0..) |link_value, tick| {
-                sample.time_ms = tick * 250;
-                sample.link_stats = buildLinkStats(link_value);
-                history.push(&sample, .{ .response = null });
-            }
-            sample.time_ms = 500;
-            @field(sample.link_stats.?, name) = value;
-            history.push(&sample, .{ .response = null });
-            // A drop in one counter means all of them were reset to 0.
-            var increase = buildLinkStats(1000);
-            if (value < 2000) {
-                increase = buildLinkStats(1000 + 2000);
-                @field(increase, name) = 1000 + 1999;
-            }
-            try std.testing.expectEqual(increase, history.link_stats_increase);
-        }
+    // Every counter reads 1000, then 2000, then 2000 again unless the row changes it.
+    const cases = [_]struct { rx_bytes: u64, tx_dropped: u64, increase: u64 }{
+        .{ .rx_bytes = 2000, .tx_dropped = 2000, .increase = 4 * 1000 },
+        // A drop in one counter means all of them were reset to 0.
+        .{ .rx_bytes = 1999, .tx_dropped = 2000, .increase = 4 * 1000 + 4 * 2000 },
+        .{ .rx_bytes = 2000, .tx_dropped = 1999, .increase = 4 * 1000 + 3 * 2000 + 1999 },
+    };
+    for (cases) |case| {
+        var link_stats = buildLinkStats(2000);
+        link_stats.rx_bytes = case.rx_bytes;
+        link_stats.tx_dropped = case.tx_dropped;
+        const values = [_]?network.LinkStats{
+            buildLinkStats(1000),
+            buildLinkStats(2000),
+            link_stats,
+        };
+        const history = buildHistoryOfLinkStats(&values);
+        try std.testing.expectEqual(case.increase, history.link_packet_count_lost_increase);
     }
 }
 
 test "History.push when a link reading is missing" {
     // The drop is seen across the gap, because the previous reading outlives it.
-    var history: History = .empty;
-    for ([_]?network.LinkStats{
-        buildLinkStats(100),
-        null,
-        buildLinkStats(50),
-    }, 0..) |link_stats, tick| {
-        var sample = buildSample(tick * 250);
-        sample.link_stats = link_stats;
-        history.push(&sample, .{ .response = null });
-    }
-    try std.testing.expectEqual(buildLinkStats(50), history.link_stats_increase);
+    const history = buildHistoryOfLinkStats(&.{ buildLinkStats(100), null, buildLinkStats(50) });
+    try std.testing.expectEqual(4 * 50, history.link_packet_count_lost_increase);
 }
 
 test "History.push when a link reading first appears" {
-    var history: History = .empty;
-    for ([_]?network.LinkStats{ null, buildLinkStats(70) }, 0..) |link_stats, tick| {
-        var sample = buildSample(tick * 250);
-        sample.link_stats = link_stats;
-        history.push(&sample, .{ .response = null });
-    }
-    try std.testing.expectEqual(buildLinkStats(0), history.link_stats_increase);
+    const history = buildHistoryOfLinkStats(&.{ null, buildLinkStats(70) });
+    try std.testing.expectEqual(0, history.link_packet_count_lost_increase);
 }
 
 test "History.push when a link increase overflows" {
@@ -677,21 +673,9 @@ test "History.push when a link increase overflows" {
         .{ .values = &.{ 0, count_max, 1 }, .increase = null },
         .{ .values = &.{ 0, count_max, 1, 2 }, .increase = null },
     };
-    inline for (comptime std.meta.fieldNames(network.LinkStats)) |name| {
-        for (cases) |case| {
-            var history: History = .empty;
-            for (case.values, 0..) |value, tick| {
-                var sample = buildSample(tick * 250);
-                sample.link_stats = buildLinkStats(0);
-                @field(sample.link_stats.?, name) = value;
-                history.push(&sample, .{ .response = null });
-            }
-            const increase = if (history.link_stats_increase) |link_stats_increase|
-                @field(link_stats_increase, name)
-            else
-                null;
-            try std.testing.expectEqual(case.increase, increase);
-        }
+    for (cases) |case| {
+        const history = buildHistoryOfRxErrors(case.values);
+        try std.testing.expectEqual(case.increase, history.link_packet_count_lost_increase);
     }
 }
 

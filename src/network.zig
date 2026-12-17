@@ -126,17 +126,22 @@ pub const LinkStats = struct {
     }
 };
 
-fn countLostPackets(options: struct {
-    link_stats: ?LinkStats,
-    udp_in_error_count: ?u64,
-    packet_count_lost_dataplane: ?u64,
-}) ?u64 {
-    const link_stats = options.link_stats orelse return null;
+pub fn countLinkPacketsLost(link_stats: LinkStats) ?u64 {
     return stdx.calculateSum(&.{
         link_stats.rx_errors,
         link_stats.tx_errors,
         link_stats.rx_dropped,
         link_stats.tx_dropped,
+    });
+}
+
+fn countLostPackets(options: struct {
+    link_packet_count_lost: ?u64,
+    udp_in_error_count: ?u64,
+    packet_count_lost_dataplane: ?u64,
+}) ?u64 {
+    return stdx.calculateSum(&.{
+        options.link_packet_count_lost,
         options.udp_in_error_count,
         options.packet_count_lost_dataplane,
     });
@@ -220,8 +225,7 @@ pub const Network = struct {
         /// A name may hold bytes that are not printable (`dev_valid_name` in `net/core/dev.c`).
         interface_name: ?[]const u8,
         peer_count_known: ?u64,
-        /// This holds each counter's growth, summed across resets.
-        link_stats_increase: ?LinkStats,
+        link_packet_count_lost_increase: ?u64,
         udp_in_error_count: ?u64,
         udp_in_error_count_increase: ?u64,
         packet_count_lost_dataplane: ?u64,
@@ -243,13 +247,13 @@ pub const Network = struct {
         network.in_bytes_per_second = calculateBytesPerSecond(samples, .rx_bytes);
         network.out_bytes_per_second = calculateBytesPerSecond(samples, .tx_bytes);
         network.packet_count_lost = countLostPackets(.{
-            .link_stats = link_stats,
+            .link_packet_count_lost = countLinkPacketsLost(link_stats),
             .udp_in_error_count = options.udp_in_error_count,
             .packet_count_lost_dataplane = options.packet_count_lost_dataplane,
         });
         if (network.packet_count_lost != null) {
             network.packet_count_lost_increase = countLostPackets(.{
-                .link_stats = options.link_stats_increase,
+                .link_packet_count_lost = options.link_packet_count_lost_increase,
                 .udp_in_error_count = options.udp_in_error_count_increase,
                 .packet_count_lost_dataplane = options.packet_count_lost_dataplane_increase,
             });
@@ -614,12 +618,7 @@ test "Network.fromSamples" {
     const network = Network.fromSamples(&samples, .{
         .interface_name = "enp4s0",
         .peer_count_known = 226,
-        .link_stats_increase = buildLinkStats(.{
-            .rx_errors = 8,
-            .tx_errors = 1,
-            .rx_dropped = 6,
-            .tx_dropped = 4,
-        }),
+        .link_packet_count_lost_increase = 8 + 1 + 6 + 4,
         .udp_in_error_count = 300,
         .udp_in_error_count_increase = 60,
         .packet_count_lost_dataplane = 1000,
@@ -650,7 +649,7 @@ test "Network.fromSamples when the window is full" {
     const network = Network.fromSamples(&samples, .{
         .interface_name = null,
         .peer_count_known = null,
-        .link_stats_increase = null,
+        .link_packet_count_lost_increase = null,
         .udp_in_error_count = null,
         .udp_in_error_count_increase = null,
         .packet_count_lost_dataplane = null,
@@ -680,7 +679,7 @@ test "Network.fromSamples when a rate is unknown" {
         const network = Network.fromSamples(samples, .{
             .interface_name = null,
             .peer_count_known = null,
-            .link_stats_increase = null,
+            .link_packet_count_lost_increase = null,
             .udp_in_error_count = null,
             .udp_in_error_count_increase = null,
             .packet_count_lost_dataplane = null,
@@ -700,7 +699,7 @@ test "Network.fromSamples when the peer count is at a limit" {
         const network = Network.fromSamples(&.{}, .{
             .interface_name = null,
             .peer_count_known = case.peer_count,
-            .link_stats_increase = null,
+            .link_packet_count_lost_increase = null,
             .udp_in_error_count = null,
             .udp_in_error_count_increase = null,
             .packet_count_lost_dataplane = null,
@@ -718,7 +717,7 @@ test "Network.fromSamples when the newest link stats are unknown" {
     const network = Network.fromSamples(&samples, .{
         .interface_name = null,
         .peer_count_known = 226,
-        .link_stats_increase = null,
+        .link_packet_count_lost_increase = null,
         .udp_in_error_count = null,
         .udp_in_error_count_increase = null,
         .packet_count_lost_dataplane = null,
@@ -743,7 +742,7 @@ test "Network.fromSamples when a lost packet source is unknown" {
         const network = Network.fromSamples(&samples, .{
             .interface_name = null,
             .peer_count_known = null,
-            .link_stats_increase = buildLinkStats(.{ .rx_errors = 8 }),
+            .link_packet_count_lost_increase = 8,
             .udp_in_error_count = case.udp_in_error_count,
             .udp_in_error_count_increase = 16,
             .packet_count_lost_dataplane = case.packet_count_lost_dataplane,
@@ -755,24 +754,23 @@ test "Network.fromSamples when a lost packet source is unknown" {
 }
 
 test "Network.fromSamples when a lost packet increase is unknown" {
-    const link_stats_increase = buildLinkStats(.{ .rx_errors = 8 });
     const cases = [_]struct {
-        link_stats_increase: ?LinkStats,
+        link_packet_count_lost_increase: ?u64,
         udp_in_error_count_increase: ?u64,
         packet_count_lost_dataplane_increase: ?u64,
     }{
         .{
-            .link_stats_increase = null,
+            .link_packet_count_lost_increase = null,
             .udp_in_error_count_increase = 16,
             .packet_count_lost_dataplane_increase = 32,
         },
         .{
-            .link_stats_increase = link_stats_increase,
+            .link_packet_count_lost_increase = 8,
             .udp_in_error_count_increase = null,
             .packet_count_lost_dataplane_increase = 32,
         },
         .{
-            .link_stats_increase = link_stats_increase,
+            .link_packet_count_lost_increase = 8,
             .udp_in_error_count_increase = 16,
             .packet_count_lost_dataplane_increase = null,
         },
@@ -784,7 +782,7 @@ test "Network.fromSamples when a lost packet increase is unknown" {
         const network = Network.fromSamples(&samples, .{
             .interface_name = null,
             .peer_count_known = null,
-            .link_stats_increase = case.link_stats_increase,
+            .link_packet_count_lost_increase = case.link_packet_count_lost_increase,
             .udp_in_error_count = 2,
             .udp_in_error_count_increase = case.udp_in_error_count_increase,
             .packet_count_lost_dataplane = 4,
@@ -835,7 +833,7 @@ test "Network.fromSamples when a lost packet sum overflows" {
         const network = Network.fromSamples(&samples, .{
             .interface_name = null,
             .peer_count_known = null,
-            .link_stats_increase = buildLinkStats(.{ .rx_errors = 1 }),
+            .link_packet_count_lost_increase = 1,
             .udp_in_error_count = 0,
             .udp_in_error_count_increase = 0,
             .packet_count_lost_dataplane = case.packet_count_lost_dataplane,
@@ -858,7 +856,7 @@ test "Network.fromSamples when the interface name is not printable" {
         const network = Network.fromSamples(&samples, .{
             .interface_name = interface_name,
             .peer_count_known = null,
-            .link_stats_increase = null,
+            .link_packet_count_lost_increase = null,
             .udp_in_error_count = null,
             .udp_in_error_count_increase = null,
             .packet_count_lost_dataplane = null,
@@ -870,7 +868,7 @@ test "Network.fromSamples when the interface name is not printable" {
         const network = Network.fromSamples(&samples, .{
             .interface_name = interface_name,
             .peer_count_known = null,
-            .link_stats_increase = null,
+            .link_packet_count_lost_increase = null,
             .udp_in_error_count = 0,
             .udp_in_error_count_increase = null,
             .packet_count_lost_dataplane = 0,
@@ -931,7 +929,7 @@ test "Network.fromSamples when a counter goes down" {
         const network = Network.fromSamples(case.samples, .{
             .interface_name = null,
             .peer_count_known = null,
-            .link_stats_increase = null,
+            .link_packet_count_lost_increase = null,
             .udp_in_error_count = null,
             .udp_in_error_count_increase = null,
             .packet_count_lost_dataplane = null,
