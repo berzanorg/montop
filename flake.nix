@@ -127,6 +127,7 @@
             excludes = [
               ".gitignore"
               "LICENSE"
+              "docs/screenshot.png"
               "flake.lock"
             ];
             formatter.alejandra = {
