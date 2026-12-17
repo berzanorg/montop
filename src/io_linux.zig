@@ -1519,8 +1519,13 @@ test "IO.readClockMs" {
 /// The slave is the terminal the program sees, and the master plays the user's window.
 /// Opening the pair leaves the test's own terminal alone.
 fn openPseudoterminal(io: *IO) !struct { master: i32, slave: i32 } {
-    // The master blocks, so a read waits for bytes that the kernel passes on later.
-    const master_flags: linux.O = .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true };
+    // The master never waits, so a read with no bytes fails its test instead of hanging.
+    const master_flags: linux.O = .{
+        .ACCMODE = .RDWR,
+        .NOCTTY = true,
+        .CLOEXEC = true,
+        .NONBLOCK = true,
+    };
     const master_result = linux.open("/dev/ptmx", master_flags, 0);
     switch (linux.errno(master_result)) {
         .NOENT, .ACCES, .PERM => return error.SkipZigTest,
@@ -1764,10 +1769,6 @@ test "IO.discardTerminalOutput" {
     defer io.close(pseudoterminal.master);
     defer io.close(pseudoterminal.slave);
 
-    const flags: linux.O = .{ .ACCMODE = .RDWR, .NONBLOCK = true };
-    const flags_bits: u32 = @bitCast(flags);
-    const flags_result = linux.fcntl(pseudoterminal.master, linux.F.SETFL, flags_bits);
-    try testing.expectEqual(.SUCCESS, linux.errno(flags_result));
     const packet: c_int = 1;
     const packet_result = linux.ioctl(pseudoterminal.master, linux.T.IOCPKT, @intFromPtr(&packet));
     try testing.expectEqual(.SUCCESS, linux.errno(packet_result));
@@ -1961,11 +1962,6 @@ test "IO.queueWrite when the terminal is full" {
     const pseudoterminal = try openPseudoterminal(&io);
     defer io.close(pseudoterminal.master);
     defer io.close(pseudoterminal.slave);
-    // The master reads without waiting, so the loop below cannot hang.
-    const flags: linux.O = .{ .ACCMODE = .RDWR, .NONBLOCK = true };
-    const flags_bits: u32 = @bitCast(flags);
-    const flags_result = linux.fcntl(pseudoterminal.master, linux.F.SETFL, flags_bits);
-    try testing.expectEqual(.SUCCESS, linux.errno(flags_result));
 
     const bytes: [4096]u8 = @splat('a');
     try fillPseudoterminal(&io, pseudoterminal.slave, &bytes);

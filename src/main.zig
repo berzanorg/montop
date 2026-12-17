@@ -5,6 +5,7 @@ const assert = std.debug.assert;
 const cli = @import("cli.zig");
 const IO = @import("io_linux.zig").IO;
 const Monitor = @import("monitor.zig").MonitorType(IO);
+const Mode = @import("monitor.zig").Mode;
 
 const version_text = "montop version " ++ @import("build_zon").version ++ "\n";
 
@@ -13,6 +14,10 @@ const FatalReason = enum(u8) {
     cli = 1,
     io_uring_unavailable = 2,
     write_failed = 3,
+    no_terminal = 4,
+    not_foreground = 5,
+    terminal_lost = 6,
+    out_of_resources = 7,
 
     fn exit(reason: FatalReason) noreturn {
         std.process.exit(@backingInt(reason));
@@ -23,6 +28,8 @@ const FatalReason = enum(u8) {
 var monitor: Monitor = undefined;
 
 pub fn main(init: std.process.Init.Minimal) void {
+    // A crash this early must leave the terminal alone.
+    monitor.terminal.state = .normal;
     // Linux adds an empty program name when there is none (`fs/exec.c`).
     assert(init.args.vector.len >= 1);
     switch (cli.parse(init.args.vector[1..])) {
@@ -36,28 +43,58 @@ pub fn main(init: std.process.Init.Minimal) void {
             stderr.interface.flush() catch {};
             FatalReason.cli.exit();
         },
-        .run => |run| {
-            if (!run.json) fatal(.cli, "montop has no screen");
-            writeJson(run.port);
-        },
+        .run => |run| runMonitor(run),
     }
 }
 
-fn writeJson(port: u16) void {
+fn runMonitor(run: cli.Command.Run) void {
+    const mode: Mode = if (run.json) .json else .screen;
+    if (mode == .screen and !isStdoutTerminal()) {
+        fatal(.cli, "standard output is not a terminal; use --json");
+    }
     const io = IO.init() catch fatal(.io_uring_unavailable, "io_uring is unavailable");
-    // Only the screen opens the terminal, so this cannot fail.
-    monitor.init(io, port, .json) catch unreachable;
+    monitor.init(io, run.port, mode) catch |err| switch (err) {
+        error.NoTerminal => fatal(.no_terminal, "no controlling terminal; use --json"),
+        error.NotForeground => fatal(.not_foreground, "not in the foreground"),
+        error.TerminalLost => fatal(.terminal_lost, "terminal lost"),
+        error.SystemResources => fatal(.out_of_resources, "out of resources"),
+    };
     const exit = while (true) {
         if (monitor.tick()) |exit| break exit;
         if (monitor.wait()) |exit| break exit;
     };
     switch (exit) {
-        .line_written => {},
+        .line_written => assert(mode == .json),
+        .quit => assert(mode == .screen),
         .write_failed => fatal(.write_failed, "write failed"),
-        // Only the screen can exit through the terminal.
-        .quit, .not_foreground, .terminal_lost => unreachable,
+        .not_foreground => fatal(.not_foreground, "not in the foreground"),
+        .terminal_lost => fatal(.terminal_lost, "terminal lost"),
     }
 }
+
+fn isStdoutTerminal() bool {
+    // The call fails only when canceled, which nothing does here.
+    return std.Io.File.stdout().isTty(stdIo()) catch unreachable;
+}
+
+pub const panic = std.debug.FullPanic(panicAfterRestore);
+
+fn panicAfterRestore(message: []const u8, first_trace_address: ?usize) noreturn {
+    monitor.terminal.restore(&monitor.io);
+    std.debug.defaultPanic(message, first_trace_address);
+}
+
+pub const debug = struct {
+    /// Zig calls this on a crash signal, so the terminal is restored before the crash report.
+    pub fn handleSegfault(
+        address: ?usize,
+        name: []const u8,
+        context: ?std.debug.CpuContextPtr,
+    ) noreturn {
+        monitor.terminal.restore(&monitor.io);
+        std.debug.defaultHandleSegfault(address, name, context);
+    }
+};
 
 fn writeStdout(text: []const u8) void {
     std.Io.File.stdout().writeStreamingAll(stdIo(), text) catch {

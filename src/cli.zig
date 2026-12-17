@@ -21,6 +21,8 @@ pub const help = std.fmt.comptimePrint(
     \\
     \\  montop version
     \\
+    \\Without --json, show the values on the terminal until q or Ctrl-C.
+    \\
     \\Options:
     \\
     \\  -h, --help
