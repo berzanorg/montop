@@ -156,13 +156,28 @@ const clear_bytes = style_bytes.get(.plain) ++ "\x1b[2J";
 /// This moves the cursor to a row and a column, both counted from 1.
 const move_format = "\x1b[{d};{d}H";
 
+const move_down_format = "\x1b[{d}B";
 const move_forward_format = "\x1b[{d}C";
+const move_back_format = "\x1b[{d}D";
+
+/// This moves the cursor to a column of its row, counted from 1.
+const move_to_column_format = "\x1b[{d}G";
 
 const move_size_max = std.fmt.count(move_format, .{ area_row_count_max, area_column_count_max });
 
+const move_down_size_max = std.fmt.count(move_down_format, .{area_row_count_max - 1});
+const move_across_size_max = std.fmt.count(move_to_column_format, .{area_column_count_max});
+const move_relative_size_max = move_down_size_max + move_across_size_max;
+
 comptime {
-    assert(std.fmt.count(move_forward_format, .{area_column_count_max}) <= move_size_max);
+    const column_count_max = area_column_count_max - 1;
+    assert(std.fmt.count(move_forward_format, .{column_count_max}) <= move_across_size_max);
+    assert(std.fmt.count(move_back_format, .{column_count_max}) <= move_across_size_max);
 }
+
+const Position = struct { row_index: usize, column_index: usize };
+
+const FrameState = struct { pen: ?Style, cursor: ?Position };
 
 /// This is the longest character in UTF-8 (RFC 3629).
 const character_size_max = 4;
@@ -868,66 +883,110 @@ pub const Screen = struct {
         assert(screen.area.column_count <= area_column_count_max);
         try writer.writeAll(sync_start_bytes);
         if (screen.is_clear_needed) try writer.writeAll(clear_bytes);
-        // The style is unknown at a frame start, as a frame can be cut or another program can run.
-        var pen: ?Style = null;
+        // A cut frame or another program may have moved the cursor or changed the style.
+        var state: FrameState = .{ .pen = null, .cursor = null };
         const column_count = screen.area.column_count;
         for (0..screen.area.row_count) |row_index| {
-            pen = try writeRowChanges(writer, .{
+            try writeRowChanges(writer, &state, .{
                 .row_index = row_index,
                 .cells_sent = screen.cells_sent[row_index][0..column_count],
                 .cells_next = screen.cells_next[row_index][0..column_count],
-                .pen = pen,
             });
         }
         try writer.writeAll(sync_end_bytes);
     }
 };
 
-/// This writes the changed cells of one row, marks them sent and returns the style after them.
-/// A changed cell gets a move unless the cell before it was just written.
-fn writeRowChanges(writer: *std.Io.Writer, options: struct {
+/// This writes the changed cells of one row and marks them sent.
+fn writeRowChanges(writer: *std.Io.Writer, state: *FrameState, options: struct {
     row_index: usize,
     cells_sent: []Cell,
     cells_next: []const Cell,
-    pen: ?Style,
-}) std.Io.Writer.Error!?Style {
+}) std.Io.Writer.Error!void {
     assert(options.cells_sent.len == options.cells_next.len);
-    if (std.mem.eql(Cell, options.cells_sent, options.cells_next)) return options.pen;
-    var pen = options.pen;
-    // The cursor is not on this row yet, so the first move is absolute.
-    var cursor_column_index: ?usize = null;
+    if (std.mem.eql(Cell, options.cells_sent, options.cells_next)) return;
     for (options.cells_sent, options.cells_next, 0..) |*cell_sent, cell_next, column_index| {
         if (cell_sent.* == cell_next) continue;
         assert(std.unicode.utf8ValidCodepoint(cell_next.character));
         assert(!isControlCharacter(cell_next.character));
-        try writeRowMove(writer, .{
-            .row_index = options.row_index,
-            .column_index = column_index,
-            .cursor_column_index = cursor_column_index,
+        try writeMove(writer, .{
+            .cursor = state.cursor,
+            .target = .{ .row_index = options.row_index, .column_index = column_index },
         });
-        if (pen != cell_next.style) {
+        if (state.pen != cell_next.style) {
             try writer.writeAll(style_bytes.get(cell_next.style));
-            pen = cell_next.style;
+            state.pen = cell_next.style;
         }
         try writer.printUnicodeCodepoint(cell_next.character);
         cell_sent.* = cell_next;
-        // Each character is one cell wide, so the cursor is now on the next cell.
-        cursor_column_index = column_index + 1;
+        const is_column_last = column_index + 1 == options.cells_next.len;
+        // After the last column, terminals differ on where the cursor goes.
+        state.cursor = if (is_column_last) null else .{
+            .row_index = options.row_index,
+            .column_index = column_index + 1,
+        };
     }
-    return pen;
 }
 
-fn writeRowMove(writer: *std.Io.Writer, options: struct {
-    row_index: usize,
-    column_index: usize,
-    cursor_column_index: ?usize,
+fn writeMove(writer: *std.Io.Writer, options: struct {
+    cursor: ?Position,
+    target: Position,
 }) std.Io.Writer.Error!void {
-    if (options.cursor_column_index) |cursor_column_index| {
-        assert(cursor_column_index <= options.column_index);
-        const column_count = options.column_index - cursor_column_index;
-        if (column_count > 0) try writer.print(move_forward_format, .{column_count});
+    const target = options.target;
+    const absolute = .{ target.row_index + 1, target.column_index + 1 };
+    const cursor = options.cursor orelse return writer.print(move_format, absolute);
+    if (std.meta.eql(cursor, target)) return;
+    assert(cursor.row_index <= target.row_index);
+    if (cursor.row_index == target.row_index) assert(cursor.column_index < target.column_index);
+
+    var relative_buffer: [move_relative_size_max]u8 = undefined;
+    var relative_writer: std.Io.Writer = .fixed(&relative_buffer);
+    writeMoveDown(&relative_writer, target.row_index - cursor.row_index) catch unreachable;
+    writeMoveAcross(&relative_writer, .{
+        .column_index = cursor.column_index,
+        .column_index_target = target.column_index,
+    }) catch unreachable;
+    const relative = relative_writer.buffered();
+    if (relative.len < std.fmt.count(move_format, absolute)) {
+        try writer.writeAll(relative);
     } else {
-        try writer.print(move_format, .{ options.row_index + 1, options.column_index + 1 });
+        try writer.print(move_format, absolute);
+    }
+}
+
+const line_feed_count_max = std.fmt.count(move_down_format, .{1}) - 1;
+
+/// A line feed keeps the column, as raw mode turns off `OPOST` (`enterRaw` in `src/terminal.zig`).
+fn writeMoveDown(writer: *std.Io.Writer, row_count: usize) std.Io.Writer.Error!void {
+    if (row_count <= line_feed_count_max) {
+        try writer.splatByteAll('\n', row_count);
+    } else {
+        try writer.print(move_down_format, .{row_count});
+    }
+}
+
+const Across = struct { column_index: usize, column_index_target: usize };
+
+fn writeMoveAcross(writer: *std.Io.Writer, options: Across) std.Io.Writer.Error!void {
+    const column_index = options.column_index;
+    const column_index_target = options.column_index_target;
+    switch (std.math.order(column_index_target, column_index)) {
+        .eq => {},
+        .gt => try writer.print(move_forward_format, .{column_index_target - column_index}),
+        .lt => try writeMoveBack(writer, options),
+    }
+}
+
+fn writeMoveBack(writer: *std.Io.Writer, options: Across) std.Io.Writer.Error!void {
+    assert(options.column_index_target < options.column_index);
+    const column_index_target = options.column_index_target;
+    if (column_index_target == 0) return writer.writeByte('\r');
+    const column_count = options.column_index - column_index_target;
+    const to_column_size = std.fmt.count(move_to_column_format, .{column_index_target + 1});
+    if (to_column_size <= std.fmt.count(move_back_format, .{column_count})) {
+        try writer.print(move_to_column_format, .{column_index_target + 1});
+    } else {
+        try writer.print(move_back_format, .{column_count});
     }
 }
 
@@ -1231,8 +1290,6 @@ pub const TerminalModel = struct {
     pen: ?Style,
     cursor: ?Position,
 
-    const Position = struct { row_index: usize, column_index: usize };
-
     comptime {
         assert(@sizeOf(TerminalModel) == 262_176);
     }
@@ -1259,10 +1316,11 @@ pub const TerminalModel = struct {
         model.pen = null;
         model.cursor = null;
         while (bytes.len > 0) {
-            const size = if (bytes[0] == '\x1b')
-                try model.applySequence(bytes, area)
-            else
-                try model.applyCharacter(bytes, area);
+            const size = switch (bytes[0]) {
+                '\x1b' => try model.applySequence(bytes, area),
+                '\n', '\r' => try model.applyControl(bytes[0], area),
+                else => try model.applyCharacter(bytes, area),
+            };
             assert(size > 0);
             assert(size <= bytes.len);
             bytes = bytes[size..];
@@ -1303,12 +1361,21 @@ pub const TerminalModel = struct {
                 if (column < 1 or column > area.column_count) return error.TestUnexpectedResult;
                 model.cursor = .{ .row_index = row - 1, .column_index = column - 1 };
             },
+            'B' => {
+                const cursor = model.cursor orelse return error.TestUnexpectedResult;
+                assert(cursor.row_index < area.row_count);
+                const row_count = try parseMoveNumber(parameters);
+                const row_count_below = area.row_count - 1 - cursor.row_index;
+                if (row_count > row_count_below) return error.TestUnexpectedResult;
+                model.cursor = .{
+                    .row_index = cursor.row_index + row_count,
+                    .column_index = cursor.column_index,
+                };
+            },
             'C' => {
                 const cursor = model.cursor orelse return error.TestUnexpectedResult;
                 assert(cursor.column_index < area.column_count);
-                const column_count_parsed = stdx.parseDecimal(parameters);
-                const column_count = column_count_parsed orelse return error.TestUnexpectedResult;
-                if (column_count == 0) return error.TestUnexpectedResult;
+                const column_count = try parseMoveNumber(parameters);
                 const column_count_right = area.column_count - 1 - cursor.column_index;
                 if (column_count > column_count_right) return error.TestUnexpectedResult;
                 model.cursor = .{
@@ -1316,9 +1383,52 @@ pub const TerminalModel = struct {
                     .column_index = cursor.column_index + column_count,
                 };
             },
+            'D' => {
+                const cursor = model.cursor orelse return error.TestUnexpectedResult;
+                const column_count = try parseMoveNumber(parameters);
+                if (column_count > cursor.column_index) return error.TestUnexpectedResult;
+                model.cursor = .{
+                    .row_index = cursor.row_index,
+                    .column_index = cursor.column_index - column_count,
+                };
+            },
+            'G' => {
+                const cursor = model.cursor orelse return error.TestUnexpectedResult;
+                const column = try parseMoveNumber(parameters);
+                if (column > area.column_count) return error.TestUnexpectedResult;
+                model.cursor = .{ .row_index = cursor.row_index, .column_index = column - 1 };
+            },
             else => return error.TestUnexpectedResult,
         }
         return sequence.len;
+    }
+
+    /// A frame never sends a move without a number or with 0, so the model refuses both.
+    fn parseMoveNumber(parameters: []const u8) error{TestUnexpectedResult}!usize {
+        const number = stdx.parseDecimal(parameters) orelse return error.TestUnexpectedResult;
+        if (number == 0) return error.TestUnexpectedResult;
+        return number;
+    }
+
+    fn applyControl(
+        model: *TerminalModel,
+        control: u8,
+        area: Dimensions,
+    ) error{TestUnexpectedResult}!usize {
+        const cursor = model.cursor orelse return error.TestUnexpectedResult;
+        model.cursor = switch (control) {
+            '\n' => line_feed: {
+                // A line feed on the last row would scroll the screen.
+                if (cursor.row_index + 1 == area.row_count) return error.TestUnexpectedResult;
+                break :line_feed .{
+                    .row_index = cursor.row_index + 1,
+                    .column_index = cursor.column_index,
+                };
+            },
+            '\r' => .{ .row_index = cursor.row_index, .column_index = 0 },
+            else => unreachable,
+        };
+        return 1;
     }
 
     /// This draws the character at the start of `bytes` and returns its size.
@@ -1550,7 +1660,7 @@ test "Screen.redraw when the area is cut to the grids" {
 /// A plain space is not sent, as it equals a blank cell.
 const size_message_frame_example = buildFrame(clear_bytes ++
     "\x1b[10;26H\x1b[0mTerminal\x1b[1Ctoo\x1b[1Csmall:\x1b[1C\x1b[0;96m78 x 20" ++
-    "\x1b[11;29H\x1b[0mNeeds\x1b[1Cat\x1b[1Cleast\x1b[1C80\x1b[1Cx\x1b[1C24");
+    "\n\x1b[29G\x1b[0mNeeds\x1b[1Cat\x1b[1Cleast\x1b[1C80\x1b[1Cx\x1b[1C24");
 
 test "Screen.drawSizeMessage" {
     var screen: Screen = undefined;
@@ -2892,6 +3002,84 @@ test "Screen.writeFrame when a row ends" {
     try testing.expectEqualStrings(buildFrame("\x1b[1;4H\x1b[0;96mx\x1b[2;1Hy"), frame);
 }
 
+test "Screen.writeFrame when a later row changes" {
+    const dimensions: Dimensions = .{ .row_count = 12, .column_count = 40 };
+    const cases = [_]struct { position_x: Position, position_y: Position, frame: []const u8 }{
+        .{
+            .position_x = .{ .row_index = 0, .column_index = 0 },
+            .position_y = .{ .row_index = 1, .column_index = 1 },
+            .frame = buildFrame("\x1b[1;1H\x1b[0;96mx\ny"),
+        },
+        .{
+            .position_x = .{ .row_index = 0, .column_index = 0 },
+            .position_y = .{ .row_index = 1, .column_index = 5 },
+            .frame = buildFrame("\x1b[1;1H\x1b[0;96mx\n\x1b[4Cy"),
+        },
+        .{
+            .position_x = .{ .row_index = 0, .column_index = 19 },
+            .position_y = .{ .row_index = 1, .column_index = 15 },
+            .frame = buildFrame("\x1b[1;20H\x1b[0;96mx\n\x1b[5Dy"),
+        },
+        .{
+            .position_x = .{ .row_index = 0, .column_index = 19 },
+            .position_y = .{ .row_index = 1, .column_index = 2 },
+            .frame = buildFrame("\x1b[1;20H\x1b[0;96mx\n\x1b[3Gy"),
+        },
+        .{
+            .position_x = .{ .row_index = 0, .column_index = 4 },
+            .position_y = .{ .row_index = 1, .column_index = 2 },
+            .frame = buildFrame("\x1b[1;5H\x1b[0;96mx\n\x1b[3Gy"),
+        },
+        .{
+            .position_x = .{ .row_index = 0, .column_index = 5 },
+            .position_y = .{ .row_index = 1, .column_index = 0 },
+            .frame = buildFrame("\x1b[1;6H\x1b[0;96mx\n\ry"),
+        },
+        .{
+            .position_x = .{ .row_index = 0, .column_index = 0 },
+            .position_y = .{ .row_index = 3, .column_index = 1 },
+            .frame = buildFrame("\x1b[1;1H\x1b[0;96mx\n\n\ny"),
+        },
+        .{
+            .position_x = .{ .row_index = 0, .column_index = 0 },
+            .position_y = .{ .row_index = 4, .column_index = 1 },
+            .frame = buildFrame("\x1b[1;1H\x1b[0;96mx\x1b[4By"),
+        },
+        .{
+            .position_x = .{ .row_index = 0, .column_index = 0 },
+            .position_y = .{ .row_index = 5, .column_index = 0 },
+            .frame = buildFrame("\x1b[1;1H\x1b[0;96mx\x1b[5B\ry"),
+        },
+        .{
+            .position_x = .{ .row_index = 0, .column_index = 0 },
+            .position_y = .{ .row_index = 2, .column_index = 3 },
+            .frame = buildFrame("\x1b[1;1H\x1b[0;96mx\x1b[3;4Hy"),
+        },
+        .{
+            .position_x = .{ .row_index = 10, .column_index = 0 },
+            .position_y = .{ .row_index = 11, .column_index = 1 },
+            .frame = buildFrame("\x1b[11;1H\x1b[0;96mx\ny"),
+        },
+    };
+    var screen: Screen = undefined;
+    var frame_buffer: [frame_size_max]u8 = undefined;
+    var model: TerminalModel = undefined;
+    for (cases) |case| {
+        testRedraw(&screen, &frame_buffer, dimensions);
+        model.init();
+        const x = case.position_x;
+        const y = case.position_y;
+        screen.cells_next[x.row_index][x.column_index] = .{ .character = 'x', .style = .cyan };
+        screen.cells_next[y.row_index][y.column_index] = .{ .character = 'y', .style = .cyan };
+
+        const frame = screen.writeFrame(&frame_buffer);
+        try testing.expectEqualStrings(case.frame, frame);
+        try model.apply(frame, dimensions);
+        const cell_y: Cell = .{ .character = 'y', .style = .cyan };
+        try testing.expectEqual(cell_y, model.cells[y.row_index][y.column_index]);
+    }
+}
+
 test "Screen.writeFrame when the style changes" {
     var screen: Screen = undefined;
     var frame_buffer: [frame_size_max]u8 = undefined;
@@ -3141,6 +3329,11 @@ test "TerminalModel.apply" {
             .row_index = 1,
             .column_index = 1,
         },
+        .{ .frame = buildFrame("\x1b[2;2H\x1b[0;96m\nx"), .row_index = 2, .column_index = 1 },
+        .{ .frame = buildFrame("\x1b[2;3H\x1b[0;96m\rx"), .row_index = 1, .column_index = 0 },
+        .{ .frame = buildFrame("\x1b[1;2H\x1b[0;96m\x1b[2Bx"), .row_index = 2, .column_index = 1 },
+        .{ .frame = buildFrame("\x1b[1;4H\x1b[0;96m\x1b[3Dx"), .row_index = 0, .column_index = 0 },
+        .{ .frame = buildFrame("\x1b[2;1H\x1b[0;96m\x1b[4Gx"), .row_index = 1, .column_index = 3 },
     };
     var model: TerminalModel = undefined;
     for (cases) |case| {
@@ -3179,8 +3372,23 @@ test "TerminalModel.apply when the frame is not one a screen writes" {
         buildFrame("\x1b[1;1H\x1b[0;96m\x1b[?2026hx"),
         buildFrame("\x1b[1;1H\x1b[0;96m\x1bx"),
         buildFrame("\x1b[1;1H\x1b[0;96m\x1b[12"),
-        buildFrame("\x1b[1;1H\x1b[0;96m\n"),
-        buildFrame("\x1b[1;1H\x1b[0;96m\r"),
+        buildFrame("\x1b[0;96m\nx"),
+        buildFrame("\x1b[0;96m\rx"),
+        buildFrame("\x1b[1;4H\x1b[0;96mx\ny"),
+        buildFrame("\x1b[1;4H\x1b[0;96mx\ry"),
+        buildFrame("\x1b[3;1H\x1b[0;96m\nx"),
+        buildFrame("\x1b[0;96m\x1b[1Bx"),
+        buildFrame("\x1b[1;1H\x1b[0;96m\x1b[0Bx"),
+        buildFrame("\x1b[1;1H\x1b[0;96m\x1b[Bx"),
+        buildFrame("\x1b[1;1H\x1b[0;96m\x1b[1;1Bx"),
+        buildFrame("\x1b[1;1H\x1b[0;96m\x1b[3Bx"),
+        buildFrame("\x1b[0;96m\x1b[1Dx"),
+        buildFrame("\x1b[1;2H\x1b[0;96m\x1b[0Dx"),
+        buildFrame("\x1b[1;2H\x1b[0;96m\x1b[2Dx"),
+        buildFrame("\x1b[0;96m\x1b[1Gx"),
+        buildFrame("\x1b[1;1H\x1b[0;96m\x1b[0Gx"),
+        buildFrame("\x1b[1;1H\x1b[0;96m\x1b[Gx"),
+        buildFrame("\x1b[1;1H\x1b[0;96m\x1b[5Gx"),
         buildFrame("\x1b[1;1H\x1b[0;96m\x18"),
         buildFrame("\x1b[1;1H\x1b[0;96m\x7f"),
         // This is the C1 control character U+0085.
