@@ -17,7 +17,7 @@
   in {
     packages = eachSystem (
       pkgs: let
-        version = "0.0.0";
+        version = "0.1.0";
         buildZon = builtins.readFile ./build.zig.zon;
         # This compiles the build runner once, so builds reuse it.
         zigCache =
