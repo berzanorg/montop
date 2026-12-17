@@ -301,7 +301,9 @@ const MetricLine = struct { metric: Metric, value: ?u64, labels: []const u8 };
 
 /// This reads one Prometheus text line, like `name{...} 42`.
 fn parseLine(line: []const u8) ?MetricLine {
-    const name_end = std.mem.findAny(u8, line, "{ ") orelse line.len;
+    // Two SIMD scans find the first brace or space faster than one `findAny` byte loop.
+    const space_index = std.mem.findScalar(u8, line, ' ') orelse line.len;
+    const name_end = std.mem.findScalar(u8, line[0..space_index], '{') orelse space_index;
     const metric = std.meta.stringToEnum(Metric, line[0..name_end]) orelse return null;
     const rest = line[name_end..];
     const labels_size = if (!std.mem.startsWith(u8, rest, "{"))
@@ -473,6 +475,7 @@ test "parse when a value is bad" {
         name ++ "\n",
         name ++ " 7\n" ++ name ++ " 7\n",
         name ++ "\n" ++ name ++ " 7\n",
+        name ++ " {\n" ++ name ++ " 7\n",
         name ++ "_x 7\n",
         "\n# " ++ name ++ " 7\n",
     }) |body| {
