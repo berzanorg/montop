@@ -33,6 +33,8 @@ const Job = enum {
     background,
     /// This has no controlling terminal, as when a service manager starts the program.
     detached,
+    /// The file limit allows only stdin, stdout and stderr.
+    fd_exhausted,
 };
 
 test "montop --json" {
@@ -269,6 +271,20 @@ test "montop when there is no controlling terminal" {
     try testing.expectEqualStrings("error: no controlling terminal; use --json\r\n", output.items);
 }
 
+test "montop when no file descriptor is left" {
+    const master = try openMaster();
+    defer _ = linux.close(master);
+    const pid = try spawnOnTerminal(master, .fd_exhausted);
+    errdefer killChild(pid);
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(testing.allocator);
+
+    try readMaster(master, &output, .{ .needle = null });
+
+    try testing.expectEqual(Term{ .exited = 7 }, try waitChild(pid));
+    try testing.expectEqualStrings("error: out of resources\r\n", output.items);
+}
+
 test "montop when standard output is closed" {
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
 
@@ -345,6 +361,9 @@ fn execMontop(master: i32, job: Job, path: [:0]const u8) noreturn {
     assert(slave <= std.math.maxInt(i32));
     if (job == .background) moveToBackground();
     for ([_]i32{ 0, 1, 2 }) |fd| exitOnFailure(linux.dup2(@intCast(slave), fd));
+    // Stdin, stdout and stderr use up this limit, so io_uring gets none (`man 2 getrlimit`).
+    const fd_count_max: linux.rlimit = .{ .cur = 3, .max = 3 };
+    if (job == .fd_exhausted) exitOnFailure(linux.setrlimit(.NOFILE, &fd_count_max));
     const argv = [_:null]?[*:0]const u8{path};
     const envp = [_:null]?[*:0]const u8{};
     _ = linux.execve(path, &argv, &envp);

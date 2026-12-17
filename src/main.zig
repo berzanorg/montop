@@ -52,7 +52,12 @@ fn runMonitor(run: cli.Command.Run) void {
     if (mode == .screen and !isStdoutTerminal()) {
         fatal(.cli, "standard output is not a terminal; use --json");
     }
-    const io = IO.init() catch fatal(.io_uring_unavailable, "io_uring is unavailable");
+    const io = IO.init() catch |err| switch (err) {
+        error.NotSupported,
+        error.PermissionDenied,
+        => fatal(.io_uring_unavailable, "io_uring is unavailable"),
+        error.SystemResources => fatal(.out_of_resources, "out of resources"),
+    };
     monitor.init(io, run.port, mode) catch |err| switch (err) {
         error.NoTerminal => fatal(.no_terminal, "no controlling terminal; use --json"),
         error.NotForeground => fatal(.not_foreground, "not in the foreground"),
