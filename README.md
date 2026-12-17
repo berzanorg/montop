@@ -4,7 +4,7 @@ A terminal system monitor for Monad nodes.
 
 It is built with static allocation, deterministic simulation testing, io_uring and TigerStyle.
 
-It can safely run on mainnet validators over SSH with almost no CPU or traffic.
+It runs on validators and full nodes using less than 1 MiB of memory and 5 KB/s of SSH traffic.
 
 ![montop screenshot](docs/screenshot.png)
 
