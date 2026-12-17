@@ -2,6 +2,8 @@
 
 A terminal system monitor for Monad nodes.
 
+It uses static allocation and deterministic simulation testing for correctness and efficiency.
+
 ![montop screenshot](docs/screenshot.png)
 
 ## Documentation
