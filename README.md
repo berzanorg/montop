@@ -2,9 +2,27 @@
 
 A terminal system monitor for Monad nodes.
 
-It uses static allocation and deterministic simulation testing for correctness and efficiency.
+It is built with static allocation, deterministic simulation testing, io_uring and TigerStyle.
+
+It can safely run on mainnet validators over SSH with almost no CPU or traffic.
 
 ![montop screenshot](docs/screenshot.png)
+
+## Install
+
+It runs on x86_64 Linux 6.8 or newer. Download the package and install it if its hash matches:
+
+```console
+version=0.1.0
+hash=bb347e5853546779c9968aa745a281d26dcf7a654aa104061fde82855eb06703
+file=montop_${version}_amd64.deb
+
+curl -fLO https://github.com/berzanorg/montop/releases/download/$version/$file
+echo "$hash  $file" | sha256sum -c && sudo apt install ./$file
+rm $file
+```
+
+Run it with `montop` and remove it with `sudo apt remove montop`.
 
 ## Documentation
 
