@@ -50,7 +50,7 @@ pub const Report = struct {
     pub fn fromHistory(history: *const History) Report {
         // A report is built only after the first sample is pushed.
         const sample = &history.sample_newest.?;
-        const response_newest = if (history.response_newest) |*response| response else null;
+        const response_newest = history.responseNewest();
         const metrics_newest = if (response_newest) |now| &now.metrics else &Metrics.empty;
         var report: Report = .{
             .montop_version = montop_version,

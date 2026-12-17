@@ -369,7 +369,7 @@ pub const Simulator = struct {
     fn expectResponse(simulator: *Simulator, sample: *const Sample) !void {
         const history = &simulator.harness.monitor.history;
         const report: Report = .fromHistory(history);
-        const response = if (history.response_newest) |*response| response else {
+        const response = history.responseNewest() orelse {
             try std.testing.expectEqual(null, report.chain);
             try std.testing.expectEqual(null, report.node);
             try std.testing.expectEqual(null, report.network.peer_count_known);
