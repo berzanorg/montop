@@ -125,6 +125,7 @@
           settings = {
             on-unmatched = "fatal";
             excludes = [
+              ".github/workflows/release.yml"
               ".gitignore"
               "LICENSE"
               "docs/screenshot.png"
